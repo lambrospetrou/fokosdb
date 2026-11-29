@@ -89,6 +89,24 @@ describe("FokosDB scanItems", () => {
 		expect(counted.pages.reduce((n, page) => n + page.scannedCount, 0)).toBe(KEYS.length);
 	});
 
+	it("ends a page at a row that does not fit the remaining bytes, with one call", async () => {
+		// One partition holds the table, so each page is one call. A row that does not fit the remaining
+		// bytes stops the call and leaves the budget not exhausted: the page must still end there.
+		const db = makeDB({ rootTreesN: 1 });
+		await putAll(db, KEYS);
+		const expected = storageOrder(db, KEYS);
+		for (const maxResponseBytes of [150, 400, 1000]) {
+			const { keys, pages } = await drain(db, { maxResponseBytes });
+			expect(keys).toEqual(expected);
+			expect(pages.length).toBeGreaterThan(1);
+			for (const page of pages) {
+				expect(page.meta.partitions).toHaveLength(1);
+				// The rows of the page, and at most the one row that did not fit.
+				expect(page.meta.rowsReturned).toBeLessThanOrEqual(page.items.length + 1);
+			}
+		}
+	});
+
 	it("visits at most the visit limit per page, and ends a page at the next slice", async () => {
 		const db = makeDB({ rootTreesN: MAX_PARTITION_VISITS_PER_PAGE + 30 });
 		await putAll(db, KEYS.slice(0, 3));

@@ -266,7 +266,7 @@ Each milestone ships on its own, and the full test suite passes after each one.
    `resolveAll`, `point`, and `range`. `fanOut` replaces the five copies of the grouping code.
 5. **Intervals across routingHashes.** The planner of section 7.2.4 plans an interval across routingHashes on a hash
    partition, with the limit of section 10.1 and the admission of section 10.4. `scanItems` walks inside a Durable
-   Object: the client sends one call for each root, in place of one call for each owned slice.
+   Object: the client sends one call for each known hash partition, in place of one call for each owned slice.
 6. **The first new consumer.** The `graphGetItems` step, with gets and queries in one `fan_out`, proves the design.
 
 ### 6.1 What milestone 1 built
@@ -490,8 +490,9 @@ change.
 - **The scan.** `apiScanItems` is a `walk` of the interval `[start, end)`. `walkScanVisits` serves the visits in
   order while the page budgets last, and gives `next`: the position where a budget, the visit budget, or the plan
   limit stopped it, or null at the end of the interval. A position is inclusive now, and an exclusive start is the
-  position after it (`positionAfter`). The client cuts the interval at the end of each root and sends one call for
-  each root part, in place of one call for each owned slice. Each call of a page ends at a budget, or reads its root part to
+  position after it (`positionAfter`). The client cuts the interval at the end of the deepest known hash partition
+  of each call start (`knownHashPartitionEnd`), so each call enters at that partition, in place of one call for each
+  owned slice. Each call of a page ends at a budget, or reads its part to
   the end or to the plan limit. The visits inside a root stay in the Durable Objects.
 - **The client.** `entryOf` of an interval across routingHashes gives the deepest cached hash partition that holds
   the whole interval, or the root.
@@ -502,7 +503,19 @@ change.
 | 26 | A visit needs the part of the interval that it serves. | A visit of a range tree had the clipped span of its target. | `RangePlan.part` holds the part. The admission of local parts (section 10.4) and the new plan of a fallback use it. |
 | 27 | A new plan after a fallback can have a resume position. | The new plan of a fallback took the place of the visit when it had one remote visit. | It also needs no resume position. Else the walk of the host walks the new plan, as for a plan with more than one visit. |
 | 28 | The walk made the spans of each local visit. | The spans of a local call were made when the handler first read them. | They stay lazy: the walk makes them only for the admission, for a new plan after a cutover, or when the handler reads them. |
-| 29 | The client bundle went over its budget. | 136.2 kB, under 137 kB. | 137.2 kB: the entry of an interval across routingHashes, `rootInterval`, and the scan loop. The budget is 138 kB. |
+| 29 | The client bundle went over its budget. | 136.2 kB, under 137 kB. | 137.3 kB: the entry of an interval across routingHashes, `knownHashPartitionEnd`, and the scan loop. The budget is 138 kB. |
+
+**The review of the branch** found these defects, and each has a fix and, where a test can reach it, a test that fails
+without the fix:
+
+| # | Defect | Fix | Test |
+| --- | --- | --- | --- |
+| 30 | A row that does not fit the remaining bytes stops a scan call and leaves the budget not exhausted. The client called again from the same position, up to the visit budget: about 99 extra calls in one page, with too high `rowsReturned` and partition meta. | `ScanItemsRpcResponse.budgetStopped` tells a budget stop from a plan-limit stop. The client ends the page at a budget stop. | `scan-items.test.ts`: a page that a byte budget stops is one call. |
+| 31 | The client cut each scan call at the end of its root, so each call entered at the root Durable Object, every scan of a root went through it, and each page went back through every router. | The client cuts each call at the end of the cached leaf of its start. A stale cache moves the cut only. | `topology.test.ts`: a scan after a split makes no forward (14 forwards before the fix). |
+| 32 | An interval from the last routingHash to the end of the table was planned as an interval across routingHashes. A promoted last routingHash failed an invariant. | `compositeIntervalOf` gives the interval of the last routingHash. | `operation-rules.test.ts`: a descending walk of the last routingHash. |
+| 33 | On its last retry, a forward did not forget the hint of the miss, so the next request repeated the miss. | The miss ladder runs before the retry check, as before milestone 1. | `promotion.test.ts`: a point read and a query with no retries, through a hint to a partition that does not exist. |
+| 34 | A walk admitted one time, so a local part of a new plan outside the first plan was not admitted. A partition only gives rows away, so no request reaches it today. | Each new plan admits its local parts that no earlier admission covers. | None: no request reaches it. |
+| 35 | A forward of a walk visit made the span of its request also when the forward succeeded. | The routingHash comes from the planned part, and the span is made only for a new plan after a miss. | The fallback tests of `promotion.test.ts`. |
 
 **Performance.** A point request and a walk inside one routingHash take the same path as in milestone 4: the new
 branch is one null check of the composite interval. A scan makes fewer calls from the client, and each call walks
@@ -883,8 +896,9 @@ initiateWrite: {
   request of an entry from its footprint indexes. It replaces the grouping code in `client/db.ts`, the
   coordinator, `gsi-writer.ts`, and `do-partition.ts`.
 - `itemSpan(key)` makes the `item` span of a key, with no copy of the key.
-- `rootInterval(routingHash)` gives the storage interval of the root that holds the routingHash. No partition holds
-  an interval across roots, so a caller cuts such an interval at the end of each root (milestone 5).
+- `knownHashPartitionEnd(routingHash)` gives the end of the deepest known hash partition of the routingHash: its leaf
+  in the topology cache, or its root. No partition holds an interval across roots, so a caller that walks an interval
+  across routingHashes cuts each call there, and the call enters at the partition that serves it (milestone 5).
 
 The client does not import a descriptor. A host that wants one footprint function on both sides puts it in a shared
 module, next to the request type.

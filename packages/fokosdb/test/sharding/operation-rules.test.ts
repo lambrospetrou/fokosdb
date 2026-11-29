@@ -15,7 +15,7 @@ import { fokosErrorWith } from "../errors-matchers.js";
 type Ops = {
 	tokenRead: { req: { token: string }; res: { spans: FokosSpan[] } };
 	intervalAsOwner: { req: { token: string }; res: null };
-	scan: { req: { routingHash: Uint8Array; end: Uint8Array; desc?: boolean }; res: { spans: FokosSpan[] } };
+	scan: { req: { routingHash: Uint8Array; end: Uint8Array | null; desc?: boolean }; res: { spans: FokosSpan[] } };
 };
 
 const hooks = (admitted: FokosSpan[][]): FokosShardingHooks<CounterPolicy> => ({
@@ -44,7 +44,9 @@ const validOps: FokosOperations<Ops> = {
 		local: () => null,
 	},
 	scan: {
-		footprint: (req) => [{ kind: "interval", interval: { start: { routingHash: req.routingHash }, end: { routingHash: req.end } } }],
+		footprint: (req) => [
+			{ kind: "interval", interval: { start: { routingHash: req.routingHash }, end: req.end === null ? null : { routingHash: req.end } } },
+		],
 		execution: {
 			kind: "walk",
 			order: (req) => (req.desc === true ? "desc" : "asc"),
@@ -124,6 +126,21 @@ describe("operation rules", () => {
 			// The walk admits the parts that run here: the same spans as its local call.
 			expect(admitted.at(-1)).toEqual(across.value.spans);
 			await expect(runtime.dispatch("scan", root, { routingHash, end: further, desc: true })).rejects.toThrow(
+				fokosErrorWith("sharding_operation_invalid", { operation: "scan" }),
+			);
+		});
+	});
+
+	it("walks the last routingHash to the end of the table as an interval of one routingHash", async () => {
+		await withRuntime(validOps, async (runtime, root) => {
+			// The end of the table is the end of the last routingHash, so a descending walk is valid there.
+			const last = new Uint8Array(8).fill(0xff);
+			const { value } = await runtime.dispatch("scan", root, { routingHash: last, end: null, desc: true });
+			expect(value.spans).toEqual([{ kind: "interval", interval: { start: { routingHash: last }, end: null } }]);
+			// One routingHash before it, the interval crosses routingHashes, and a descending walk is refused.
+			const before = new Uint8Array(8).fill(0xff);
+			before[7] = 0xfe;
+			await expect(runtime.dispatch("scan", root, { routingHash: before, end: null, desc: true })).rejects.toThrow(
 				fokosErrorWith("sharding_operation_invalid", { operation: "scan" }),
 			);
 		});
