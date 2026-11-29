@@ -1,4 +1,4 @@
-import { KeyCodec, type KeyBytes } from "./key-codec.js";
+import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
 
 /**
  * A resume position of a range read inside one hash key. `hk` and `sk` are encoded keys. With

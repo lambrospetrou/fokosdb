@@ -71,9 +71,9 @@ The model follows the DynamoDB papers: [ATC 2023, Idziorek et al.](https://www.u
 
 ## Partition operations
 
-- Every public RPC method of `FokosDBPartitionDO` is one `this.fokos.dispatch(op, ctx, req)` call. Declare each operation in `PartitionOps`.
+- Every public RPC method of `FokosDBPartitionDO` is one `this.fokos.dispatch(op, ctx, req)` call. Declare each operation in `PartitionOps`, with a footprint, an execution (`one_owner`, `fan_out`, `walk`, or `local`), and its gates (`FokosOperation` in `sharding/runtime-types.ts`).
 - The runtime handles import and repartition state. The host never examines it, and never reads a `fokos_` table or a `__fokos/` key.
-- **Never swallow a group error.** A failed part of a fan-out must make the whole operation fail, so the coordinator retries.
+- **Never swallow a part error.** A failed part of a `fan_out` must make the whole operation fail, so the coordinator retries. Only the failure policy `collect` gives the failed part to `merge`.
 - A local handler is synchronous. Every local write commits before the first `await` of `dispatch`.
 
 ## Testing

@@ -5,7 +5,8 @@
 import { asRoutingHash, compareRoutingHashes, routingHashOf, type RoutingHash, type RoutingHashSeedResolver } from "./hash-primitives.js";
 import { KeyCodec } from "./key-codec.js";
 import type { RouteKey } from "./repartition-types.js";
-import type { FokosStorageKey, FokosStoragePosition } from "./runtime-types.js";
+import type { FokosStorageInterval, FokosStoragePosition, NormalizedPosition } from "./runtime-types.js";
+import type { FokosCompositeKey, KeyBytes } from "./key-codec.js";
 
 /** The empty key: the minimum `hk` or `sk` of a position. */
 const NO_KEY = KeyCodec.encodeOptional(undefined);
@@ -16,10 +17,10 @@ const NO_KEY = KeyCodec.encodeOptional(undefined);
  * the empty key, which is the minimum.
  */
 export function storagePositionOf(
-	key: RouteKey | FokosStorageKey,
+	key: RouteKey | FokosStoragePosition,
 	shardGroup: string,
 	routingHashSeedResolver: RoutingHashSeedResolver,
-): FokosStoragePosition {
+): NormalizedPosition {
 	if ("routingHash" in key) {
 		return { routingHash: asRoutingHash(key.routingHash), hk: key.hk ?? NO_KEY, sk: key.sk ?? NO_KEY };
 	}
@@ -27,10 +28,86 @@ export function storagePositionOf(
 }
 
 /** The order of two positions in the storage order `(routingHash, hk, sk)`. An absent `hk` or `sk` is the empty key. */
-export function compareStorageKeys(a: FokosStorageKey, b: FokosStorageKey): number {
+export function compareStorageKeys(a: FokosStoragePosition, b: FokosStoragePosition): number {
 	return (
 		compareRoutingHashes(a.routingHash as RoutingHash, b.routingHash as RoutingHash) ||
 		KeyCodec.compare(a.hk ?? NO_KEY, b.hk ?? NO_KEY) ||
 		KeyCodec.compare(a.sk ?? NO_KEY, b.sk ?? NO_KEY)
+	);
+}
+
+/** A half-open interval `[start, end)` of composite keys inside one routingHash. A null end has no upper bound. */
+export type CompositeInterval = { start: FokosCompositeKey; end: FokosCompositeKey | null };
+
+/** A sort-key interval `[start, end)` of one hash key. A null edge is unbounded. */
+export type SkSegment = { start: KeyBytes | null; end: KeyBytes | null };
+
+/**
+ * The sort keys of `hashKey` inside the composite interval `[start, end)`, or null when no sort key of
+ * `hashKey` is inside it. An edge of another hash key becomes unbounded, and the empty sort key as a
+ * start is the unbounded start.
+ */
+export function projectOnHashKey(hashKey: KeyBytes, start: FokosCompositeKey | null, end: FokosCompositeKey | null): SkSegment | null {
+	let skStart: KeyBytes | null = null;
+	if (start !== null) {
+		const cmp = KeyCodec.compare(start.hk, hashKey);
+		if (cmp > 0) {
+			return null;
+		}
+		if (cmp === 0 && start.sk.length > 0) {
+			skStart = start.sk;
+		}
+	}
+	let skEnd: KeyBytes | null = null;
+	if (end !== null) {
+		const cmp = KeyCodec.compare(end.hk, hashKey);
+		if (cmp < 0) {
+			return null;
+		}
+		if (cmp === 0) {
+			// No sort key is below the empty sort key.
+			if (end.sk.length === 0 || (skStart !== null && KeyCodec.compare(skStart, end.sk) >= 0)) {
+				return null;
+			}
+			skEnd = end.sk;
+		}
+	}
+	return { start: skStart, end: skEnd };
+}
+
+/**
+ * The composite interval of the sort keys `[start, end)` of `hashKey`. An absent `start` is the empty
+ * sort key, the minimum. An absent `end` is the end of the hash key: the next hash key in byte order,
+ * `KeyCodec.after(hashKey)`, with the empty sort key.
+ */
+export function hashKeyCompositeInterval(hashKey: KeyBytes, start?: KeyBytes, end?: KeyBytes): CompositeInterval {
+	return {
+		start: { hk: hashKey, sk: start ?? NO_KEY },
+		end: end === undefined ? { hk: KeyCodec.after(hashKey), sk: NO_KEY } : { hk: hashKey, sk: end },
+	};
+}
+
+/**
+ * The storage interval of the sort keys `[start, end)` of `hashKey`, whose routingHash is `routingHash`.
+ * An absent bound is open. Use `KeyCodec.after` to make an inclusive bound half-open: no key is between
+ * `k` and `after(k)`, so `sk <= u` is `sk < after(u)`, and `sk > l` is `sk >= after(l)`.
+ */
+export function hashKeyInterval(routingHash: RoutingHash, hashKey: KeyBytes, start?: KeyBytes, end?: KeyBytes): FokosStorageInterval {
+	const interval = hashKeyCompositeInterval(hashKey, start, end);
+	return { start: { routingHash, ...interval.start }, end: { routingHash, ...interval.end! } };
+}
+
+/**
+ * The sort keys of `hashKey` inside a storage interval of its routingHash, as a half-open segment, or
+ * null when no sort key of `hashKey` is inside it. A null bound is open. A host reads the part of a
+ * visit for its own hash key with it.
+ */
+export function sortKeysOf(hashKey: KeyBytes, interval: FokosStorageInterval): SkSegment | null {
+	const { start, end } = interval;
+	const sameHash = end !== null && KeyCodec.compare(end.routingHash as KeyBytes, start.routingHash as KeyBytes) === 0;
+	return projectOnHashKey(
+		hashKey,
+		{ hk: start.hk ?? NO_KEY, sk: start.sk ?? NO_KEY },
+		sameHash ? { hk: end.hk ?? NO_KEY, sk: end.sk ?? NO_KEY } : null,
 	);
 }

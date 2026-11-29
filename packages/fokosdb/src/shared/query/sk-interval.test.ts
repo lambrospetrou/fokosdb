@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { KeyCodec } from "./key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
 import {
 	clipToChildRange,
 	cursorFallsInChild,

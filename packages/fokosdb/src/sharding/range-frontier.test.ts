@@ -1,20 +1,21 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
-import {
-	hashKeyInterval,
-	planRangeFrontier,
-	projectOnHashKey,
-	segmentIntersects,
-	startCmp,
-	endCmp,
-	type CompositeInterval,
-	type FrontierBase,
-	type PlannedVisit,
-} from "./range-frontier.js";
+import { planRangeFrontier, segmentIntersects, startCmp, endCmp, type FrontierBase, type PlannedVisit } from "./range-frontier.js";
+import { hashKeyCompositeInterval, projectOnHashKey, type CompositeInterval } from "./storage-position.js";
 import type { FokosPartitionRef } from "./route-context.js";
 import type { LearnedRangeSlice } from "./sharding-store.js";
-import type { SkInterval } from "./sk-interval.js";
+import type { SkInterval } from "../shared/query/sk-interval.js";
+
+/** The composite interval of a sort-key interval with inclusive bounds, as a host builds it with `KeyCodec.after`. */
+function hashKeyInterval(hashKey: KeyBytes, interval: SkInterval) {
+	const { lower, upper } = interval;
+	return hashKeyCompositeInterval(
+		hashKey,
+		lower === undefined ? undefined : lower.inclusive ? lower.value : KeyCodec.after(lower.value),
+		upper === undefined ? undefined : upper.inclusive ? KeyCodec.after(upper.value) : upper.value,
+	);
+}
 
 const kb = (s: string) => KeyCodec.encode(s);
 const k = (s: string | null): KeyBytes | null => (s === null ? null : kb(s));

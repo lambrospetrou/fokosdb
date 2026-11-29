@@ -23,29 +23,33 @@ export { isDestroyAbortError } from "../shared/cf-utils.js";
 export type { FokosRuntimeConstructorOptions } from "./runtime.js";
 export type {
 	FokosChild,
-	FokosGroupFailure,
-	FokosGroupPart,
+	FokosExecution,
 	FokosJob,
 	FokosLifecycle,
 	FokosLocalCall,
+	FokosLocalOperation,
 	FokosOperation,
-	FokosOperationBase,
+	FokosOperationGates,
 	FokosOperations,
 	FokosOwner,
-	FokosRangeVisit,
+	FokosPart,
+	FokosPartFailure,
+	FokosRoutedOperation,
+	FokosWalkInput,
 	FokosRepartitionPlan,
 	FokosRequestPromotionResult,
 	FokosRuntimeOptions,
 	FokosShardingHooks,
 	FokosSignals,
-	FokosStorageKey,
+	FokosStoragePosition,
 } from "./runtime-types.js";
 export { DEFAULT_RUNTIME_CONFIG, resolveRuntimeConfig } from "./runtime-config.js";
 export type { FokosMigrationPageBudget, FokosRuntimeConfig, FokosRuntimeConfigOverrides } from "./runtime-config.js";
 export { ROUTE_EVIDENCE_MAX_BYTES, RouteCollector, attachRouting, routedError, routeNodeBytes } from "./envelope.js";
 export type { FokosRoutedError } from "./envelope.js";
-export { hashKeyInterval, planRangeFrontier } from "./range-frontier.js";
-export type { CompositeInterval, FrontierBase, FrontierSegment, PlannedVisit } from "./range-frontier.js";
+export { planRangeFrontier } from "./range-frontier.js";
+export type { FrontierBase, FrontierSegment, PlannedVisit } from "./range-frontier.js";
+export type { CompositeInterval } from "./storage-position.js";
 export { FokosScheduler } from "./scheduler.js";
 export type { FokosSchedulerDeps } from "./scheduler.js";
 

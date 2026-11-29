@@ -4,6 +4,7 @@ import { FokosShardingClient } from "./client.js";
 import { SHARDING_ROUTING_CODES } from "./errors.js";
 import { KeyCodec, type KeyBytes } from "./key-codec.js";
 import { PartitionIdHelper, resolveRangePartitionContext } from "./partition-id.js";
+import { hashKeyInterval } from "./storage-position.js";
 import type { FokosRouteContext } from "./route-context.js";
 import type { FokosEnvelope } from "./runtime-types.js";
 import {
@@ -429,18 +430,12 @@ describe("topology cache — range entries", () => {
 		await t.settle();
 		expect(t.client.resolve({ hashKey, sortKey: k("h") }).doName).toBe(f.name("g", "k"));
 		expect(t.client.resolve({ hashKey, sortKey: k("a") }).doName).toBe(f.name(null, "g"));
-		const range = (lo: string, hi: string) =>
-			t.client.resolveRange({
-				hashKey,
-				descending: false,
-				interval: { lower: { value: k(lo), inclusive: true }, upper: { value: k(hi), inclusive: false } },
-			}).doName;
+		const routingHash = routingHashOf(hashKey, f.shardGroup, defaultRoutingHashSeedResolver);
+		const range = (lo: string, hi: string) => t.client.resolveRange(hashKeyInterval(routingHash, hashKey, k(lo), k(hi))).doName;
 		expect(range("h", "m")).toBe(f.name("g", "p"));
 		expect(range("a", "h")).toBe(f.name(null, null));
 		// With no upper bound, the request ends below the next hash key.
-		expect(t.client.resolveRange({ hashKey, descending: false, interval: { lower: { value: k("q"), inclusive: true } } }).doName).toBe(
-			f.name("p", null),
-		);
+		expect(t.client.resolveRange(hashKeyInterval(routingHash, hashKey, k("q"))).doName).toBe(f.name("p", null));
 	});
 
 	it("resolves a position like a key in the range tree, and a position with no hk to the first range partition", async () => {

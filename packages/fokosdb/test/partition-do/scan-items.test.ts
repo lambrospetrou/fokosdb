@@ -9,13 +9,13 @@ import type { StoredItem } from "../../src/shared/partition/partition-store.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { compareStorageKeys } from "../../src/sharding/storage-position.js";
-import type { FokosEnvelope, FokosStorageKey } from "../../src/sharding/runtime-types.js";
+import type { FokosEnvelope, FokosStoragePosition } from "../../src/sharding/runtime-types.js";
 import { kb } from "./helpers.js";
 import { CONTROLLED_NS, makePartition, withMigrationHeld, type TestPartition } from "./partition-harness.js";
 
 const ZERO = new Uint8Array(8);
 
-const stepRequest = (start: FokosStorageKey, overrides: Partial<ScanItemsRpcRequest> = {}): ScanItemsRpcRequest => ({
+const stepRequest = (start: FokosStoragePosition, overrides: Partial<ScanItemsRpcRequest> = {}): ScanItemsRpcRequest => ({
 	start,
 	startInclusive: true,
 	end: null,

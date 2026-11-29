@@ -318,22 +318,25 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	private operations(): FokosOperations<MaterializationOps> {
 		return {
 			applyLatestImages: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: { hashKey: item.hashKey, sortKey: item.sortKey } })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "collect",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: (parts) =>
+						mergeBatchParts(
+							parts,
+							{ write: true, self: () => this.selfPartition() },
+							{ acknowledged: [], failed: [], partitions: [] },
+							(out, result, offset) => {
+								out.acknowledged.push(...result.acknowledged.map((entry) => withOffset(entry, offset)));
+							},
+						),
+				},
 				whileMigrating: "throw",
 				admissionTag: "batch_write",
-				failurePolicy: "collect",
-				items: (req) => req.items.map((item) => ({ key: { hashKey: item.hashKey, sortKey: item.sortKey }, item })),
-				subRequest: (req, items) => ({ ...req, items: items as LatestImage[] }),
 				local: (req, call) => this.applyLatestImagesLocal(req, call),
-				merge: (parts) =>
-					mergeBatchParts(
-						parts,
-						{ write: true, self: () => this.selfPartition() },
-						{ acknowledged: [], failed: [], partitions: [] },
-						(out, result, offset) => {
-							out.acknowledged.push(...result.acknowledged.map((entry) => withOffset(entry, offset)));
-						},
-					),
 			},
 		};
 	}

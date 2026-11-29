@@ -68,10 +68,14 @@ export type {
 	FokosOperationSpec,
 	FokosPublicRoute,
 	FokosPublicRouting,
-	FokosRangeInput,
 	FokosRouteNode,
 	FokosRouting,
 	FokosServedRole,
+	FokosFootprint,
+	FokosSpan,
+	FokosStorageInterval,
+	FokosStoragePosition,
+	FokosVisit,
 } from "./runtime-types.js";
 export type { FokosAdminOutbox } from "./runtime-types.js";
 export type { FokosImportState, RouteKey } from "./repartition-types.js";
@@ -84,10 +88,9 @@ export type { FokosStoredTopologyEvent, FokosTopologyEvent } from "./topology-co
 export { TOPOLOGY_CACHE_BUDGET_BYTES, topologyGetForRangePath, topologyGetPath } from "./topology-cache.js";
 export type { FokosTopologyCacheOptions } from "./topology-cache.js";
 
-// ─── Sort-key intervals ───────────────────────────────────────────────────────
+// ─── Storage intervals ────────────────────────────────────────────────────────
 
-export { clipToChildRange, cursorFallsInChild, isChildFullyBeforeCursor, makeBoundaryCursor, rangeIntersects } from "./sk-interval.js";
-export type { FokosRangeCursor, SkInterval } from "./sk-interval.js";
+export { hashKeyInterval, sortKeysOf } from "./storage-position.js";
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 

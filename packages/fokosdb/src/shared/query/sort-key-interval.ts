@@ -1,6 +1,9 @@
 import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
-import type { SkInterval } from "../../sharding/sk-interval.js";
+import type { SkInterval } from "./sk-interval.js";
 import type { SortKeyCondition } from "../types.js";
+import type { RoutingHash } from "../../sharding/hash-primitives.js";
+import { hashKeyInterval } from "../../sharding/storage-position.js";
+import type { FokosStorageInterval } from "../../sharding/runtime-types.js";
 
 /**
  * Normalize a public `SortKeyCondition` into a byte-space `SkInterval`, or `null` for an
@@ -53,4 +56,18 @@ export function normalizeSkInterval(sort: SortKeyCondition | undefined, encode: 
 			return { lower: lo, upper: up };
 		}
 	}
+}
+
+/**
+ * The storage interval of the sort keys of `hashKey` inside `interval`. An inclusive bound becomes a
+ * half-open bound with `KeyCodec.after`: no key is between `k` and `after(k)`.
+ */
+export function sortKeyStorageInterval(routingHash: RoutingHash, hashKey: KeyBytes, interval: SkInterval): FokosStorageInterval {
+	const { lower, upper } = interval;
+	return hashKeyInterval(
+		routingHash,
+		hashKey,
+		lower === undefined ? undefined : lower.inclusive ? lower.value : KeyCodec.after(lower.value),
+		upper === undefined ? undefined : upper.inclusive ? KeyCodec.after(upper.value) : upper.value,
+	);
 }

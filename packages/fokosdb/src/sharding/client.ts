@@ -5,7 +5,7 @@ import { routedError } from "./envelope.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { tryWhile } from "durable-utils/retries";
 import { SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
-import type { KeyBytes } from "./key-codec.js";
+import { KeyCodec, type KeyBytes } from "./key-codec.js";
 import { routingHashOf, type RoutingHash, type RoutingHashSeedResolver } from "./hash-primitives.js";
 import type {
 	FokosImportState,
@@ -21,7 +21,7 @@ import { isRangePartition, resolveDescendantHashPartitionContext, resolveRangePa
 import { refOf, type FokosPartitionRef, type FokosRangeConfig, type FokosRouteContext, type FokosTopology } from "./route-context.js";
 import { storagePositionOf } from "./storage-position.js";
 import { FokosRouter, publicRouting } from "./router.js";
-import type { FokosEnvelope, FokosOperationSpec, FokosPublicRouting, FokosRangeInput, FokosStorageKey } from "./runtime-types.js";
+import type { FokosEnvelope, FokosOperationSpec, FokosPublicRouting, FokosStorageInterval, FokosStoragePosition } from "./runtime-types.js";
 import type { RepartitionKind } from "./sharding-store.js";
 import { cachedHashTopology, cachedRangeTopology, cutTopologyHint, type FokosTopologyCacheOptions } from "./topology-cache.js";
 import {
@@ -153,6 +153,9 @@ function awaitingData(e: unknown): boolean {
  * caller knows if its operation is idempotent. A client is cheap to make, so a caller can make one
  * for each request.
  */
+/** The empty key: the minimum `hk` or `sk` of a position. */
+const NO_KEY = KeyCodec.encodeOptional(undefined);
+
 export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 	#router: FokosRouter<TPolicy>;
 	#stub: FokosShardingClientOptions<TPolicy>["stub"];
@@ -183,19 +186,22 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 	 * `key` can be a position in the storage order. A position with no `hk` or `sk` gets the empty
 	 * key, which is the minimum, so in a range tree it resolves to the partition that holds the minimum.
 	 */
-	resolve(key: RouteKey | FokosStorageKey, opts?: FokosResolveOptions): FokosRouteContext<TPolicy> {
+	resolve(key: RouteKey | FokosStoragePosition, opts?: FokosResolveOptions): FokosRouteContext<TPolicy> {
 		const pos = storagePositionOf(key, this.#router.topology.shardGroup, this.#router.routingHashSeedResolver);
 		return this.#resolveKey(pos.routingHash, (view, cut) => rangePointLookup(view, pos, cut), true, opts?.speculative ?? true);
 	}
 
-	/** The deepest known partition that holds the whole interval. That partition plans the range frontier. */
-	resolveRange(input: FokosRangeInput): FokosRouteContext<TPolicy> {
-		return this.#resolveKey(
-			this.routingHashOf(input.hashKey),
-			(view, cut) => rangeIntervalLookup(view, input.hashKey, input.interval, cut),
-			true,
-			true,
-		);
+	/**
+	 * The deepest known partition that holds the whole interval. That partition plans the visits of the
+	 * interval. The interval must stay inside the routingHash of its start.
+	 */
+	resolveRange(interval: FokosStorageInterval): FokosRouteContext<TPolicy> {
+		const start = storagePositionOf(interval.start, this.#router.topology.shardGroup, this.#router.routingHashSeedResolver);
+		const { end } = interval;
+		// An end in another routingHash is the end of this routingHash.
+		const inside = end !== null && KeyCodec.compare(end.routingHash as KeyBytes, start.routingHash as unknown as KeyBytes) === 0;
+		const composite = { start, end: inside ? { hk: end.hk ?? NO_KEY, sk: end.sk ?? NO_KEY } : null };
+		return this.#resolveKey(start.routingHash, (view, cut) => rangeIntervalLookup(view, composite, cut), true, true);
 	}
 
 	/** The routingHash of a hash key in the shard group of this client: the first part of its position. */
@@ -314,23 +320,24 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 
 	// ─── resolve, send, retry, unwrap ─────────────────────────────────────────
 
-	/** `key` can be a position in the storage order, for an operation whose `key(req)` gives a position. */
+	/** `key` can be a position in the storage order, for an operation whose footprint is a `position` span. */
 	async point<K extends keyof Ops & string>(
 		op: K,
-		key: RouteKey | FokosStorageKey,
+		key: RouteKey | FokosStoragePosition,
 		req: Ops[K]["req"],
 		opts?: FokosCallOptions,
 	): Promise<FokosCallResult<Ops[K]["res"]>> {
 		return await this.send(op, this.resolve(key), req, "routingHash" in key ? [] : [key], opts);
 	}
 
+	/** Sends a request whose footprint is `interval` to the deepest known partition that holds it. */
 	async range<K extends keyof Ops & string>(
 		op: K,
-		input: FokosRangeInput,
+		interval: FokosStorageInterval,
 		req: Ops[K]["req"],
 		opts?: FokosCallOptions,
 	): Promise<FokosCallResult<Ops[K]["res"]>> {
-		return await this.send(op, this.resolveRange(input), req, [], opts);
+		return await this.send(op, this.resolveRange(interval), req, [], opts);
 	}
 
 	/**

@@ -10,10 +10,10 @@
  * are composite keys. The planner plans on that axis: the request is a half-open composite interval,
  * and a visit is a composite segment.
  */
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
+import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
 import type { FokosPartitionRef } from "./route-context.js";
 import type { LearnedRangeSlice } from "./sharding-store.js";
-import type { SkInterval } from "./sk-interval.js";
+import type { CompositeInterval } from "./storage-position.js";
 
 /** One partition of the durable cover: a direct child of a range router, a range root, or this partition. */
 export type FrontierBase = {
@@ -22,9 +22,6 @@ export type FrontierBase = {
 	end: FokosCompositeKey | null;
 	speculative: boolean;
 };
-
-/** A half-open interval `[start, end)` of composite keys inside one routingHash. A null end has no upper bound. */
-export type CompositeInterval = { start: FokosCompositeKey; end: FokosCompositeKey | null };
 
 /** One segment of the cover: its target, and the bounds of the partition or learned slice that serves it. A null bound is open. */
 export type FrontierSegment = {
@@ -68,57 +65,6 @@ export function isStrictSubSlice(
 	return startRel >= 0 && endRel <= 0 && (startRel > 0 || endRel < 0);
 }
 
-/** A sort-key interval `[start, end)` of one hash key. A null edge is unbounded. */
-export type SkSegment = { start: KeyBytes | null; end: KeyBytes | null };
-
-/**
- * The sort keys of `hashKey` inside the composite interval `[start, end)`, or null when no sort key of
- * `hashKey` is inside it. An edge of another hash key becomes unbounded, and the empty sort key as a
- * start is the unbounded start.
- */
-export function projectOnHashKey(hashKey: KeyBytes, start: FokosCompositeKey | null, end: FokosCompositeKey | null): SkSegment | null {
-	let skStart: KeyBytes | null = null;
-	if (start !== null) {
-		const cmp = KeyCodec.compare(start.hk, hashKey);
-		if (cmp > 0) {
-			return null;
-		}
-		if (cmp === 0 && start.sk.length > 0) {
-			skStart = start.sk;
-		}
-	}
-	let skEnd: KeyBytes | null = null;
-	if (end !== null) {
-		const cmp = KeyCodec.compare(end.hk, hashKey);
-		if (cmp < 0) {
-			return null;
-		}
-		if (cmp === 0) {
-			// No sort key is below the empty sort key.
-			if (end.sk.length === 0 || (skStart !== null && KeyCodec.compare(skStart, end.sk) >= 0)) {
-				return null;
-			}
-			skEnd = end.sk;
-		}
-	}
-	return { start: skStart, end: skEnd };
-}
-
-/**
- * The composite interval of the sort keys of `hashKey` inside `interval`. An inclusive bound becomes
- * a half-open bound with `KeyCodec.after`: no key is between `k` and `after(k)`. An open lower bound
- * starts at the empty sort key, and an open upper bound ends before the next hash key, `after(hashKey)`.
- */
-export function hashKeyInterval(hashKey: KeyBytes, interval: SkInterval): CompositeInterval {
-	const { lower, upper } = interval;
-	const startSk = lower === undefined ? NO_KEY : lower.inclusive ? lower.value : KeyCodec.after(lower.value);
-	const end =
-		upper === undefined
-			? { hk: KeyCodec.after(hashKey), sk: NO_KEY }
-			: { hk: hashKey, sk: upper.inclusive ? KeyCodec.after(upper.value) : upper.value };
-	return { start: { hk: hashKey, sk: startSk }, end };
-}
-
 /** True when `[start, end)` and `interval` have a key in common. A null bound is open. */
 export function segmentIntersects(start: FokosCompositeKey | null, end: FokosCompositeKey | null, interval: CompositeInterval): boolean {
 	return (
@@ -136,8 +82,6 @@ function holds(
 ): boolean {
 	return startCmp(start, innerStart) <= 0 && endCmp(end, innerEnd) >= 0;
 }
-
-const NO_KEY = KeyCodec.encodeOptional(undefined);
 
 /**
  * Plans the visits of one request for the composite interval `interval`.
