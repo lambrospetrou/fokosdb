@@ -32,7 +32,7 @@ import { factsAggregateSql, factsOfRow, itemFacts, ITEMS_MODEL, type ItemFacts, 
 import { RANGE_BUCKET_MIN_ITEMS, ItemStats, type ItemSource } from "./item-stats.js";
 import type { TransactionOperationType } from "../transaction-wire-types.js";
 import type { FokosStorageInterval } from "../../sharding/runtime-types.js";
-import type { FokosRangeCursor } from "../../sharding/sk-interval.js";
+import type { FokosRangeCursor } from "../query/sk-interval.js";
 
 // Public-read data projection: json rows decode to JSON text; bytes/text pass through untouched.
 const DATA_SELECT_DECODED = `CASE WHEN data_kind = ${JSON_KIND_CODE} THEN json(data) ELSE data END AS data`;

@@ -10,7 +10,7 @@ import {
 	type FokosShardingActions,
 	type FokosShardingHooks,
 	type FokosShardingRpc,
-	type FokosStorageKey,
+	type FokosStoragePosition,
 	type KeyBytes,
 	fokosTopologyEntrypointFetch,
 } from "../../src/sharding/index-server.js";
@@ -49,7 +49,7 @@ export type CounterOps = {
 	 */
 	locate: {
 		req: { routingHash: Uint8Array };
-		res: FokosStorageKey | null;
+		res: FokosStoragePosition | null;
 	};
 	incrementMany: {
 		req: { items: Array<{ hashKey: KeyBytes; amount: number }> };
@@ -220,9 +220,9 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 		const sql = this.ctx.storage.sql;
 		return {
 			increment: {
-				shape: "point",
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: NO_SORT_KEY } }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
-				key: (req) => ({ hashKey: req.hashKey, sortKey: NO_SORT_KEY }),
 				local: (req, call) => {
 					const key = KeyCodec.decode(req.hashKey) as string;
 					const current = sql.exec<{ val: number }>("SELECT val FROM counters WHERE key = ?", key).toArray()[0]?.val ?? 0;
@@ -235,19 +235,39 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 				},
 			},
 			locate: {
-				shape: "point",
+				footprint: (req) => [{ kind: "position", position: { routingHash: req.routingHash } }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
 				admissionTag: "locate",
-				key: (req) => ({ routingHash: req.routingHash }),
 				local: (req, call) => call.ownedSliceEnd({ routingHash: req.routingHash }),
 			},
 			incrementMany: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: { hashKey: item.hashKey, sortKey: NO_SORT_KEY } })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "collect",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: (parts) => {
+						const out: CounterOps["incrementMany"]["res"] = { applied: [], failed: [] };
+						for (const part of parts) {
+							if ("result" in part) {
+								out.applied.push(...part.result.applied);
+								out.failed.push(...part.result.failed);
+								continue;
+							}
+							out.failed.push({
+								target: part.target === "local" ? "local" : part.target.doName,
+								keys: part.request.items.map((item) => KeyCodec.decode(item.hashKey) as string),
+								message: String((part.error as Error | undefined)?.message),
+								raiser: routedError(part.error)?.routing.servedBy[0]?.ref.doName ?? null,
+							});
+						}
+						return out;
+					},
+				},
 				whileMigrating: "throw",
 				admissionTag: "increment_many",
-				failurePolicy: "collect",
-				items: (req) => req.items.map((item) => ({ key: { hashKey: item.hashKey, sortKey: NO_SORT_KEY }, item })),
-				subRequest: (req, items) => ({ items: items as CounterOps["incrementMany"]["req"]["items"] }),
 				local: (req) => {
 					const keys = req.items.map((item) => KeyCodec.decode(item.hashKey) as string);
 					if (keys.some((key) => key.startsWith("throw-"))) {
@@ -259,23 +279,6 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 						return { key: keys[i], val };
 					});
 					return { applied, failed: [] };
-				},
-				merge: (parts) => {
-					const out: CounterOps["incrementMany"]["res"] = { applied: [], failed: [] };
-					for (const part of parts) {
-						if ("result" in part) {
-							out.applied.push(...part.result.applied);
-							out.failed.push(...part.result.failed);
-							continue;
-						}
-						out.failed.push({
-							target: part.target === "local" ? "local" : part.target.doName,
-							keys: part.request.items.map((item) => KeyCodec.decode(item.hashKey) as string),
-							message: String((part.error as Error | undefined)?.message),
-							raiser: routedError(part.error)?.routing.servedBy[0]?.ref.doName ?? null,
-						});
-					}
-					return out;
 				},
 			},
 		};
@@ -312,11 +315,12 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 					}
 				},
 			},
-			admit: ({ admissionTag, keys }) => {
-				if (admissionTag === "locate" && keys.length > 0) {
+			admit: ({ admissionTag, spans }) => {
+				if (admissionTag === "locate" && spans.some((span) => span.kind !== "position")) {
 					return { reject: new Error("counter host: admission got a key for a position") };
 				}
-				return admissionTag === "increment_many" && keys.some((key) => (KeyCodec.decode(key.hashKey) as string).startsWith("refuse-"))
+				return admissionTag === "increment_many" &&
+					spans.some((span) => span.kind === "item" && (KeyCodec.decode(span.key.hashKey) as string).startsWith("refuse-"))
 					? { reject: new Error("counter host: admission refuses the part") }
 					: "allow";
 			},

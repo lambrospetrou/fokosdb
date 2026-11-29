@@ -18,6 +18,7 @@ import type {
 	FokosEnvelope,
 	FokosLifecycle,
 	FokosOperations,
+	FokosSpan,
 	FokosPublicRouting,
 	FokosShardingHooks,
 	FokosStorageInterval,
@@ -405,6 +406,11 @@ function tokenKey(token: string): RouteKey {
 	return { hashKey: encodeHashKey(token, DEFAULT_LIMITS), sortKey: NO_SORT_KEY };
 }
 
+/** The span of a coordinator request: the hash key of its token. A coordinator never splits a hash key by sort key. */
+function tokenSpan(token: string): FokosSpan {
+	return { kind: "hash_key", hashKey: encodeHashKey(token, DEFAULT_LIMITS) };
+}
+
 /**
  * The operations of the coordinator. Both are keyed by the idempotency token, and both handlers
  * await partitions, so each durable transition tests ownership itself (see `transition`).
@@ -699,18 +705,18 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	private operations(): FokosOperations<CoordinatorOps> {
 		return {
 			initiateWrite: {
-				shape: "point",
+				footprint: (req) => [tokenSpan(req.clientRequestToken)],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
 				localMode: "async",
 				admissionTag: "write",
-				key: (req) => tokenKey(req.clientRequestToken),
 				local: async (req) => await this.initiateWriteLocal(req),
 			},
 			recoverTransaction: {
-				shape: "point",
+				footprint: (req) => [tokenSpan(req.idempotencyToken)],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
 				localMode: "async",
-				key: (req) => tokenKey(req.idempotencyToken),
 				local: async (req) => await this.recoverTransactionLocal(this.routingHashOfToken(req.idempotencyToken), req.transactionId),
 			},
 		};
@@ -758,12 +764,14 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 			// A coordinator accepts up to 10% above its split threshold, so the requests that trigger the
 			// split complete. Above that it refuses a NEW transaction only: a replay reads the ledger and
 			// writes nothing, so it still gets its answer. The ledger read runs only above the threshold.
-			admit: ({ admissionTag, keys, policy }) => {
+			admit: ({ admissionTag, spans, policy }) => {
 				if (admissionTag !== "write" || sql.databaseSize <= maxBytes(policy) * ADMISSION_MARGIN) {
 					return "allow";
 				}
-				const token = KeyCodec.decode(keys[0].hashKey) as string;
-				if (this.hasStateRowForToken(this.fokos.routingHashForKey(keys[0].hashKey), token)) {
+				const [span] = spans;
+				invariant(span?.kind === "hash_key", "fokos/tc.admit: a coordinator request has one hash_key span");
+				const token = KeyCodec.decode(span.hashKey) as string;
+				if (this.hasStateRowForToken(this.fokos.routingHashForKey(span.hashKey), token)) {
 					return "allow";
 				}
 				return {

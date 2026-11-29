@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { FokosShardingClient, KeyCodec } from "fokosdb/sharding/client";
+import { FokosShardingClient, KeyCodec, hashKeyInterval } from "fokosdb/sharding/client";
 import type { SearchOps, SearchPolicy, SearchStats } from "./search-host.js";
 import { collectTree, jsonBody, retryWhileMigrating, topologyOf, traceOf, type TreeNode } from "./shared.js";
 
@@ -96,15 +96,13 @@ searchRoutes.post("/search", async (c) => {
 		end: body.to ?? null,
 		limit: Math.min(body.limit ?? MAX_HITS, MAX_HITS),
 	};
-	// The same range that the `search` operation of the host reads from the request.
-	const input = {
+	// The same interval that the footprint of the `search` operation of the host gives.
+	const input = hashKeyInterval(
+		search.routingHashOf(hashKey),
 		hashKey,
-		interval: {
-			lower: req.start === null ? undefined : { value: KeyCodec.encode(req.start), inclusive: true },
-			upper: req.end === null ? undefined : { value: KeyCodec.encode(req.end), inclusive: false },
-		},
-		descending: true,
-	};
+		req.start === null ? undefined : KeyCodec.encode(req.start),
+		req.end === null ? undefined : KeyCodec.encode(req.end),
+	);
 	const { value, routing } = await search.range("search", input, req);
 	if (value.error) return c.json({ success: false, error: `invalid query: ${value.error}` });
 

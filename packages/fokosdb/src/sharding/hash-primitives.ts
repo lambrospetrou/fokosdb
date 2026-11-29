@@ -19,7 +19,7 @@ declare const ROUTING_HASH_BRAND: unique symbol;
 /**
  * A routingHash: the xxHash64 of an encoded hash key, seeded per shard group, as 8 bytes,
  * most significant byte first. The brand separates it from `KeyBytes` and from the interval bounds
- * of `FokosStorageKey`, which are positions in the storage order and can be shorter.
+ * of `FokosStoragePosition`, which are positions in the storage order and can be shorter.
  */
 export type RoutingHash = Uint8Array & { readonly [ROUTING_HASH_BRAND]: true };
 

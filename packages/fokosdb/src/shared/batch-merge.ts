@@ -1,8 +1,8 @@
 /**
- * The merge of the parts of a batch `group` operation with the failure policy `collect`. A host that
+ * The merge of the parts of a batch `fan_out` operation with the failure policy `collect`. A host that
  * answers in the batch shape (`failed` and `partitions` lists, items by `opIndex`) joins its parts here.
  */
-import type { FokosGroupFailure, FokosGroupPart } from "../sharding/runtime-types.js";
+import type { FokosPartFailure, FokosPart } from "../sharding/runtime-types.js";
 import { routedError } from "../sharding/envelope.js";
 import { isRangePartition } from "../sharding/partition-id.js";
 import type { BatchUnprocessedCode } from "./batch-api-types.js";
@@ -37,7 +37,7 @@ export function mergeBatchParts<
 	Req extends { items: Array<{ opIndex: number }> },
 	Res extends { failed: BatchFailure[]; partitions: WirePartitionMeta[] },
 >(
-	parts: Array<FokosGroupPart<Req, Res> | FokosGroupFailure<Req>>,
+	parts: Array<FokosPart<Req, Res> | FokosPartFailure<Req>>,
 	opts: { write: boolean; self: () => WirePartitionMeta },
 	out: Res,
 	addLists: (out: Res, result: Res, offset: number) => void,

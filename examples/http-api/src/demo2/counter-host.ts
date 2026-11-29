@@ -124,9 +124,9 @@ export class CounterPartitionDO extends ShardedDurableObject<CounterPolicy, Coun
 		const sql = this.ctx.storage.sql;
 		return {
 			increment: {
-				shape: "point",
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: NO_SORT_KEY } }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
-				key: (req) => ({ hashKey: req.hashKey, sortKey: NO_SORT_KEY }),
 				local: (req, call) => {
 					const key = KeyCodec.decode(req.hashKey) as string;
 					const routingHash = this.fokos.routingHashForKey(req.hashKey);

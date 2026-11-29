@@ -12,7 +12,6 @@ import type { FokosPartitionIdentity, FokosPartitionRef, FokosRouteContext } fro
 import type { FokosSlice } from "./repartition-slice.js";
 import type { FokosImportState, MigrationHost, RouteKey } from "./repartition-types.js";
 import type { RepartitionKind, RepartitionState } from "./sharding-store.js";
-import type { FokosRangeCursor, SkInterval } from "./sk-interval.js";
 import type { FokosRuntimeConfigOverrides } from "./runtime-config.js";
 import type { RangeAncestorInfo } from "./types.js";
 import type { FokosTopologyCacheOptions } from "./topology-cache.js";
@@ -101,46 +100,56 @@ export type FokosOwner =
 export type FokosChild = { ref: FokosPartitionRef; start: FokosCompositeKey | null; end: FokosCompositeKey | null };
 
 /**
- * A position in the storage order `(routingHash, hk, sk)`. An absent `hk` or `sk` is the empty key, the
- * minimum. `routingHash` is a `RoutingHash` for a bound at a routingHash edge, but a bound can also be the
- * empty byte string, so the field stays unbranded. The host treats it as opaque bytes: the first
- * primary-key column of its rows.
+ * A position in the storage order `(routingHash, hk, sk)`, in its public form. An absent `hk` or `sk` is the
+ * empty key, the minimum. The value comes from a host or over RPC, and an RPC does not keep the brand of a
+ * `RoutingHash`, so `routingHash` is plain bytes here. The runtime checks it one time, when it normalizes the
+ * position. The host treats it as opaque bytes: the first primary-key column of its rows.
  */
-export type FokosStorageKey = { routingHash: Uint8Array; hk?: KeyBytes; sk?: KeyBytes };
+export type FokosStoragePosition = { routingHash: Uint8Array; hk?: KeyBytes; sk?: KeyBytes };
 
 /**
- * A `FokosStorageKey` after normalization: `routingHash` is a checked 8-byte `RoutingHash`, and an absent
- * `hk` or `sk` is the empty key. The range lookups use it as their composite key, so they make no copy of it.
+ * Internal. A `FokosStoragePosition` after normalization: `routingHash` is a checked 8-byte `RoutingHash`,
+ * and an absent `hk` or `sk` is the empty key. The range lookups use it as their composite key, so they
+ * make no copy of it.
  */
-export type FokosStoragePosition = FokosCompositeKey & { routingHash: RoutingHash };
+export type NormalizedPosition = FokosCompositeKey & { routingHash: RoutingHash };
 
 /** A half-open storage interval. A null end has no upper bound. */
-export type FokosStorageInterval = { start: FokosStorageKey; end: FokosStorageKey | null };
+export type FokosStorageInterval = { start: FokosStoragePosition; end: FokosStoragePosition | null };
+
+// ─── the footprint ───────────────────────────────────────────────────────────
 
 /**
- * One range request. The interval keeps its inclusive and exclusive bounds: an inclusive upper bound
- * that equals a child's start boundary must still visit that child, which a half-open pair cannot say.
- */
-export type FokosRangeInput = {
-	hashKey: KeyBytes;
-	interval: SkInterval;
-	descending: boolean;
-	/** The resume cursor of the request, when it carries one. The read-through gate validates it against the caller slice. */
-	cursor?: FokosRangeCursor | null;
-};
-
-/**
- * One planned visit of a range frontier.
+ * One element of the footprint of a request. The runtime gives each span its position in the footprint
+ * (the footprint index), so a host finds the part of its request that a span stands for without a copy
+ * of that part in the span. See `split`.
  *
- * `start` and `end` are the half-open sort-key segment of the requested hash key that this visit
- * covers, inside the immutable interval of the target partition. A visit that fills a gap of the learned hierarchy covers only that
- * gap and not the whole interval of its target, so two visits never serve one sort key twice. The host
- * clips its request to the segment.
+ * A consumer of a value of this type must have a default branch: a later version can add a kind.
  */
-export type FokosRangeVisit = {
+export type FokosSpan =
+	/** An item. The runtime hashes `key.hashKey`. */
+	| { kind: "item"; key: RouteKey }
+	/**
+	 * Every position of one hash key, for a host that routes by a hash key with no sort key. It routes as
+	 * the start of the hash key does. It cannot route inside a range tree: the runtime refuses it there.
+	 */
+	| { kind: "hash_key"; hashKey: KeyBytes }
+	/** A position that names no item, for example the start of a slice read. */
+	| { kind: "position"; position: FokosStoragePosition }
+	/** A half-open storage interval inside one routingHash. `hashKeyInterval` builds the interval of one hash key. */
+	| { kind: "interval"; interval: FokosStorageInterval };
+
+/** The spans of one request, in the order of the request. */
+export type FokosFootprint<S extends FokosSpan = FokosSpan> = readonly S[];
+
+/**
+ * One planned visit of a request: one target partition, or this partition, with the spans that it
+ * serves. An interval span is clipped to the part that the target serves, so two visits never serve
+ * one position twice.
+ */
+export type FokosVisit<S extends FokosSpan = FokosSpan> = {
 	target: FokosPartitionRef | "local";
-	start: KeyBytes | null;
-	end: KeyBytes | null;
+	spans: readonly S[];
 	speculative: boolean;
 };
 
@@ -214,18 +223,24 @@ export type FokosLocalCall = {
 	 * during a read-through. The slice of a hash scope ends at the first routingHash after `pos` whose
 	 * promotion has cut over. It throws on a router, which owns no slice.
 	 */
-	ownedSliceEnd(pos: FokosStorageKey): FokosStorageKey | null;
+	ownedSliceEnd(pos: FokosStoragePosition): FokosStoragePosition | null;
+	/**
+	 * The spans of the footprint that this call serves: the spans of its sub-request, with each interval
+	 * clipped to the part that this partition serves. Empty for a `local` operation and for `beforeForward`.
+	 */
+	readonly spans: readonly FokosSpan[];
 };
 
 export type FokosOperationWhileMigrating = "throw" | "read_source";
 
-export type FokosOperationBase<Req, Res> = {
+/** The gates of a routed operation: what the runtime does around its handler. */
+export type FokosOperationGates<Req, Res> = {
 	/**
 	 * "throw": while this partition imports, throw `partition_migrating`.
 	 * "read_source": while this partition imports, run the same operation on the source partition.
 	 */
 	whileMigrating: FokosOperationWhileMigrating;
-	/** The operation never writes partitioned data. Required for `whileMigrating: "read_source"`. */
+	/** The operation never writes partitioned data. Required for `whileMigrating: "read_source"` and for a `walk`. */
 	readOnly?: boolean;
 	/** Opaque to the runtime. Passed to `hooks.admit`. */
 	admissionTag?: string;
@@ -237,8 +252,8 @@ export type FokosOperationBase<Req, Res> = {
 	local(req: Req, call: FokosLocalCall): Res | Promise<Res>;
 	/**
 	 * Runs on every partition the request passes through, owner or router, after admission and before
-	 * the first remote call. For host work that is keyed by something other than a route key. It must
-	 * not write partitioned data by key. Its result is discarded.
+	 * the first remote call. For host work that is keyed by something other than a span. It must not
+	 * write partitioned data by key. Its result is discarded.
 	 */
 	beforeForward?(req: Req, call: FokosLocalCall): void;
 	/**
@@ -248,120 +263,130 @@ export type FokosOperationBase<Req, Res> = {
 	forward?(stub: DurableObjectStub, target: FokosRouteContext<unknown>, req: Req): Promise<FokosEnvelope<Res>>;
 };
 
-/** One remote or local part of a `group` operation, as `merge` receives it. */
-export type FokosGroupPart<Req, Res> = { target: FokosPartitionRef | "local"; request: Req; result: Res };
+/** One remote or local part of a `fan_out` operation, as `merge` receives it. */
+export type FokosPart<Req, Res> = { target: FokosPartitionRef | "local"; request: Req; result: Res };
 
 /**
- * One part of a `group` operation with the failure policy `collect` that failed: its admission or its
+ * One part of a `fan_out` operation with the failure policy `collect` that failed: its admission or its
  * local handler threw, or its forward still failed after the cache-miss fallbacks. `error` takes the
  * place of the result. A remote error keeps the routing of the partition that raised it, with that
  * partition at the head of `servedBy`.
  */
-export type FokosGroupFailure<Req> = { target: FokosPartitionRef | "local"; request: Req; error: unknown };
+export type FokosPartFailure<Req> = { target: FokosPartitionRef | "local"; request: Req; error: unknown };
 
-type FokosGroupBase<Req, Res> = FokosOperationBase<Req, Res> & {
+type FokosFanOutBase<Req, Res, S extends FokosSpan> = {
 	/**
-	 * A group can fan out to several owners. One owner can apply before another fails.
-	 * The runtime or caller can then retry a sub-request. Each key's local effect must
-	 * be safe to repeat, even when Bloom routing is off.
+	 * Each owner gets one sub-request with all its spans, and one owner can apply before another fails.
+	 * The runtime or the caller can then retry a sub-request, so the local effect of each span must be
+	 * safe to repeat.
 	 */
-	shape: "group";
+	kind: "fan_out";
 	/**
-	 * Splits the request into its items. Each `key` selects the owner of its `item`. The runtime
-	 * groups the items by owner and gives each group, in input order, to `subRequest`.
+	 * Builds the request for one owner: `req` with only `spans`, the spans of that owner in input order.
+	 * `footprintIndexes[i]` is the position of `spans[i]` in `footprint(req)`. A host that builds its
+	 * footprint from a list of the request reads that part of the request by the index, for example
+	 * `footprintIndexes.map((i) => req.items[i])`. Keep the fields of `req` that are the same for each
+	 * span, for example a transaction id. The runtime calls it for the local part, for each forward to a
+	 * remote owner, and for the request that a failed part gives to `merge`. Each call must give a new
+	 * object, and must not change `req`.
 	 */
-	items(req: Req): Array<{ key: RouteKey; item: unknown }>;
-	/**
-	 * Builds the request for one owner: `req` with only `items`, the `item` values that `items(req)`
-	 * returned for the keys of that owner. Keep the fields of `req` that are the same for each item, for
-	 * example a transaction id or a producer epoch. The runtime calls it for the local part, for each
-	 * forward to a remote owner, and for the request that a failed part gives to `merge`. Each call
-	 * must give a new object, and must not change `req`.
-	 *
-	 * For example, `{ txId: "t1", items: [a, b, c] }` with `a` and `c` on owner X and `b` on owner Y
-	 * gives `subRequest(req, [a, c])` for X and `subRequest(req, [b])` for Y, and each returns
-	 * `{ txId: "t1", items: [...] }`.
-	 */
-	subRequest(req: Req, items: unknown[]): Req;
+	split(req: Req, spans: readonly S[], footprintIndexes: readonly number[]): Req;
+	/** A request with no spans. "local": the handler runs here. `{ answer }`: the runtime answers with no handler. */
+	onEmpty: "local" | { answer: Res };
 };
 
-export type FokosOperation<Req, Res> =
-	| (FokosOperationBase<Req, Res> & {
-			shape: "point";
-			/**
-			 * The key that routes the request, or a position in the storage order. A position names no
-			 * item, so its admission gets `keys: []`.
-			 */
-			key(req: Req): RouteKey | FokosStorageKey;
-	  })
-	| (FokosGroupBase<Req, Res> & {
-			/** Each part carries the sub-request it was given, so a merge can answer for every item. */
-			merge(parts: Array<FokosGroupPart<Req, Res>>): Res;
-			/** "fail_fast": stop at the first failure. "attempt_all": run every group, then throw if any failed. */
+/**
+ * How the runtime runs the owners of the spans. A consumer of a value of this type must have a default
+ * branch: a later version can add a kind.
+ */
+export type FokosExecution<Req, Res, S extends FokosSpan = FokosSpan> =
+	/** All spans must have one owner, which gets the whole request. */
+	| {
+			kind: "one_owner";
+			/** The answer when the spans have more than one owner. Returned, never thrown. Absent: `partition_misrouted`. */
+			onManyOwners?: { answer: Res };
+	  }
+	| (FokosFanOutBase<Req, Res, S> & {
+			/** Each part carries the sub-request it was given, so a merge can answer for every span. */
+			merge(parts: Array<FokosPart<Req, Res>>): Res;
+			/** "fail_fast": stop at the first failure. "attempt_all": run every part, then throw if any failed. */
 			failurePolicy: "fail_fast" | "attempt_all";
 	  })
-	| (FokosGroupBase<Req, Res> & {
+	| (FokosFanOutBase<Req, Res, S> & {
 			/**
 			 * Gets every part, the failed parts included, and must not throw: `dispatch` returns its
 			 * result. A part that fails does not stop the other parts.
 			 */
-			merge(parts: Array<FokosGroupPart<Req, Res> | FokosGroupFailure<Req>>): Res;
+			merge(parts: Array<FokosPart<Req, Res> | FokosPartFailure<Req>>): Res;
 			/**
-			 * "collect": run every group, and give each failed part to `merge` in place of its result.
+			 * "collect": run every part, and give each failed part to `merge` in place of its result.
 			 * An error that `dispatch` throws then means that no handler ran on this partition or below it.
 			 */
 			failurePolicy: "collect";
 	  })
-	| (FokosOperationBase<Req, Res> & {
-			shape: "single_owner";
-			items(req: Req): Array<{ key: RouteKey }>;
-			/** The answer when the items span more than one partition. Returned, never thrown. */
-			notApplicable: Res;
-	  })
-	| (FokosOperationBase<Req, Res> & {
-			shape: "range";
-			whileMigrating: Extract<FokosOperationWhileMigrating, "read_source">;
-			readOnly: true;
-			range(req: Req): FokosRangeInput;
-			/** Restricts the request to one planned visit. */
-			clip(req: Req, visit: FokosRangeVisit): Req;
-			/**
-			 * Owns budgets, cursors, visit order, early exit, and result folding. It reaches partitions only
-			 * through the tracked functions in `input`.
-			 */
-			walk(input: {
-				request: Req;
-				visits: readonly FokosRangeVisit[];
-				/** This callback does not use a receiver. TypeScript removes `this: void` from JavaScript output. */
-				local(this: void, req: Req): Res | Promise<Res>;
-				/**
-				 * The part this visit answered. The runtime collects the route evidence of the visit into
-				 * the routing of the whole walk, which `dispatch` returns, so the host folds a forwarded
-				 * part exactly as it folds a local one. This callback does not use a receiver. TypeScript
-				 * removes `this: void` from JavaScript output.
-				 */
-				forward(this: void, visit: FokosRangeVisit, req: Req): Promise<Res>;
-			}): Promise<Res>;
-	  })
+	/**
+	 * The host visits the owners of one interval span in storage order, and owns the budget, the early
+	 * exit, and the folding of the answers. Read-only.
+	 */
 	| {
-			shape: "local";
-			/** Can be async: a `local` shape has no owner resolution to race against. */
-			local(req: Req, call: FokosLocalCall): Res | Promise<Res>;
+			kind: "walk";
+			order(req: Req): "asc" | "desc";
 			/**
-			 * Answers behind the destroy fence. Only a `local` operation can set this: it runs no remote
-			 * work, so it cannot add a repartition target after the fence.
+			 * Restricts the request to the spans of one visit, which are clipped to the part that the visit
+			 * serves. `footprintIndexes[i]` is the position of `spans[i]` in `footprint(req)`.
 			 */
-			allowedWhileDestroying?: boolean;
-			/**
-			 * "throw": while this partition imports, throw `partition_migrating`. Unset: a `local`
-			 * operation runs during an import, which only a handler that touches no imported rows can do.
-			 */
-			whileMigrating?: Extract<FokosOperationWhileMigrating, "throw">;
+			split(req: Req, spans: readonly S[], footprintIndexes: readonly number[]): Req;
+			walk(input: FokosWalkInput<Req, Res, S>): Promise<Res>;
 	  };
 
-/** The host's own declaration of its operations. Every other signature derives from it. */
-export type FokosOperationSpec = Record<string, { req: unknown; res: unknown }>;
-export type FokosOperations<Ops extends FokosOperationSpec> = { [K in keyof Ops]: FokosOperation<Ops[K]["req"], Ops[K]["res"]> };
+export type FokosWalkInput<Req, Res, S extends FokosSpan = FokosSpan> = {
+	request: Req;
+	visits: readonly FokosVisit<S>[];
+	/** This callback does not use a receiver. TypeScript removes `this: void` from JavaScript output. */
+	local(this: void, req: Req): Res | Promise<Res>;
+	/**
+	 * The part this visit answered. The runtime collects the route evidence of the visit into the
+	 * routing of the whole walk, which `dispatch` returns, so the host folds a forwarded part exactly as
+	 * it folds a local one. This callback does not use a receiver.
+	 */
+	forward(this: void, visit: FokosVisit<S>, req: Req): Promise<Res>;
+};
+
+/** An operation that the runtime routes: its footprint, its execution, and its gates. */
+export type FokosRoutedOperation<Req, Res, S extends FokosSpan = FokosSpan> = FokosOperationGates<Req, Res> & {
+	/** The spans of the request. The runtime calls it at each hop, so it must be pure and deterministic. */
+	footprint(req: Req): FokosFootprint<S>;
+	execution: FokosExecution<Req, Res, S>;
+};
+
+/** An operation that runs on this partition only. It has no footprint. */
+export type FokosLocalOperation<Req, Res> = {
+	execution: { kind: "local" };
+	/** Can be async: a `local` operation has no owner resolution to race against. */
+	local(req: Req, call: FokosLocalCall): Res | Promise<Res>;
+	/**
+	 * Answers behind the destroy fence. Only a `local` operation can set this: it runs no remote
+	 * work, so it cannot add a repartition target after the fence.
+	 */
+	allowedWhileDestroying?: boolean;
+	/**
+	 * "throw": while this partition imports, throw `partition_migrating`. Unset: a `local`
+	 * operation runs during an import, which only a handler that touches no imported rows can do.
+	 */
+	whileMigrating?: Extract<FokosOperationWhileMigrating, "throw">;
+};
+
+export type FokosOperation<Req, Res, S extends FokosSpan = FokosSpan> = FokosRoutedOperation<Req, Res, S> | FokosLocalOperation<Req, Res>;
+
+/**
+ * The host's own declaration of its operations. Every other signature derives from it. `span` is
+ * optional: it narrows the spans that `split`, `merge`, and `walk` get for that operation.
+ */
+export type FokosOperationSpec = Record<string, { req: unknown; res: unknown; span?: FokosSpan }>;
+type SpanOf<E> = E extends { span: infer S extends FokosSpan } ? S : FokosSpan;
+export type FokosOperations<Ops extends FokosOperationSpec> = {
+	[K in keyof Ops]: FokosOperation<Ops[K]["req"], Ops[K]["res"], SpanOf<Ops[K]>>;
+};
 
 // ─── hooks ───────────────────────────────────────────────────────────────────
 
@@ -452,8 +477,8 @@ export interface FokosShardingHooks<TPolicy> {
 	admit?(input: {
 		op: string;
 		admissionTag?: string;
-		/** The keys that the request names. A read at a position names no key, so it gets `[]`. */
-		keys: RouteKey[];
+		/** The spans of the part of the request that runs here. A walk gives its whole interval span. */
+		spans: readonly FokosSpan[];
 		/** Read on demand: it costs several storage reads, and a hook that ignores it pays nothing. */
 		lifecycle: FokosLifecycle;
 		policy: TPolicy;

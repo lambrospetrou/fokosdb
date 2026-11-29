@@ -18,7 +18,7 @@ import {
 	parseRangeBody,
 	rangeBoundaryAt,
 	rangeCutKey,
-	rangeIntervalLookup,
+	rangeIntervalLookup as rangeLookupOfInterval,
 	rangePointLookup,
 	type RangeTarget,
 	type RangeTopologyView,
@@ -30,6 +30,22 @@ import { INIT_RETRY_ALARM_MS } from "../../src/sharding/scheduler.js";
 import { fokosErrorWith, invariantFailure } from "../errors-matchers.js";
 import { promotedSectionRoutingHashes } from "../../src/sharding/topology-encode.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import { hashKeyCompositeInterval } from "../../src/sharding/storage-position.js";
+import type { SkInterval } from "../../src/shared/query/sk-interval.js";
+
+/** The range lookup of a sort-key interval of one hash key, with the bounds made half-open by `KeyCodec.after`. */
+function rangeIntervalLookup(view: RangeTopologyView, hashKey: KeyBytes, interval: SkInterval, cut: ReadonlySet<number>) {
+	const { lower, upper } = interval;
+	return rangeLookupOfInterval(
+		view,
+		hashKeyCompositeInterval(
+			hashKey,
+			lower === undefined ? undefined : lower.inclusive ? lower.value : KeyCodec.after(lower.value),
+			upper === undefined ? undefined : upper.inclusive ? KeyCodec.after(upper.value) : upper.value,
+		),
+		cut,
+	);
+}
 
 const LATER = Number.MAX_SAFE_INTEGER;
 

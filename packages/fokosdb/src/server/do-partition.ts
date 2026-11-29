@@ -72,14 +72,15 @@ import { INIT_RETRY_ALARM_MS } from "../sharding/scheduler.js";
 import type { FokosRuntimeConfigOverrides } from "../sharding/runtime-config.js";
 import type {
 	FokosEnvelope,
-	FokosGroupFailure,
-	FokosGroupPart,
+	FokosPartFailure,
+	FokosPart,
 	FokosLifecycle,
 	FokosLocalCall,
 	FokosOperations,
-	FokosRangeVisit,
+	FokosSpan,
+	FokosVisit,
 	FokosShardingHooks,
-	FokosStorageKey,
+	FokosStoragePosition,
 } from "../sharding/runtime-types.js";
 import type { FokosImportState, FokosShardingAction, FokosShardingActions, FokosShardingRpc } from "../sharding/repartition-types.js";
 import {
@@ -89,8 +90,10 @@ import {
 	makeBoundaryCursor,
 	rangeIntersects,
 	type SkInterval,
-} from "../sharding/sk-interval.js";
+} from "../shared/query/sk-interval.js";
 import { QueryPageBudget } from "../shared/query/page-budget.js";
+import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
+import { sortKeysOf } from "../sharding/storage-position.js";
 import { createQueryPageCollector } from "../shared/query/query-collector.js";
 import { getColoInfo, type ColoInfo } from "../shared/cf-utils.js";
 import { materializationStubByName, partitionStubByName, tableFingerprint, txCoordinatorStubForParticipant } from "../shared/do-stubs.js";
@@ -266,7 +269,7 @@ export type { BatchFailure } from "../shared/batch-merge.js";
 
 // ─── queryItems internal types ────────────────────────────────────────────────
 
-export type { SkInterval } from "../sharding/sk-interval.js";
+export type { SkInterval } from "../shared/query/sk-interval.js";
 export type { ScanCursor } from "../shared/partition/partition-store.js";
 export type { ProjectedWireRow } from "../shared/expression/projection.js";
 
@@ -315,11 +318,11 @@ export type QueryItemsRpcResponse = {
 
 /** One step of a scan: the read of the owned slice that holds `start`, up to `end`. */
 export type ScanItemsRpcRequest = {
-	start: FokosStorageKey;
+	start: FokosStoragePosition;
 	/** True for a slice boundary. False for the position after a start key or after the last evaluated row. */
 	startInclusive: boolean;
 	/** The end of the segment. Null when the request has no upper bound. */
-	end: FokosStorageKey | null;
+	end: FokosStoragePosition | null;
 	remainingEvaluatedItems: number;
 	remainingEvaluatedBytes: number;
 	remainingResponseBytes: number;
@@ -344,7 +347,7 @@ export type ScanItemsRpcResponse = {
 	/** True when the step read its slice to the end. False when a budget stopped it. */
 	sliceComplete: boolean;
 	/** When `sliceComplete` is true: the start of the next slice, or null at the end of the table or the segment. */
-	next: FokosStorageKey | null;
+	next: FokosStoragePosition | null;
 };
 
 export type { FokosPartitionRef } from "../sharding/repartition-types.js";
@@ -384,11 +387,14 @@ export type PartitionStatusView = {
 // ─── the operation spec ───────────────────────────────────────────────────────
 
 /** The operations of the partition. The registry, `dispatch`, `forward`, and the RPC surface derive from it. */
+/** The one span of a query: the interval of its hash key. */
+export type QueryItemsSpan = Extract<FokosSpan, { kind: "interval" }>;
+
 export type PartitionOps = {
 	apiPutItem: { req: PutItemRpcRequest; res: PutItemRpcResponse };
 	apiGetItem: { req: GetItemRpcRequest; res: GetItemRpcResponse };
 	apiDeleteItem: { req: DeleteItemRpcRequest; res: DeleteItemRpcResponse };
-	apiQueryItems: { req: QueryItemsRpcRequest; res: QueryItemsRpcResponse };
+	apiQueryItems: { req: QueryItemsRpcRequest; res: QueryItemsRpcResponse; span: QueryItemsSpan };
 	apiScanItems: { req: ScanItemsRpcRequest; res: ScanItemsRpcResponse };
 	apiBatchGetItems: { req: BatchGetItemsRpcRequest; res: BatchGetItemsRpcResponse };
 	apiBatchWriteItems: { req: BatchWriteItemsRpcRequest; res: BatchWriteItemsRpcResponse };
@@ -912,116 +918,136 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	private operations(): FokosOperations<PartitionOps> {
 		return {
 			apiPutItem: {
-				shape: "point",
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: req.sortKey } }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
 				admissionTag: "write",
-				key: (req) => ({ hashKey: req.hashKey, sortKey: req.sortKey }),
 				local: (req, call) => this.putItemLocal(req, call),
 			},
 			apiDeleteItem: {
-				shape: "point",
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: req.sortKey } }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
 				admissionTag: "delete",
-				key: (req) => ({ hashKey: req.hashKey, sortKey: req.sortKey }),
 				local: (req) => this.deleteItemLocal(req),
 			},
 			apiGetItem: {
-				shape: "point",
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: req.sortKey } }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "read_source",
 				readOnly: true,
 				admissionTag: "read",
-				key: (req) => ({ hashKey: req.hashKey, sortKey: req.sortKey }),
 				local: (req) => this.readItemLocally(req),
 			},
+			// The footprint is the whole interval of the query. The cursor stays in the request: the walk and
+			// the leaf skip the rows before it.
 			apiQueryItems: {
-				shape: "range",
+				footprint: (req) => [
+					{ kind: "interval", interval: sortKeyStorageInterval(this.fokos.routingHashForKey(req.hashKey), req.hashKey, req.interval) },
+				],
+				execution: {
+					kind: "walk",
+					order: (req) => req.direction,
+					split: (req, spans) => clipQueryToVisit(req, visitSortKeys(req.hashKey, spans)),
+					walk: ({ request, visits, local, forward }) => walkRangeVisits(request, visits, local, forward),
+				},
 				whileMigrating: "read_source",
 				readOnly: true,
 				admissionTag: "read",
-				range: (req) => ({ hashKey: req.hashKey, interval: req.interval, descending: req.direction === "desc", cursor: req.cursor }),
-				clip: (req, visit) => clipQueryToVisit(req, visit),
 				local: (req) => this.queryItemsLocal(req),
-				walk: ({ request, visits, local, forward }) => walkRangeVisits(request, visits, local, forward),
 			},
 			// A step names a position and no item. It reads one owned slice from the position.
 			apiScanItems: {
-				shape: "point",
+				footprint: (req) => [{ kind: "position", position: req.start }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "read_source",
 				readOnly: true,
 				admissionTag: "read",
-				key: (req) => req.start,
 				local: (req, call) => this.scanItemsLocal(req, call),
 			},
 			// A batch is not atomic, so a part that fails does not fail the request: `merge` gives each of
 			// its items an outcome from the error.
 			apiBatchGetItems: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "collect",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					// Each part fits in the limit, but the parts together can go above it. Every node trims its
+					// answer, so no answer that crosses an RPC goes above it.
+					merge: (parts) => {
+						const merged = this.mergeBatch(parts, false, { found: [], notFound: [], failed: [], partitions: [] }, (out, result, offset) => {
+							out.found.push(...result.found.map((entry) => withOffset(entry, offset)));
+							out.notFound.push(...result.notFound.map((entry) => withOffset(entry, offset)));
+						});
+						const { kept, dropped } = fitBatchResponse(merged.found, Math.min(...parts.map((part) => part.request.maxResponseBytes)));
+						merged.found = kept;
+						for (const { opIndex, partitionIndex } of dropped) {
+							merged.failed.push({ outcome: "unprocessed", code: "response_too_large", opIndexes: [opIndex], partitionIndex });
+						}
+						return merged;
+					},
+				},
 				whileMigrating: "read_source",
 				readOnly: true,
 				admissionTag: "read",
-				failurePolicy: "collect",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item), item })),
-				subRequest: (req, items) => ({ ...req, items: items as BatchGetItemsRpcRequest["items"] }),
 				local: (req) => this.batchGetLocal(req),
-				// Each part fits in the limit, but the parts together can go above it. Every node trims its
-				// answer, so no answer that crosses an RPC goes above it.
-				merge: (parts) => {
-					const merged = this.mergeBatch(parts, false, { found: [], notFound: [], failed: [], partitions: [] }, (out, result, offset) => {
-						out.found.push(...result.found.map((entry) => withOffset(entry, offset)));
-						out.notFound.push(...result.notFound.map((entry) => withOffset(entry, offset)));
-					});
-					const { kept, dropped } = fitBatchResponse(merged.found, Math.min(...parts.map((part) => part.request.maxResponseBytes)));
-					merged.found = kept;
-					for (const { opIndex, partitionIndex } of dropped) {
-						merged.failed.push({ outcome: "unprocessed", code: "response_too_large", opIndexes: [opIndex], partitionIndex });
-					}
-					return merged;
-				},
 			},
 			// The handler checks the size of the partition itself, so a partition above its cap still
 			// applies the deletes of a batch: the admission tag is one that `admit` allows.
 			apiBatchWriteItems: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "collect",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: (parts) => {
+						const merged = this.mergeBatch(
+							parts,
+							true,
+							{ appliedPuts: [], appliedDeletes: [], failed: [], partitions: [] },
+							(out, result, offset) => {
+								out.appliedPuts.push(...result.appliedPuts.map((entry) => withOffset(entry, offset)));
+								out.appliedDeletes.push(...result.appliedDeletes.map((entry) => withOffset(entry, offset)));
+							},
+						);
+						applyBatchImageCap(merged.failed);
+						return merged;
+					},
+				},
 				whileMigrating: "throw",
 				admissionTag: "batch_write",
-				failurePolicy: "collect",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item), item })),
-				subRequest: (req, items) => ({ items: items as BatchWriteRpcItem[] }),
 				local: (req, call) => this.batchWriteLocal(req, call),
-				merge: (parts) => {
-					const merged = this.mergeBatch(
-						parts,
-						true,
-						{ appliedPuts: [], appliedDeletes: [], failed: [], partitions: [] },
-						(out, result, offset) => {
-							out.appliedPuts.push(...result.appliedPuts.map((entry) => withOffset(entry, offset)));
-							out.appliedDeletes.push(...result.appliedDeletes.map((entry) => withOffset(entry, offset)));
-						},
-					);
-					applyBatchImageCap(merged.failed);
-					return merged;
-				},
 			},
 			gsiWriteEntries: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "collect",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: (parts) =>
+						this.mergeBatch(parts, true, { applied: [], failed: [], partitions: [] }, (out, result, offset) => {
+							out.applied.push(...result.applied.map((entry) => withOffset(entry, offset)));
+						}),
+				},
 				whileMigrating: "throw",
 				admissionTag: "batch_write",
-				failurePolicy: "collect",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item), item })),
-				subRequest: (req, items) => ({ ...req, items: items as GsiWriteEntry[] }),
 				local: (req, call) => this.gsiWriteLocal(req, call),
-				merge: (parts) =>
-					this.mergeBatch(parts, true, { applied: [], failed: [], partitions: [] }, (out, result, offset) => {
-						out.applied.push(...result.applied.map((entry) => withOffset(entry, offset)));
-					}),
 			},
 			txPrepare: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "fail_fast",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: mergePrepare,
+				},
 				whileMigrating: "throw",
 				admissionTag: "write",
-				failurePolicy: "fail_fast",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item), item })),
-				subRequest: (req, items) => ({ ...req, items: items as TransactionItem[] }),
 				local: (req, call) => {
 					if (req.items.length === 0) {
 						return this.ownAnswer({ outcome: "accepted" });
@@ -1036,73 +1062,80 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 					const results = response.results.map((r) => (r.outcome === "rejected" ? { ...r, partitionIndex: 0 } : r));
 					return this.ownAnswer({ ...response, results });
 				},
-				merge: mergePrepare,
 			},
 			// The coordinator has already decided this transaction, and commit cannot grow the partition:
 			// prepare persisted the payload into pending_transactions, so commit moves those bytes into
 			// `items` and drops the pending row. Size backpressure here would wedge a decided transaction.
 			txCommit: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "attempt_all",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: (parts) => ({ outcome: "committed", partitions: parts.flatMap((p) => p.result.partitions) }),
+				},
 				whileMigrating: "throw",
 				admissionTag: "ignore_size_reject",
-				failurePolicy: "attempt_all",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item), item })),
-				subRequest: (req, items) => ({ ...req, items: items as TransactionItemKey[] }),
 				local: (req, call) => {
 					const { response, promotionCandidates } = this.#participant.commitLocal(req);
 					this.signalGrowth(call, promotionCandidates);
 					return this.ownAnswer(response);
 				},
-				merge: (parts) => ({ outcome: "committed", partitions: parts.flatMap((p) => p.result.partitions) }),
 			},
 			// Cancel only DELETEs pending rows, so size backpressure must not wedge it: cancel is the path
 			// that brings an over-size partition back under its cap.
 			txCancel: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "attempt_all",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: (parts) => ({ outcome: "cancelled", partitions: parts.flatMap((p) => p.result.partitions) }),
+				},
 				whileMigrating: "throw",
 				admissionTag: "ignore_size_reject",
-				failurePolicy: "attempt_all",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item), item })),
-				subRequest: (req, items) => ({ ...req, items: items as TransactionItemKey[] }),
 				// The release takes the owned part of the request, which the runtime hands this handler, so
 				// a router releases nothing and a source keeps the copies of the keys it forwards.
 				local: (req) => {
 					this.#participant.cancelLocal(req.transactionId, req.items);
 					return this.ownAnswer({ outcome: "cancelled" });
 				},
-				merge: (parts) => ({ outcome: "cancelled", partitions: parts.flatMap((p) => p.result.partitions) }),
 			},
 			txReadForTransaction: {
-				shape: "group",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "fail_fast",
+					onEmpty: "local",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					// Each part holds to the response limit, but the parts together can go above it.
+					merge: (parts) => {
+						const items: IndexedReadItemEncoded[] = [];
+						let offset = 0;
+						for (const { result } of parts) {
+							items.push(...result.items.map((item) => withOffset(item, offset)));
+							offset += result.partitions.length;
+						}
+						validateTransactResponseBytes(items.reduce((sum, item) => sum + estimateReadItemBytes(item), 0));
+						return { items, partitions: parts.flatMap((p) => p.result.partitions) };
+					},
+				},
 				whileMigrating: "throw",
 				admissionTag: "read",
-				failurePolicy: "fail_fast",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item), item })),
-				subRequest: (req, items) => ({ ...req, items: items as TransactionReadItem[] }),
 				// This partition read each item, and it is the first entry of its own list.
 				local: (req) =>
 					this.ownAnswer({ items: this.#participant.readForTransactionLocal(req).items.map((item) => ({ ...item, partitionIndex: 0 })) }),
-				// Each part holds to the response limit, but the parts together can go above it.
-				merge: (parts) => {
-					const items: IndexedReadItemEncoded[] = [];
-					let offset = 0;
-					for (const { result } of parts) {
-						items.push(...result.items.map((item) => withOffset(item, offset)));
-						offset += result.partitions.length;
-					}
-					validateTransactResponseBytes(items.reduce((sum, item) => sum + estimateReadItemBytes(item), 0));
-					return { items, partitions: parts.flatMap((p) => p.result.partitions) };
-				},
 			},
 			// A partition DO is single-threaded and reads the whole set with no `await` in between, so the
 			// result already IS a consistent snapshot; the second phase of the coordinator's read exists
 			// only to detect interleaving ACROSS partitions, and here there is none to detect.
 			txReadSnapshot: {
-				shape: "single_owner",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: { kind: "one_owner", onManyOwners: { answer: { outcome: "not_applicable" } } },
 				whileMigrating: "throw",
 				admissionTag: "read",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item) })),
-				notApplicable: { outcome: "not_applicable" },
 				local: (req) => {
 					const { items } = this.#participant.readForTransactionLocal(req);
 					// Parity with the two-phase path: an item locked by an in-progress transaction has a write
@@ -1114,11 +1147,10 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				},
 			},
 			txExecuteSingleShot: {
-				shape: "single_owner",
+				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
+				execution: { kind: "one_owner", onManyOwners: { answer: { outcome: "not_applicable" } } },
 				whileMigrating: "throw",
 				admissionTag: "write",
-				items: (req) => req.items.map((item) => ({ key: keyOf(item) })),
-				notApplicable: { outcome: "not_applicable" },
 				local: (req, call) => {
 					invariant(req.items.length > 0, "fokos/partition.executeSingleShot: at least one item is required");
 					const { response, promotionCandidates } = this.#participant.executeSingleShot(req);
@@ -1132,7 +1164,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			// row of a key that moved is a copy: its key sends the outcome to the new owner, and the
 			// routed operation writes here only for a key that this partition owns.
 			debugForceResolveTransaction: {
-				shape: "local",
+				execution: { kind: "local" },
 				whileMigrating: "throw",
 				local: async (req) => {
 					const pendingRows = this.#store.listPendingTxItems(req.transactionId);
@@ -1178,7 +1210,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				},
 			},
 			debugForcePromoteKey: {
-				shape: "local",
+				execution: { kind: "local" },
 				whileMigrating: "throw",
 				local: async (req) => {
 					const result = await this.fokos.requestPromotion(req.hashKey);
@@ -1194,13 +1226,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				},
 			},
 			status: {
-				shape: "local",
+				execution: { kind: "local" },
 				local: async () => await this.statusView(),
 				// A read-only test view stays available behind the destroy fence.
 				allowedWhileDestroying: true,
 			},
 			promotedKeyStatus: {
-				shape: "local",
+				execution: { kind: "local" },
 				local: async (req) => {
 					const state = this.fokos.promotionState(req.hashKey);
 					return state === undefined ? null : promotedKeyStatusOf(state);
@@ -1281,10 +1313,10 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			// commit or cancel resolves a transaction the coordinator has already decided. The partition
 			// accepts up to 10% above the maximum size, so the decision does not flap at the threshold and
 			// the requests that trigger the split complete.
-			admit: ({ op, admissionTag, keys, policy }) => {
+			admit: ({ op, admissionTag, spans, policy }) => {
 				// An empty request grows nothing, so size cannot refuse it. The hook still runs for it,
-				// because an admission that does not look at keys can still apply.
-				if (admissionTag !== "write" || keys.length === 0) {
+				// because an admission that does not look at spans can still apply.
+				if (admissionTag !== "write" || spans.length === 0) {
 					return "allow";
 				}
 				const refusal = this.sizeRefusal(op, policy);
@@ -1696,7 +1728,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		Req extends { items: Array<{ opIndex: number }> },
 		Res extends { failed: BatchFailure[]; partitions: WirePartitionMeta[] },
 	>(
-		parts: Array<FokosGroupPart<Req, Res> | FokosGroupFailure<Req>>,
+		parts: Array<FokosPart<Req, Res> | FokosPartFailure<Req>>,
 		write: boolean,
 		out: Res,
 		addLists: (out: Res, result: Res, offset: number) => void,
@@ -2025,6 +2057,17 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
  * entirely before the cursor is a routing defect: the walk filters those out first, and a read-through
  * caller that names one asks for rows it has already consumed.
  */
+/**
+ * The sort keys of the hash key of a query inside the spans of one visit: the one interval span of the
+ * query, clipped to the part that the visit serves.
+ */
+function visitSortKeys(hashKey: KeyBytes, spans: readonly QueryItemsSpan[]): { start: KeyBytes | null; end: KeyBytes | null } {
+	invariant(spans.length === 1, "fokos/partition.visitSortKeys: a query visit has one interval span");
+	const sortKeys = sortKeysOf(hashKey, spans[0].interval);
+	invariant(sortKeys, "fokos/partition.visitSortKeys: a query visit holds sort keys of its hash key");
+	return sortKeys;
+}
+
 function clipQueryToVisit(req: QueryItemsRpcRequest, visit: { start: KeyBytes | null; end: KeyBytes | null }): QueryItemsRpcRequest {
 	const start = visit.start ?? NO_SORT_KEY;
 	let cursor: ScanCursor | null = null;
@@ -2046,9 +2089,9 @@ function clipQueryToVisit(req: QueryItemsRpcRequest, visit: { start: KeyBytes | 
  */
 async function walkRangeVisits(
 	req: QueryItemsRpcRequest,
-	visits: readonly FokosRangeVisit[],
+	visits: readonly FokosVisit<QueryItemsSpan>[],
 	local: (req: QueryItemsRpcRequest) => QueryItemsRpcResponse | Promise<QueryItemsRpcResponse>,
-	forward: (visit: FokosRangeVisit, req: QueryItemsRpcRequest) => Promise<QueryItemsRpcResponse>,
+	forward: (visit: FokosVisit<QueryItemsSpan>, req: QueryItemsRpcRequest) => Promise<QueryItemsRpcResponse>,
 ): Promise<QueryItemsRpcResponse> {
 	const { interval, cursor, direction } = req;
 	const budget = new QueryPageBudget(req);
@@ -2068,10 +2111,12 @@ async function walkRangeVisits(
 	// entirely behind the resume cursor. Selecting them up front turns "could a later visit still
 	// contribute?" into a plain index test, which both budget exits must answer before they emit a
 	// continuation cursor.
-	const candidates = visits.filter((visit) => {
-		const start = visit.start ?? NO_SORT_KEY;
-		return rangeIntersects(start, visit.end, interval) && !(cursor && isChildFullyBeforeCursor(start, visit.end, cursor, direction));
-	});
+	const candidates = visits
+		.map((planned) => ({ planned, ...visitSortKeys(req.hashKey, planned.spans) }))
+		.filter((visit) => {
+			const start = visit.start ?? NO_SORT_KEY;
+			return rangeIntersects(start, visit.end, interval) && !(cursor && isChildFullyBeforeCursor(start, visit.end, cursor, direction));
+		});
 
 	for (let i = 0; i < candidates.length; i++) {
 		const visit = candidates[i];
@@ -2088,7 +2133,7 @@ async function walkRangeVisits(
 			remainingPartitionVisits: budget.remainingPartitionVisits,
 			allowOversizedFirstItem: budget.allowOversizedFirstItem,
 		};
-		const part = visit.target === "local" ? await local(sub) : await forward(visit, sub);
+		const part = visit.planned.target === "local" ? await local(sub) : await forward(visit.planned, sub);
 
 		if (req.select === "projection") {
 			out.items.push(...part.items);
@@ -2133,7 +2178,7 @@ async function walkRangeVisits(
  * arrived. An accepted part sends no array, so its operations passed. The answer lists the partitions
  * of every part, in part order.
  */
-function mergePrepare(parts: Array<FokosGroupPart<PrepareRequest, PrepareResponse>>): PrepareResponse {
+function mergePrepare(parts: Array<FokosPart<PrepareRequest, PrepareResponse>>): PrepareResponse {
 	const partitions = parts.flatMap((p) => p.result.partitions);
 	const executionFailure = parts.find((p) => p.result.outcome === "rejected" && !p.result.results);
 	if (executionFailure) {

@@ -8,7 +8,7 @@ import {
 	type PutItemRpcRequest,
 } from "../../src/server/do-partition.js";
 import { KeyCodec, type KeyBytes } from "../../src/sharding/key-codec.js";
-import { clipToChildRange } from "../../src/sharding/sk-interval.js";
+import { clipToChildRange } from "../../src/shared/query/sk-interval.js";
 import invariant from "../../src/shared/invariant.js";
 import { MAX_ITEM_BYTES } from "../../src/shared/transaction-limits.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";

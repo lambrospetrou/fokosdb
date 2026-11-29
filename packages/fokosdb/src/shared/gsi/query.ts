@@ -4,7 +4,7 @@
  * is the end: `0xFF escape(k) 00 01`. Every entry of `k` sorts in `[E(k), succ(E(k)))`.
  */
 import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
-import type { SkInterval } from "../../sharding/sk-interval.js";
+import type { SkInterval } from "../query/sk-interval.js";
 import type { SortKeyCondition } from "../types.js";
 import { escapeKey } from "./sort-key.js";
 

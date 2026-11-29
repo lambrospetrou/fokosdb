@@ -22,8 +22,8 @@
 // A query of a promoted hash key must enter its range tree at the root. An operation that spans the
 // sort-key axis carries no single sort key, so it can never select a node from a point-keyed cache:
 // such a node covers part of the interval, and the page it answers stops short with no cursor.
-// `apiQueryItems` therefore declares `shape: "range"`, which has no entry-point key at all, and the
-// interval planner picks nodes that fully contain each segment.
+// `apiQueryItems` therefore declares a `walk` over an interval span, which has no entry-point key at
+// all, and the interval planner picks nodes that fully contain each segment.
 // docs/ideas/2026-09-20-query-entry-point-into-a-range-tree.md records the defect this prevents.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";

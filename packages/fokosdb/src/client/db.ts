@@ -152,7 +152,7 @@ import { KeyCodec, KeyPairMap, type KeyBytes } from "../sharding/key-codec.js";
 import { attachRouting, routedError } from "../sharding/envelope.js";
 import type { FokosPublicRouting } from "../sharding/runtime-types.js";
 import type { WirePartitionMeta } from "../shared/types.js";
-import { normalizeSkInterval } from "../shared/query/sort-key-interval.js";
+import { normalizeSkInterval, sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
 import { answerMeta, PartitionMetaJoin, routeNodeMeta } from "../shared/partition-meta.js";
 import type { ScanCursor, StoredItem } from "../shared/partition/partition-store.js";
 import { estimateReadItemBytes } from "../shared/partition/item-wire-bytes.js";
@@ -1590,7 +1590,7 @@ export class FokosDB implements FokosDBAPI {
 			try {
 				answer = await partitions.range(
 					"apiQueryItems",
-					{ hashKey: query.hashKey, interval: query.interval, descending: query.direction === "desc" },
+					sortKeyStorageInterval(partitions.routingHashOf(query.hashKey), query.hashKey, query.interval),
 					{
 						hashKey: query.hashKey,
 						interval: query.interval,

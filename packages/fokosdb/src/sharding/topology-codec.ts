@@ -13,10 +13,10 @@
  */
 import { layerHas } from "../shared/bloom-filter.js";
 import { ROUTING_HASH_BYTES, RoutingHashDigitCursor, type RoutingHash } from "./hash-primitives.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
+import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
 import type { FokosSlice } from "./repartition-slice.js";
 import type { RepartitionKind } from "./sharding-store.js";
-import type { SkInterval } from "./sk-interval.js";
+import type { CompositeInterval } from "./storage-position.js";
 
 // ─── the report event ────────────────────────────────────────────────────────
 
@@ -318,15 +318,6 @@ export function isPromotedRoutingHash(view: HashTopologyView, routingHash: Routi
 
 // ─── the range body ──────────────────────────────────────────────────────────
 
-const NO_KEY = KeyCodec.encodeOptional(undefined);
-
-/** `hashKey || 0x00`: no hash key is between `hashKey` and it. */
-function nextHashKey(hashKey: KeyBytes): KeyBytes {
-	const next = new Uint8Array(hashKey.length + 1);
-	next.set(hashKey);
-	return KeyCodec.asKeyBytes(next);
-}
-
 export type RangeTopologyView = TopologyVersion & {
 	/** The number of inner boundaries. */
 	n: number;
@@ -466,23 +457,15 @@ export function rangePointLookup(view: RangeTopologyView, key: FokosCompositeKey
 }
 
 /**
- * The deepest known interval that holds the whole sort-key interval of a range request of `hashKey`.
- * An absent lower bound is the first key of `hashKey`, `(hashKey, x'')`. An absent upper bound is
- * below `(hashKey || 0x00, x'')`, the first key above every key of `hashKey`.
+ * The deepest known interval that holds the whole half-open composite interval of a request. A null end
+ * is the end of the routingHash.
  */
-export function rangeIntervalLookup(
-	view: RangeTopologyView,
-	hashKey: KeyBytes,
-	interval: SkInterval,
-	cut: ReadonlySet<number>,
-): RangeTarget | null {
+export function rangeIntervalLookup(view: RangeTopologyView, interval: CompositeInterval, cut: ReadonlySet<number>): RangeTarget | null {
 	if (view.depths.length === 0) {
 		return null;
 	}
-	const i = countBoundaries(view, { hk: hashKey, sk: interval.lower?.value ?? NO_KEY }, true);
-	const j = interval.upper
-		? countBoundaries(view, { hk: hashKey, sk: interval.upper.value }, interval.upper.inclusive)
-		: countBoundaries(view, { hk: nextHashKey(hashKey), sk: NO_KEY }, false);
+	const i = countBoundaries(view, interval.start, true);
+	const j = interval.end === null ? view.n : countBoundaries(view, interval.end, false);
 	if (j < i) {
 		return intervalRule(view, i, i, view.depths[i], cut);
 	}

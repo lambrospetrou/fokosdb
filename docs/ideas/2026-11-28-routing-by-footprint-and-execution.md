@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-11-28
 **Author:** Lambros
-**Status:** Milestones 1 and 2 are built (sections 6.1 to 6.4). This document gives the design that section 8 of
+**Status:** Milestones 1, 2, and 3 are built (sections 6.1 to 6.6). This document gives the design that section 8 of
 `docs/agent-plans/2026-11-20-scan-items.md` asks for. It is a breaking change of the host API one time, by decision.
 After it, a new kind of dispatch must be an additive change (section 8).
 
@@ -294,7 +294,8 @@ and the stored state do not change. The full test suite passes with no test chan
 The executors are private methods of the runtime, not objects behind a context interface. The primitives that they
 use (the planner, the forward, the admission, the local run) are private fields of the runtime. A new executor is one
 entry in `EXECUTION_RULES`, one case in `compileOperation`, one case in `#execute`, and one method. Milestone 3 moves
-the executors behind the `FokosExecutionContext` of section 7.2.5, together with the public descriptor.
+the executors behind the `FokosExecutionContext` of section 7.2.5, together with the public descriptor. (Milestone 3
+did not do this. Section 6.6 gives the reason.)
 
 ### 6.2 What milestone 1 found
 
@@ -371,6 +372,61 @@ directly, and the executors do not copy the span list.
 walks inside a Durable Object. A planner with no consumer has no test that a real request drives, so it waits for that
 consumer. Until then, an `interval` span must stay inside one routingHash. Milestone 3 refuses an interval span across
 routingHashes with `sharding_operation_invalid`.
+
+### 6.5 What milestone 3 built
+
+The host API of `fokosdb/sharding/server` and `fokosdb/sharding/client` changes, by decision (section 5.1). The wire and
+the stored state do not change. The full test suite passes, and the tests change only for the new API: the test hosts,
+the helpers that build a range request, and the admission check of the counter host. A new suite,
+`test/sharding/operation-rules.test.ts`, tests the rules of the descriptors.
+
+- **The descriptor.** `FokosOperation` is `FokosRoutedOperation` (`footprint`, `execution`, and the gates) or
+  `FokosLocalOperation` (`execution: { kind: "local" }`). The five shapes, `FokosOperationBase`, `FokosRangeInput`, and
+  `FokosRangeVisit` are gone. `FokosGroupPart` and `FokosGroupFailure` are `FokosPart` and `FokosPartFailure`.
+- **The spans.** `FokosSpan` has the kinds `item`, `hash_key`, `position`, and `interval`. `FokosFootprint` and
+  `FokosVisit` are public. A visit of a walk holds one interval span, clipped to the part that its target serves.
+- **The positions.** `FokosStorageKey` is `FokosStoragePosition`, and the internal position is `NormalizedPosition`.
+  `hashKeyInterval(routingHash, hashKey, start?, end?)` builds the interval of one hash key, and
+  `sortKeysOf(hashKey, interval)` reads the sort keys of a visit. Both are in `sharding/storage-position.ts`, and the
+  client and the runtime share them.
+- **The sort-key intervals leave the sharding layer.** `sk-interval.ts` (`SkInterval`, `FokosRangeCursor`, and the
+  cursor helpers) is in `shared/query/` now. `sortKeyStorageInterval` turns a query interval into a storage interval
+  with `KeyCodec.after`.
+- **Admission and local calls.** `hooks.admit` gets `spans` in place of `keys`. `FokosLocalCall.spans` gives the spans
+  that a call serves. The runtime makes them when the handler first reads them.
+- **The hosts.** Every operation of the partition, the coordinator, and the materialization hosts, of the two test
+  hosts, and of the two example hosts moved. The coordinator routes by a `hash_key` span. `apiScanItems` uses a
+  `position` span. `apiQueryItems` is a `walk` over the interval of its hash key, and the cursor stays in the request.
+  Every `fan_out` declares `onEmpty: "local"`, the behaviour of today.
+- **The client.** `range` and `resolveRange` take a `FokosStorageInterval`. Milestone 4 does the rest of section
+  7.2.9.
+- **The primitives.** `visitsOf(op, req)` and `forwardVisit(visit, op, req)` take the place of `rangeVisits` and
+  `forwardRangeVisit`.
+
+### 6.6 What milestone 3 found
+
+| # | Finding | Before | After |
+| --- | --- | --- | --- |
+| 16 | The Bloom rule of section 7.2.5 is not safe for a `fan_out`. | The design kept the Bloom step on a retry when the spans of the visit have one routingHash. A `fan_out` visit holds part of the request. After a hash miss, a Bloom hit sends the spans of routingHash A to the range root of A, while another sub-request sends other spans to the exact owner of A. When the hit is false, that owner gets two sub-requests, and `txCommit` fails with `commit_keyset_mismatch`. | The Bloom step stays on a retry only for a `one_owner` visit of one routingHash, which holds the whole request (`bloomOnRetry`). A `fan_out` retry turns it off, as a `group` retry did. |
+| 17 | A mapped type cannot infer the span type of each operation from its footprint function. | `FokosOperations<Ops>` gives each operation `FokosSpan`, so `split` and `walk` get every span kind. | The spec entry of an operation has an optional `span` type (`apiQueryItems` declares `QueryItemsSpan`). |
+| 18 | A `hash_key` span inside a range tree has no single owner. | The coordinator made up the route key `(token, empty sort key)`. | A `hash_key` span routes as the start of its hash key, in the hash tree. Inside a range tree the runtime refuses it with `sharding_operation_invalid`. The coordinator never promotes a hash key, and no other host uses the kind yet. |
+| 19 | A `fan_out` of interval spans has no consumer yet. | The design gave every execution every span kind. | `EXECUTION_RULES` gives each execution the span kinds that it plans: point kinds for `one_owner` and `fan_out`, one interval for `walk`. Another kind throws `sharding_operation_invalid`. The `graphGetItems` step adds intervals to `fan_out`. |
+| 20 | The planner came into the client bundle. | The interval helpers were in `range-frontier.ts`, so the FokosDB client got the planner too. The client bundle went over its budget of 136 kB. | The helpers are in `storage-position.ts`. The client bundle is 135.8 kB (135.0 kB before), and the sharding client bundle is 46.1 kB (46.5 kB before). |
+| 21 | The runtime read the query cursor. | The read-through gate checked the cursor against the caller slice. | The cursor stays in the host request. The host check in `clipQueryToVisit` refuses a cursor beyond the visit, also in a read-through, because the runtime builds the request of a read-through with `split`. |
+
+The visits of a query are clipped to the interval of the query now, and before they were the whole part of each
+target. The walk of the partition host clips each sub-request with `clipToChildRange` and skips visits behind the
+cursor, so the clipped bounds give the same sub-requests, the same boundary cursors, and the same pages. The query
+and the property suites check this.
+
+**The executor context waits.** Section 7.2.5 gives each executor a `FokosExecutionContext`. Milestone 3 keeps the
+executors as private methods of the runtime, with one `switch` in `#execute` and the rules in `EXECUTION_RULES`. A
+context is an internal interface, so it changes no host API and no wire. Its design is best checked against a second
+user. The `continue` executor of the `graphGetItems` step (section 8.7) is that user, so the context comes with it.
+
+**Performance.** A point request makes one more small object than before: the span that the footprint function gives.
+`#spansOf` checks the kind of each span against a list of at most three kinds. The planner and the forward are the
+same as in milestone 2.
 
 ## 7. Proposed solution
 
@@ -493,7 +549,7 @@ function hashKeyInterval(routingHash: RoutingHash, hk: KeyBytes, lower?: KeyByte
 ```ts
 export type FokosExecution<Req, Res, S extends FokosSpan> =
 	/** All spans must have one owner. The owner gets the whole request. */
-	| { kind: "one_owner"; onManyOwners?: "misrouted" | { answer: Res } }
+	| { kind: "one_owner"; onManyOwners?: { answer: Res } }
 	/** Each owner gets one sub-request with its spans. The answers are merged. */
 	| {
 			kind: "fan_out";
@@ -514,7 +570,7 @@ export type FokosExecution<Req, Res, S extends FokosSpan> =
 	| { kind: "local" };
 ```
 
-- **`one_owner`.** The default `onManyOwners: "misrouted"` fits an item, a hash key that is not promoted, and a position.
+- **`one_owner`.** With no `onManyOwners`, more than one owner is `partition_misrouted`. That fits an item, a hash key, and a position.
   The single-shot transaction uses `{ answer: notApplicable }`. Before the runtime answers with `onManyOwners`, it resolves
   again with the Bloom step off, as `#singleOwner` does today. An error reaches the caller unchanged.
 - **`fan_out`.** `split` replaces `subRequest` and `clip`. In a sub-request, an interval span has the clipped interval
@@ -616,8 +672,9 @@ What the contract gives:
   fails in a test, and it never writes on a partition that lost the key.
 - **One miss ladder.** `forwardVisit` forgets the hint and plans the spans of the visit again. It returns the new
   visits to the executor. The executor decides what they mean: `one_owner` answers `onManyOwners` for more than one visit,
-  `fan_out` runs each one as a part, and `walk` puts them in the place of the failed visit. The Bloom step stays on
-  when all spans of the visit have one routingHash, and turns off otherwise.
+  `fan_out` runs each one as a part, and `walk` puts them in the place of the failed visit. For a `one_owner` visit, the Bloom step stays on
+  when all spans of the visit have one routingHash, and turns off otherwise. A `fan_out` retry always turns it off,
+  because its visit holds part of the request (section 6.6, finding 16).
 - **Data-driven validation.** The constructor checks each descriptor against the `rules` of its executor. A new
   executor brings its own rules, and no table elsewhere changes.
 
@@ -785,8 +842,9 @@ on visits. They do not know the span kind or the execution kind. This is what ma
 
 1. **The unions that a host builds are open for new members.** `FokosSpan` and `FokosExecution` get new members.
    Code that builds an old member still compiles.
-2. **The values that a host receives have the types that the host declared.** `split`, `merge`, `walk`, and
-   `FokosLocalCall.spans` get `S`, the span type of the footprint function of the operation. A new span kind
+2. **The values that a host receives have the types that the host declared.** `split`, `merge`, and `walk` get `S`,
+   the span type of the operation. The spec entry of the operation declares it with its optional `span` field,
+   because a mapped type cannot infer it from the footprint function. A new span kind
    therefore never reaches the code of an operation that does not use it, and an exhaustive `switch` in host code
    stays exhaustive.
 3. **The values that the runtime makes are open, and the documentation says so.** `FokosServedRole`, the error codes,

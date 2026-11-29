@@ -1,11 +1,14 @@
 import {
 	FokosShardingRuntime,
 	KeyCodec,
+	hashKeyInterval,
+	sortKeysOf,
+	type RoutingHash,
 	type FokosCompositeKey,
 	type FokosEnvelope,
 	type FokosOperations,
-	type FokosRangeVisit,
 	type FokosRouteContext,
+	type FokosVisit,
 	type FokosShardingHooks,
 	type KeyBytes,
 } from "fokosdb/sharding/server";
@@ -69,6 +72,16 @@ type MigratedDoc = DocRow & { routingHash: Uint8Array; hk: KeyBytes; sk: KeyByte
 type DocCursor = { routingHash: Uint8Array; hk: KeyBytes; sk: KeyBytes };
 type SearchReq = SearchOps["search"]["req"];
 
+/** The storage interval of the date window of a search, in the tenant's hash key. */
+function searchInterval(routingHash: RoutingHash, req: SearchReq) {
+	return hashKeyInterval(
+		routingHash,
+		req.hashKey,
+		req.start === null ? undefined : KeyCodec.encode(req.start),
+		req.end === null ? undefined : KeyCodec.encode(req.end),
+	);
+}
+
 const PAGE_ROWS = 20;
 
 /** The empty key: the minimum of the hash-key and sort-key columns. */
@@ -83,7 +96,12 @@ function decodeEdge(k: KeyBytes | null): string | null {
  * Limits a search to the part of its window inside one planned visit. A visit covers the interval
  * of its partition, and that interval can be wider than the window.
  */
-function clipToVisit(req: SearchReq, visit: FokosRangeVisit): SearchReq {
+function clipToVisit(req: SearchReq, spans: FokosVisit["spans"]): SearchReq {
+	const span = spans[0];
+	const visit = span?.kind === "interval" ? sortKeysOf(req.hashKey, span.interval) : null;
+	if (visit === null) {
+		throw new Error("search: a visit has one interval span of the tenant");
+	}
 	const visitStart = decodeEdge(visit.start);
 	const visitEnd = decodeEdge(visit.end);
 	const start = req.start === null || (visitStart !== null && visitStart > req.start) ? visitStart : req.start;
@@ -173,9 +191,9 @@ export class SearchPartitionDO extends ShardedDurableObject<SearchPolicy, Search
 		const sql = this.ctx.storage.sql;
 		return {
 			addDoc: {
-				shape: "point",
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: req.sortKey } }],
+				execution: { kind: "one_owner" },
 				whileMigrating: "throw",
-				key: (req) => ({ hashKey: req.hashKey, sortKey: req.sortKey }),
 				local: (req, call) => {
 					const tenant = KeyCodec.decode(req.hashKey) as string;
 					const sortKey = KeyCodec.decode(req.sortKey) as string;
@@ -201,19 +219,28 @@ export class SearchPartitionDO extends ShardedDurableObject<SearchPolicy, Search
 				},
 			},
 			search: {
-				shape: "range",
+				// A forwarded visit carries its clipped window, so the partition that gets it plans that window only.
+				footprint: (req) => [{ kind: "interval", interval: searchInterval(this.fokos.routingHashForKey(req.hashKey), req) }],
+				execution: {
+					kind: "walk",
+					// The newest documents first.
+					order: () => "desc",
+					split: (req, spans) => clipToVisit(req, spans),
+					// The visits do not overlap and come newest first. When the limit is full, the walk skips the older visits.
+					walk: async ({ request, visits, local, forward }) => {
+						const hits: SearchHit[] = [];
+						for (const [i, visit] of visits.entries()) {
+							const sub = { ...clipToVisit(request, visit.spans), limit: request.limit - hits.length };
+							const part = visit.target === "local" ? await local(sub) : await forward(visit, sub);
+							if (part.error) return part;
+							hits.push(...part.hits);
+							if (hits.length >= request.limit) return { hits, stoppedEarly: part.stoppedEarly || i < visits.length - 1 };
+						}
+						return { hits, stoppedEarly: false };
+					},
+				},
 				whileMigrating: "read_source",
 				readOnly: true,
-				// A forwarded visit carries its clipped window, so the partition that gets it plans that window only.
-				range: (req) => ({
-					hashKey: req.hashKey,
-					interval: {
-						lower: req.start === null ? undefined : { value: KeyCodec.encode(req.start), inclusive: true },
-						upper: req.end === null ? undefined : { value: KeyCodec.encode(req.end), inclusive: false },
-					},
-					descending: true,
-				}),
-				clip: clipToVisit,
 				local: (req) => {
 					const partition = this.fokos.identity().ref.doName;
 					try {
@@ -239,18 +266,6 @@ export class SearchPartitionDO extends ShardedDurableObject<SearchPolicy, Search
 						// The error goes back as a value, because the runtime replaces the message of a thrown error.
 						return { hits: [], stoppedEarly: false, error: err instanceof Error ? err.message : String(err) };
 					}
-				},
-				// The visits do not overlap and come newest first. When the limit is full, the walk skips the older visits.
-				walk: async ({ request, visits, local, forward }) => {
-					const hits: SearchHit[] = [];
-					for (const [i, visit] of visits.entries()) {
-						const sub = { ...clipToVisit(request, visit), limit: request.limit - hits.length };
-						const part = visit.target === "local" ? await local(sub) : await forward(visit, sub);
-						if (part.error) return part;
-						hits.push(...part.hits);
-						if (hits.length >= request.limit) return { hits, stoppedEarly: part.stoppedEarly || i < visits.length - 1 };
-					}
-					return { hits, stoppedEarly: false };
 				},
 			},
 		};
