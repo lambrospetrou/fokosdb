@@ -11,6 +11,8 @@ export default defineConfig({
 		__FOKOS_PROPERTY_SEED__: JSON.stringify(process.env.FOKOS_PROPERTY_SEED ?? ""),
 		__FOKOS_PROPERTY_PATH__: JSON.stringify(process.env.FOKOS_PROPERTY_PATH ?? ""),
 		__FOKOS_PROPERTY_REPLAY_PATH__: JSON.stringify(process.env.FOKOS_PROPERTY_REPLAY_PATH ?? ""),
+		// FOKOS_ROUTING_TRACE=1 makes test/routing/routing-trace.test.ts print the route of each request.
+		__FOKOS_ROUTING_TRACE__: JSON.stringify(process.env.FOKOS_ROUTING_TRACE ?? ""),
 	},
 	test: {
 		// It applies the replay settings to fast-check and adds the replay commands to a failure.
