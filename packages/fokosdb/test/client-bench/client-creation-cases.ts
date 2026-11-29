@@ -10,6 +10,7 @@ import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
 import type { FokosOperationSpec } from "../../src/sharding/runtime-types.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import { itemSpan } from "../../src/sharding/storage-position.js";
 
 // The table options of examples/http-api/src/shared.ts.
 const TABLE_OPTIONS = {
@@ -42,7 +43,7 @@ export const CASES: [string, () => unknown][] = [
 				...table,
 				stub,
 				routingHashSeedResolver: testRoutingHashSeedResolver,
-			}).resolve(key),
+			}).entryOf(itemSpan(key)),
 	],
 	// The path of examples/http-api/src/shared.ts for each request.
 	["new FokosDB", () => new FokosDB(TABLE_OPTIONS)],

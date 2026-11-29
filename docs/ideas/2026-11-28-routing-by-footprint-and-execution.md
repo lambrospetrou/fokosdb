@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-11-28
 **Author:** Lambros
-**Status:** Milestones 1, 2, and 3 are built (sections 6.1 to 6.6). This document gives the design that section 8 of
+**Status:** Milestones 1 to 4 are built (sections 6.1 to 6.8). This document gives the design that section 8 of
 `docs/agent-plans/2026-11-20-scan-items.md` asks for. It is a breaking change of the host API one time, by decision.
 After it, a new kind of dispatch must be an additive change (section 8).
 
@@ -450,6 +450,18 @@ These changes have no test, and the reason is in each row:
 | The read-through of a promoted point key, and `single_owner` read-through (findings 5 and 6) | A test needs an import in progress and a stale learned slice, or an operation that uses the path. No FokosDB operation does. |
 | `visitsOf` and `forwardVisit`, and a `hash_key` span inside a range tree | No host uses them. |
 
+### 6.8 What milestone 4 built and found
+
+The FokosDB client, the coordinator, the GSI writer, the export of the partition, the test helpers, and the example
+routes use the new client API of section 7.2.9. The full test suite passes, and the tests change only for the new
+API.
+
+| # | Finding | Before | After |
+| --- | --- | --- | --- |
+| 22 | A request of one span needs no plan. | The design gave the client `plan`, `send`, and `fanOut` only, so a point read builds a plan of one entry. | `entryOf` and `call` take one span. A point read makes the same allocations as before. |
+| 23 | A failed part means a different thing to each caller. | Each caller grouped its items, sent each group, and settled the groups itself. A batch read gives each item of a failed group an outcome, and a transaction cancels. | `fanOut` gives back every part, settled, with its request. The caller decides what a failed part means for its items. |
+| 24 | The client bundle went over its budget. | The client bundle was 135.8 kB, under a budget of 136 kB. | It is 136.2 kB: `entryOf`, `plan`, `call`, and `fanOut` are about 0.4 kB more than the methods they replace. The budget is 137 kB now. It exists to catch a Durable Object class in the client, which costs tens of kB. |
+
 ## 7. Proposed solution
 
 ### 7.1 High-level overview
@@ -811,15 +823,20 @@ initiateWrite: {
 
 `FokosShardingClient` gets the same model, and its old resolve methods go:
 
-- `plan(spans, opts?)` gives `Array<{ ctx; spans; indexes }>`. A one-position span goes to the deepest known
-  partition of its position. An interval goes to the deepest known partition that holds the whole interval. Spans
-  with the same entry form one group.
+- `entryOf(span, opts?)` gives the deepest known partition that holds the whole span. A point span goes to the
+  deepest known partition of its position, and a `hash_key` span to that of the start of its hash key. An interval
+  goes to the deepest known partition that holds the whole interval.
+- `plan(spans, opts?)` gives `Array<{ ctx; footprintIndexes }>`: the spans with the same entry form one entry, in
+  input order.
+- `call(op, span, req, opts?)` sends a request of one span to `entryOf(span)`. It makes no plan, so the path of a
+  single read or write makes no extra allocation.
 - `send(op, entry, req, opts?)` sends one request to one entry, with the topology fallbacks and the retry policy of
   today. The unused `keys` argument goes.
-- `fanOut(op, spans, req, split, opts?)` sends one request for each group in parallel, and gives the parts back. It
-  replaces the grouping code in `client/db.ts`, the coordinator, `gsi-writer.ts`, and `do-partition.ts`.
-- The normalization of spans is one module that the client and the runtime both import, so a new span kind is one
-  change for both sides.
+- `fanOut(op, spans, requestOf, opts?)` sends one request for each entry of the plan in parallel, and gives back
+  each part when every call settled: its entry, its request, and its value or its error. `requestOf` builds the
+  request of an entry from its footprint indexes. It replaces the grouping code in `client/db.ts`, the
+  coordinator, `gsi-writer.ts`, and `do-partition.ts`.
+- `itemSpan(key)` makes the `item` span of a key, with no copy of the key.
 
 The client does not import a descriptor. A host that wants one footprint function on both sides puts it in a shared
 module, next to the request type.

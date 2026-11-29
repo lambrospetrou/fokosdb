@@ -21,7 +21,14 @@ import { isRangePartition, resolveDescendantHashPartitionContext, resolveRangePa
 import { refOf, type FokosPartitionRef, type FokosRangeConfig, type FokosRouteContext, type FokosTopology } from "./route-context.js";
 import { storagePositionOf } from "./storage-position.js";
 import { FokosRouter, publicRouting } from "./router.js";
-import type { FokosEnvelope, FokosOperationSpec, FokosPublicRouting, FokosStorageInterval, FokosStoragePosition } from "./runtime-types.js";
+import type {
+	FokosEnvelope,
+	FokosOperationSpec,
+	FokosPublicRouting,
+	FokosSpan,
+	FokosStorageInterval,
+	FokosStoragePosition,
+} from "./runtime-types.js";
 import type { RepartitionKind } from "./sharding-store.js";
 import { cachedHashTopology, cachedRangeTopology, cutTopologyHint, type FokosTopologyCacheOptions } from "./topology-cache.js";
 import {
@@ -84,8 +91,18 @@ export type FokosCallCost = {
 
 export type FokosCallResult<T> = FokosCallCost & { value: T; routing: FokosPublicRouting };
 
-/** The keys of one entry. `indexes` are the positions of the keys in the input of `resolveAll`. */
-export type FokosResolvedGroup<TPolicy> = { ctx: FokosRouteContext<TPolicy>; indexes: number[] };
+/** One entry of a plan: a partition that a request goes to first, and the spans that go there. */
+export type FokosPlannedEntry<TPolicy> = {
+	ctx: FokosRouteContext<TPolicy>;
+	/** The positions of the spans of this entry in the span list of `plan`, in input order. */
+	footprintIndexes: number[];
+};
+
+/** One part of a `fanOut`: its entry, the request that it sent there, and how the call settled. */
+export type FokosFanOutPart<TPolicy, Req, Res> = FokosPlannedEntry<TPolicy> & { request: Req } & (
+		| { status: "fulfilled"; value: FokosCallResult<Res> }
+		| { status: "rejected"; reason: unknown }
+	);
 
 export type FokosWalkNode<TPolicy> = {
 	ctx: FokosRouteContext<TPolicy>;
@@ -177,31 +194,42 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 	// ─── resolve: no I/O, local only ──────────────────────────────────────────────────
 
 	/**
-	 * The deepest known partition of the key. It reads the topology cache, and does no I/O.
+	 * The deepest known partition that holds the whole span: the first partition that a request of this
+	 * span goes to. It reads the topology cache, and does no I/O.
 	 *
 	 * `speculative` false gives only a partition that exists: it does not send a key with a Bloom hit
 	 * and no cached range entry to the range root of the key. Use it for an address that another
 	 * client instance sends to later, because only this instance can fall back after a miss.
 	 *
-	 * `key` can be a position in the storage order. A position with no `hk` or `sk` gets the empty
-	 * key, which is the minimum, so in a range tree it resolves to the partition that holds the minimum.
+	 * A position with no `hk` or `sk` gets the empty key, which is the minimum, so in a range tree it
+	 * resolves to the partition that holds the minimum. A hash key resolves as the start of the hash key,
+	 * as the runtime routes it. An interval must stay inside the routingHash of its start.
 	 */
-	resolve(key: RouteKey | FokosStoragePosition, opts?: FokosResolveOptions): FokosRouteContext<TPolicy> {
+	entryOf(span: FokosSpan, opts?: FokosResolveOptions): FokosRouteContext<TPolicy> {
+		const speculative = opts?.speculative ?? true;
+		if (span.kind === "interval") {
+			return this.#entryOfInterval(span.interval, speculative);
+		}
+		let key: RouteKey | FokosStoragePosition;
+		if (span.kind === "item") {
+			key = span.key;
+		} else if (span.kind === "position") {
+			key = span.position;
+		} else {
+			invariant(span.kind === "hash_key", "fokos/client.entryOf: an unknown span kind");
+			key = { hashKey: span.hashKey, sortKey: NO_KEY };
+		}
 		const pos = storagePositionOf(key, this.#router.topology.shardGroup, this.#router.routingHashSeedResolver);
-		return this.#resolveKey(pos.routingHash, (view, cut) => rangePointLookup(view, pos, cut), true, opts?.speculative ?? true);
+		return this.#resolveKey(pos.routingHash, (view, cut) => rangePointLookup(view, pos, cut), true, speculative);
 	}
 
-	/**
-	 * The deepest known partition that holds the whole interval. That partition plans the visits of the
-	 * interval. The interval must stay inside the routingHash of its start.
-	 */
-	resolveRange(interval: FokosStorageInterval): FokosRouteContext<TPolicy> {
+	#entryOfInterval(interval: FokosStorageInterval, speculative: boolean): FokosRouteContext<TPolicy> {
 		const start = storagePositionOf(interval.start, this.#router.topology.shardGroup, this.#router.routingHashSeedResolver);
 		const { end } = interval;
 		// An end in another routingHash is the end of this routingHash.
 		const inside = end !== null && KeyCodec.compare(end.routingHash as KeyBytes, start.routingHash as unknown as KeyBytes) === 0;
 		const composite = { start, end: inside ? { hk: end.hk ?? NO_KEY, sk: end.sk ?? NO_KEY } : null };
-		return this.#resolveKey(start.routingHash, (view, cut) => rangeIntervalLookup(view, composite, cut), true, true);
+		return this.#resolveKey(start.routingHash, (view, cut) => rangeIntervalLookup(view, composite, cut), true, speculative);
 	}
 
 	/** The routingHash of a hash key in the shard group of this client: the first part of its position. */
@@ -300,50 +328,63 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 	}
 
 	/**
-	 * Groups the keys by the entry that `resolve` gives, in the order of the first key of each group.
-	 * The keys of one group keep their input order. A group can hold keys of different owners, so the
+	 * Groups the spans by the entry that `entryOf` gives, in the order of the first span of each entry.
+	 * The spans of one entry keep their input order. An entry can hold spans of different owners, so the
 	 * operation must fan out below the entry.
 	 */
-	resolveAll(keys: readonly RouteKey[], opts?: FokosResolveOptions): FokosResolvedGroup<TPolicy>[] {
-		const groups = new Map<string, FokosResolvedGroup<TPolicy>>();
-		keys.forEach((key, index) => {
-			const ctx = this.resolve(key, opts);
-			const group = groups.get(ctx.doName);
-			if (group) {
-				group.indexes.push(index);
+	plan(spans: readonly FokosSpan[], opts?: FokosResolveOptions): FokosPlannedEntry<TPolicy>[] {
+		const entries = new Map<string, FokosPlannedEntry<TPolicy>>();
+		spans.forEach((span, index) => {
+			const ctx = this.entryOf(span, opts);
+			const entry = entries.get(ctx.doName);
+			if (entry) {
+				entry.footprintIndexes.push(index);
 			} else {
-				groups.set(ctx.doName, { ctx, indexes: [index] });
+				entries.set(ctx.doName, { ctx, footprintIndexes: [index] });
 			}
 		});
-		return [...groups.values()];
+		return [...entries.values()];
 	}
 
-	// ─── resolve, send, retry, unwrap ─────────────────────────────────────────
+	// ─── call, send, fan out, retry, unwrap ───────────────────────────────────
 
-	/** `key` can be a position in the storage order, for an operation whose footprint is a `position` span. */
-	async point<K extends keyof Ops & string>(
+	/** Sends a request whose footprint is the one `span` to the entry of the span. */
+	async call<K extends keyof Ops & string>(
 		op: K,
-		key: RouteKey | FokosStoragePosition,
+		span: FokosSpan,
 		req: Ops[K]["req"],
 		opts?: FokosCallOptions,
 	): Promise<FokosCallResult<Ops[K]["res"]>> {
-		return await this.send(op, this.resolve(key), req, "routingHash" in key ? [] : [key], opts);
-	}
-
-	/** Sends a request whose footprint is `interval` to the deepest known partition that holds it. */
-	async range<K extends keyof Ops & string>(
-		op: K,
-		interval: FokosStorageInterval,
-		req: Ops[K]["req"],
-		opts?: FokosCallOptions,
-	): Promise<FokosCallResult<Ops[K]["res"]>> {
-		return await this.send(op, this.resolveRange(interval), req, [], opts);
+		return await this.send(op, this.entryOf(span), req, opts);
 	}
 
 	/**
-	 * Sends to an entry that the caller selected. `keys` are the route keys of the request. The client
-	 * does not read them now. An entry that `resolve`, `resolveRange`, or `resolveAll` gave falls back
-	 * to a shallower partition after a miss of its topology hint.
+	 * Sends one request to each entry of `plan(spans)`, in parallel, and gives back each part when every
+	 * call settled. `requestOf` builds the request of one entry from the positions of its spans in
+	 * `spans`, for example `(at) => ({ items: at.map((i) => items[i]) })`. A failed call is a part with
+	 * `status: "rejected"`: the caller decides what a failed part means for its items.
+	 */
+	async fanOut<K extends keyof Ops & string>(
+		op: K,
+		spans: readonly FokosSpan[],
+		requestOf: (footprintIndexes: readonly number[]) => Ops[K]["req"],
+		opts?: FokosCallOptions & FokosResolveOptions,
+	): Promise<Array<FokosFanOutPart<TPolicy, Ops[K]["req"], Ops[K]["res"]>>> {
+		return await Promise.all(
+			this.plan(spans, opts).map(async (entry) => {
+				const request = requestOf(entry.footprintIndexes);
+				try {
+					return { ...entry, request, status: "fulfilled" as const, value: await this.send(op, entry.ctx, request, opts) };
+				} catch (reason) {
+					return { ...entry, request, status: "rejected" as const, reason };
+				}
+			}),
+		);
+	}
+
+	/**
+	 * Sends to an entry that the caller selected. An entry that `entryOf` or `plan` gave falls back to a
+	 * shallower partition after a miss of its topology hint.
 	 *
 	 * On an error, the client replaces the `routing` of the error with the public form, adds the
 	 * fields of `FokosCallCost` to the error object, and throws the same error.
@@ -352,7 +393,6 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 		op: K,
 		entry: FokosRouteContext<TPolicy>,
 		req: Ops[K]["req"],
-		_keys: readonly RouteKey[],
 		opts?: FokosCallOptions,
 	): Promise<FokosCallResult<Ops[K]["res"]>> {
 		const cost: FokosCallCost = { clientRpcs: 0, totalForwardCount: 0 };

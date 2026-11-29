@@ -35,7 +35,7 @@ function stub(env: Env, doName: string) {
 function collectSearchTree(env: Env): Promise<TreeNode<SearchStats>[]> {
 	const search = client(env);
 	// The table has one root, so every tenant resolves to it.
-	const root = search.resolve({ hashKey: KeyCodec.encode("root"), sortKey: KeyCodec.encodeOptional(undefined) });
+	const root = search.entryOf({ kind: "item", key: { hashKey: KeyCodec.encode("root"), sortKey: KeyCodec.encodeOptional(undefined) } });
 	return collectTree(search, root, (doName) => stub(env, doName).getSearchStats());
 }
 
@@ -46,13 +46,13 @@ async function addDoc(env: Env, tenant: string) {
 	const sortKey = KeyCodec.encode(`${day}#${crypto.randomUUID().slice(0, 8)}`);
 	const doc = SAMPLE_DOCS[Math.floor(Math.random() * SAMPLE_DOCS.length)];
 	const search = client(env);
-	const { value, routing } = await search.point(
+	const { value, routing } = await search.call(
 		"addDoc",
-		{ hashKey, sortKey },
+		{ kind: "item", key: { hashKey, sortKey } },
 		{ hashKey, sortKey, ...doc },
 		{ retry: retryWhileMigrating() },
 	);
-	return { value, trace: traceOf(search.resolve({ hashKey, sortKey }), routing) };
+	return { value, trace: traceOf(search.entryOf({ kind: "item", key: { hashKey, sortKey } }), routing) };
 }
 
 /** A shared hash partition shows its tenants. A range partition shows its tenant and its dates. */
@@ -103,7 +103,7 @@ searchRoutes.post("/search", async (c) => {
 		req.start === null ? undefined : KeyCodec.encode(req.start),
 		req.end === null ? undefined : KeyCodec.encode(req.end),
 	);
-	const { value, routing } = await search.range("search", input, req);
+	const { value, routing } = await search.call("search", { kind: "interval", interval: input }, req);
 	if (value.error) return c.json({ success: false, error: `invalid query: ${value.error}` });
 
 	// The visited partitions are the leaf partitions that ran the search.
@@ -113,7 +113,11 @@ searchRoutes.post("/search", async (c) => {
 		stats.range ? stats.range.tenant === tenant : stats.tenants.some((t) => t.tenant === tenant);
 	const leaves = (await collectSearchTree(c.env)).filter(({ stats }) => stats.role === "owner" && holdsTenant(stats));
 	const skipped = leaves.map((n) => n.ref.doName).filter((doName) => !visited.includes(doName));
-	return c.json({ success: true, result: { tenant, ...value, visited, skipped }, trace: traceOf(search.resolveRange(input), routing) });
+	return c.json({
+		success: true,
+		result: { tenant, ...value, visited, skipped },
+		trace: traceOf(search.entryOf({ kind: "interval", interval: input }), routing),
+	});
 });
 
 searchRoutes.post("/reset", async (c) => {

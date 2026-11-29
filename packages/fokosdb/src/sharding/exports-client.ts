@@ -10,7 +10,8 @@ export type {
 	FokosCallCost,
 	FokosCallOptions,
 	FokosCallResult,
-	FokosResolvedGroup,
+	FokosFanOutPart,
+	FokosPlannedEntry,
 	FokosRetryPolicy,
 	FokosResolveOptions,
 	FokosShardingClientOptions,
@@ -90,7 +91,7 @@ export type { FokosTopologyCacheOptions } from "./topology-cache.js";
 
 // ─── Storage intervals ────────────────────────────────────────────────────────
 
-export { hashKeyInterval, sortKeysOf } from "./storage-position.js";
+export { hashKeyInterval, itemSpan, sortKeysOf } from "./storage-position.js";
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 

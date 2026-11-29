@@ -16,6 +16,7 @@ import { counterAdminName, type CounterOps, type CounterPolicy } from "./counter
 import { counterKey, makeCounterTable, stub } from "./counter-table.js";
 import { hashSplitReport } from "./topology-events.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
+import { itemSpan } from "../../src/sharding/storage-position.js";
 
 const WAIT = { timeout: 20_000, interval: 50 };
 
@@ -71,10 +72,10 @@ describe.concurrent("Sharding runtime — admin outbox and topology", () => {
 			},
 		});
 		// The first request of an isolate enters at the root and starts the fetch.
-		expect(client.resolve(counterKey("k-1")).doName).toBe(table.root.doName);
+		expect(client.entryOf(itemSpan(counterKey("k-1"))).doName).toBe(table.root.doName);
 		await Promise.all(pending);
 		const hashKey = KeyCodec.encode("k-1");
-		const result = await client.point("increment", counterKey("k-1"), { hashKey, amount: 1 });
+		const result = await client.call("increment", itemSpan(counterKey("k-1")), { hashKey, amount: 1 });
 		expect(result.routing.forwardCount).toBe(0);
 		expect(result.routing.servedBy[0].hashDepth).toBe(1);
 		expect(result.value.val).toBe(2);
@@ -88,7 +89,7 @@ describe.concurrent("Sharding runtime — admin outbox and topology", () => {
 		const [inside, outside] = keysByChild(table.root.topology, 0);
 		const child = resolveDescendantHashPartitionContext(table.root, [0]);
 		for (const key of inside) {
-			await table.client.send("increment", child, { hashKey: KeyCodec.encode(key), amount: 1 }, [counterKey(key)]);
+			await table.client.send("increment", child, { hashKey: KeyCodec.encode(key), amount: 1 });
 		}
 		await vi.waitFor(async () => expect((await servedTopology(shardGroup)).bitCount).toBe(1 + 4 + 4), WAIT);
 		await refreshRootTopology(table, outside);

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { FokosShardingClient, KeyCodec, type RouteKey } from "fokosdb/sharding/client";
+import { FokosShardingClient, KeyCodec, itemSpan, type RouteKey } from "fokosdb/sharding/client";
 import type { CounterOps, CounterPolicy, CounterStats } from "./counter-host.js";
 import { collectTree, jsonBody, retryWhileMigrating, topologyOf, traceOf, type ActionTrace, type TreeNode } from "./shared.js";
 
@@ -23,7 +23,7 @@ function counterKey(key: string): RouteKey {
 
 /** The table has one root, so every key resolves to it. */
 function rootOf(env: Env) {
-	return client(env).resolve(counterKey("root"));
+	return client(env).entryOf(itemSpan(counterKey("root")));
 }
 
 /**
@@ -57,14 +57,14 @@ async function reconcile(env: Env, nodes: TreeNode<CounterStats>[]) {
 async function increment(env: Env, key: string, amount: number) {
 	const routeKey = counterKey(key);
 	const counters = client(env);
-	const { value, routing } = await counters.point(
+	const { value, routing } = await counters.call(
 		"increment",
-		routeKey,
+		itemSpan(routeKey),
 		{ hashKey: routeKey.hashKey, amount },
 		{ retry: retryWhileMigrating() },
 	);
 	await stub(env, rootOf(env).doName).recordAcknowledged(amount);
-	return { value, trace: traceOf(counters.resolve(routeKey), routing) };
+	return { value, trace: traceOf(counters.entryOf(itemSpan(routeKey)), routing) };
 }
 
 export const counterRoutes = new Hono<{ Bindings: Env }>();

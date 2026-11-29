@@ -15,6 +15,7 @@ import type { FokosPartitionRef, FokosRouteContext } from "./route-context.js";
 import type { FokosEnvelope, FokosRouteNode, FokosRouting } from "./runtime-types.js";
 import type { RepartitionKind, RepartitionState } from "./sharding-store.js";
 import { FokosError, FokosUnavailableError } from "../shared/errors.js";
+import { itemSpan } from "./storage-position.js";
 
 type EchoOps = { echo: { req: string; res: string } };
 
@@ -82,9 +83,9 @@ describe("FokosShardingClient.send", () => {
 	it("sends once to the root of the key, and removes the internal hints", async () => {
 		const { stub, calls } = scripted([{ value: "ok", routing: routingOf(1) }]);
 		const client = makeClient(stub);
-		const root = client.resolve(key("k"));
+		const root = client.entryOf(itemSpan(key("k")));
 
-		const result = await client.point("echo", key("k"), "req");
+		const result = await client.call("echo", itemSpan(key("k")), "req");
 
 		expect(calls).toEqual([`${root.doName}:${root.doName}:req`]);
 		expect(result).toEqual({
@@ -99,7 +100,7 @@ describe("FokosShardingClient.send", () => {
 		const { stub, calls } = scripted([migrating(), { value: "ok", routing: routingOf(0) }]);
 		const client = makeClient(stub);
 
-		await expect(client.point("echo", key("k"), "req")).rejects.toMatchObject({ code: "partition_migrating", clientRpcs: 1 });
+		await expect(client.call("echo", itemSpan(key("k")), "req")).rejects.toMatchObject({ code: "partition_migrating", clientRpcs: 1 });
 		expect(calls).toHaveLength(1);
 	});
 
@@ -110,10 +111,10 @@ describe("FokosShardingClient.send", () => {
 		};
 
 		const byClient = client([migrating(), migrating(), { value: "ok", routing: routingOf(0) }]);
-		await expect(byClient.client.point("echo", key("k"), "req")).resolves.toMatchObject({ value: "ok", clientRpcs: 3 });
+		await expect(byClient.client.call("echo", itemSpan(key("k")), "req")).resolves.toMatchObject({ value: "ok", clientRpcs: 3 });
 
 		const byCall = client([migrating(), { value: "ok", routing: routingOf(0) }]);
-		await expect(byCall.client.point("echo", key("k"), "req", { retry: retryAll(1) })).rejects.toMatchObject({ clientRpcs: 1 });
+		await expect(byCall.client.call("echo", itemSpan(key("k")), "req", { retry: retryAll(1) })).rejects.toMatchObject({ clientRpcs: 1 });
 		expect(byCall.calls).toHaveLength(1);
 	});
 
@@ -123,7 +124,7 @@ describe("FokosShardingClient.send", () => {
 		const { stub } = scripted([err, err, { value: "ok", routing: routingOf(0) }]);
 		const client = makeClient(stub);
 
-		await client.point("echo", key("k"), "req", {
+		await client.call("echo", itemSpan(key("k")), "req", {
 			retry: {
 				shouldRetry: (e, nextAttempt) => {
 					seen.push([e, nextAttempt]);
@@ -144,7 +145,7 @@ describe("FokosShardingClient.send", () => {
 		const { stub } = scripted([migrating(routingOf(0)), { value: "ok", routing: routingOf(0) }]);
 		const client = makeClient(stub, { retry: retryAll(2) });
 
-		const result = await client.point("echo", key("k"), "req");
+		const result = await client.call("echo", itemSpan(key("k")), "req");
 
 		expect([result.clientRpcs, result.totalForwardCount, result.routing.forwardCount]).toEqual([2, 0, 0]);
 	});
@@ -153,7 +154,7 @@ describe("FokosShardingClient.send", () => {
 		const { stub } = scripted([migrating(routingOf(1)), { value: "ok", routing: routingOf(2) }]);
 		const client = makeClient(stub, { retry: retryAll(2) });
 
-		const result = await client.point("echo", key("k"), "req");
+		const result = await client.call("echo", itemSpan(key("k")), "req");
 
 		expect([result.clientRpcs, result.totalForwardCount, result.routing.forwardCount]).toEqual([2, 3, 2]);
 	});
@@ -163,13 +164,13 @@ describe("FokosShardingClient.send", () => {
 		const { stub } = scripted([migrating(routingOf(1)), transport]);
 		const client = makeClient(stub, { retry: retryAll(2) });
 
-		const err = (await client.point("echo", key("k"), "req").catch((e: unknown) => e)) as Error & FokosCallCost;
+		const err = (await client.call("echo", itemSpan(key("k")), "req").catch((e: unknown) => e)) as Error & FokosCallCost;
 
 		expect(err).toBe(transport);
 		expect([err.clientRpcs, err.totalForwardCount]).toEqual([2, 1]);
 
 		const routed = (await makeClient(scripted([migrating(routingOf(1))]).stub)
-			.point("echo", key("k"), "req")
+			.call("echo", itemSpan(key("k")), "req")
 			.catch((e: unknown) => e)) as FokosError & FokosCallCost & { routing: unknown };
 		expect(FokosError.isCode(routed, SHARDING_UNAVAILABLE_CODES.partition_migrating)).toBe(true);
 		expect(routed.routing).toEqual({
@@ -185,14 +186,14 @@ describe("FokosShardingClient.resolveAll", () => {
 		const client = makeClient(() => ({}), { rootTreesN: 64 });
 		const keys = Array.from({ length: 20 }, (_, i) => key(`k${i}`));
 
-		const groups = client.resolveAll(keys);
+		const groups = client.plan(keys.map(itemSpan));
 
 		expect(groups.length).toBeGreaterThan(1);
-		expect(groups.flatMap((g) => g.indexes).sort((a, b) => a - b)).toEqual(keys.map((_, i) => i));
-		for (const { ctx, indexes } of groups) {
-			expect(indexes).toEqual([...indexes].sort((a, b) => a - b));
-			for (const i of indexes) {
-				expect(client.resolve(keys[i])).toBe(ctx);
+		expect(groups.flatMap((g) => g.footprintIndexes).sort((a, b) => a - b)).toEqual(keys.map((_, i) => i));
+		for (const { ctx, footprintIndexes } of groups) {
+			expect(footprintIndexes).toEqual([...footprintIndexes].sort((a, b) => a - b));
+			for (const i of footprintIndexes) {
+				expect(client.entryOf(itemSpan(keys[i]))).toBe(ctx);
 			}
 		}
 	});
@@ -349,7 +350,7 @@ describe("FokosShardingClient.destroy", () => {
 		const client = makeClient(c.stub, { rootTreesN: 3 });
 		const roots = new Set<string>();
 		for (let i = 0; roots.size < 3; i++) {
-			roots.add(client.resolve(key(`k${i}`)).doName);
+			roots.add(client.entryOf(itemSpan(key(`k${i}`))).doName);
 		}
 
 		await client.destroy();
@@ -453,7 +454,7 @@ describe("FokosShardingClient.destroy", () => {
 
 		await cluster.client.destroy();
 
-		const rootCtx = cluster.client.resolve(key("k"));
+		const rootCtx = cluster.client.entryOf(itemSpan(key("k")));
 		expect(seen.map((ctx) => ctx.doName)).toEqual([root, "child-a"]);
 		expect(seen[1]).toEqual({ ...rootCtx, ...ref("child-a") });
 	});
@@ -515,7 +516,7 @@ describe("FokosShardingClient.walk", () => {
 /** A client over a cluster whose shape names the root of the client. */
 function clusterOf(shape: (root: string) => Record<string, Partition>, onStub?: (ctx: FokosRouteContext<unknown>) => void) {
 	const probe = makeClient(() => ({}));
-	const root = probe.resolve(key("k")).doName;
+	const root = probe.entryOf(itemSpan(key("k"))).doName;
 	const cluster = makeCluster(shape(root));
 	const client = makeClientFor(probe, (ctx, doName) => {
 		onStub?.(ctx);
@@ -526,7 +527,7 @@ function clusterOf(shape: (root: string) => Record<string, Partition>, onStub?: 
 
 /** A client of the same shard group as `like`, with another stub callback. */
 function makeClientFor(like: FokosShardingClient<unknown, EchoOps>, stub: (ctx: FokosRouteContext<unknown>, doName: string) => unknown) {
-	const ctx = like.resolve(key("k"));
+	const ctx = like.entryOf(itemSpan(key("k")));
 	return new FokosShardingClient<unknown, EchoOps>({
 		topology: ctx.topology,
 		rangeConfig: ctx.rangeConfig,

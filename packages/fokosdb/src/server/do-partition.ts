@@ -28,10 +28,8 @@ import type {
 	RejectionReasonEncoded,
 	SingleShotRequest,
 	SingleShotResponse,
-	TransactionItem,
 	TransactionItemKey,
 	TransactionPartitionsAnswer,
-	TransactionReadItem,
 } from "../shared/transaction-wire-types.js";
 import type { FokosPartitionIdentity, FokosPartitionRef } from "../sharding/route-context.js";
 import {
@@ -93,7 +91,7 @@ import {
 } from "../shared/query/sk-interval.js";
 import { QueryPageBudget } from "../shared/query/page-budget.js";
 import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
-import { sortKeysOf } from "../sharding/storage-position.js";
+import { itemSpan, sortKeysOf } from "../sharding/storage-position.js";
 import { createQueryPageCollector } from "../shared/query/query-collector.js";
 import { getColoInfo, type ColoInfo } from "../shared/cf-utils.js";
 import { materializationStubByName, partitionStubByName, tableFingerprint, txCoordinatorStubForParticipant } from "../shared/do-stubs.js";
@@ -788,34 +786,31 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	async #sendExport(call: ExportCall): Promise<ExportItemOutcome[]> {
 		const client = this.#materializationClient();
 		const outcomes: Array<ExportItemOutcome | undefined> = Array.from({ length: call.images.length });
-		const groups = client.resolveAll(call.images.map((image) => ({ hashKey: image.hashKey, sortKey: image.sortKey })));
 		const producerId = this.#actorId;
-		await Promise.all(
-			groups.map(async ({ ctx, indexes }) => {
-				const items = indexes.map((i) => call.images[i]);
-				try {
-					const { value } = await client.send(
-						"applyLatestImages",
-						ctx,
-						{ producerId, epoch: call.epoch, ancestorFences: call.ancestorFences, items },
-						[],
-					);
-					for (const { opIndex } of value.acknowledged) {
-						outcomes[opIndex] = { outcome: "acknowledged" };
-					}
-					for (const failure of value.failed) {
-						for (const opIndex of failure.opIndexes) {
-							outcomes[opIndex] = { outcome: failure.outcome, code: failure.code };
-						}
-					}
-				} catch (error) {
-					const failure = classifyBatchFailure(error, { write: true, local: false });
-					for (const image of items) {
-						outcomes[image.opIndex] = { outcome: failure.outcome, code: failure.code };
+		const parts = await client.fanOut("applyLatestImages", call.images.map(itemSpan), (at) => ({
+			producerId,
+			epoch: call.epoch,
+			ancestorFences: call.ancestorFences,
+			items: at.map((i) => call.images[i]),
+		}));
+		for (const part of parts) {
+			if (part.status === "fulfilled") {
+				const { value } = part.value;
+				for (const { opIndex } of value.acknowledged) {
+					outcomes[opIndex] = { outcome: "acknowledged" };
+				}
+				for (const failure of value.failed) {
+					for (const opIndex of failure.opIndexes) {
+						outcomes[opIndex] = { outcome: failure.outcome, code: failure.code };
 					}
 				}
-			}),
-		);
+				continue;
+			}
+			const failure = classifyBatchFailure(part.reason, { write: true, local: false });
+			for (const image of part.request.items) {
+				outcomes[image.opIndex] = { outcome: failure.outcome, code: failure.code };
+			}
+		}
 		// An item with no answer can have applied.
 		return outcomes.map((o) => o ?? { outcome: "unknown", code: "no_answer" });
 	}
