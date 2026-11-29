@@ -458,18 +458,7 @@ describe("FokosError.toWire and FokosError.fromWire", () => {
 	});
 
 	it("give every error back from its JSON record, and give every record back from its error", () => {
-		const reserved = new Set([
-			"name",
-			"message",
-			"stack",
-			"cause",
-			"_tag",
-			"code",
-			"error_id",
-			"origin",
-			"httpStatusHint",
-			"attributes",
-		]);
+		const reserved = new Set(["name", "message", "stack", "cause", "_tag", "code", "error_id", "origin", "httpStatusHint", "attributes"]);
 		const { value } = fc.letrec((tie) => ({
 			value: fc.oneof(
 				{ depthSize: "small" },
