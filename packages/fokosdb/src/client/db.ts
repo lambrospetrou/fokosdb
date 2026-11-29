@@ -58,7 +58,7 @@ import {
 	type FokosFanOutPart,
 	type FokosRetryPolicy,
 } from "../sharding/client.js";
-import { itemSpan } from "../sharding/storage-position.js";
+import { compareStorageKeys, itemSpan, positionAfter } from "../sharding/storage-position.js";
 import type {
 	BatchFailure,
 	BatchGetItemsRpcRequest,
@@ -158,7 +158,7 @@ import invariant from "../shared/invariant.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
 import { KeyCodec, KeyPairMap, type KeyBytes } from "../sharding/key-codec.js";
 import { attachRouting, routedError } from "../sharding/envelope.js";
-import type { FokosPublicRouting } from "../sharding/runtime-types.js";
+import type { FokosPublicRouting, FokosStoragePosition } from "../sharding/runtime-types.js";
 import type { WirePartitionMeta } from "../shared/types.js";
 import { normalizeSkInterval, sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
 import { answerMeta, PartitionMetaJoin, routeNodeMeta } from "../shared/partition-meta.js";
@@ -1719,21 +1719,27 @@ export class FokosDB implements FokosDBAPI {
 		let scannedCount = 0;
 		let rowsReturned = 0;
 		let forwardCount = 0;
-		let next: ScanResume | null = resume;
-		for (let visits = 0; next !== null && visits < MAX_PARTITION_VISITS_PER_PAGE; visits++) {
-			const { pos, inclusive } = next;
+		// The position where the next call starts, inclusive. An exclusive start begins at the position
+		// after it: no key is between a key and `KeyCodec.after` of it.
+		let next: FokosStoragePosition | null = resume.inclusive ? resume.pos : positionAfter(resume.pos);
+		// Each call walks the part of the interval inside one root, from `next`. It ends at a budget, at the
+		// visit budget, at the limit of its plan, or at the end of the part.
+		for (let calls = 0; next !== null && !budget.exhausted && calls < MAX_PARTITION_VISITS_PER_PAGE; calls++) {
+			const start: FokosStoragePosition = next;
+			const rootEnd = partitions.rootInterval(asRoutingHash(start.routingHash)).end;
+			const partEnd = end === null || (rootEnd !== null && compareStorageKeys(rootEnd, end) < 0) ? rootEnd : end;
 			let answer: FokosCallResult<PartitionOps["apiScanItems"]["res"]>;
 			try {
 				answer = await partitions.call(
 					"apiScanItems",
-					{ kind: "position", position: pos },
+					{ kind: "interval", interval: { start, end: partEnd } },
 					{
-						start: pos,
-						startInclusive: inclusive,
-						end,
+						start,
+						end: partEnd,
 						remainingEvaluatedItems: budget.remainingEvaluatedItems,
 						remainingEvaluatedBytes: budget.remainingEvaluatedBytes,
 						remainingResponseBytes: budget.remainingResponseBytes,
+						remainingPartitionVisits: budget.remainingPartitionVisits,
 						allowOversizedFirstItem: budget.allowOversizedFirstItem,
 						select,
 						plan: expressions,
@@ -1754,19 +1760,11 @@ export class FokosDB implements FokosDBAPI {
 				);
 			}
 			budget.consume(step);
-			if (!step.sliceComplete) {
-				// A budget stopped the step inside its slice. A step that evaluated no row starts again at its start.
-				const last = step.lastEvaluated;
-				next =
-					last === null ? next : { pos: { routingHash: partitions.routingHashOf(last.hk), hk: last.hk, sk: last.sk }, inclusive: false };
-				break;
-			}
-			next = step.next === null ? null : { pos: { ...step.next, routingHash: asRoutingHash(step.next.routingHash) }, inclusive: true };
-			if (budget.budgetExhausted) {
-				break;
-			}
+			// The call stopped inside its part, or it read the part to its end. After the last part, the end of
+			// the segment or of the table, the scan is complete. Else the next call starts at the next root.
+			next = step.next ?? (partEnd === end ? null : partEnd);
 		}
-		const cursor = next === null ? undefined : encodeScanCursor(fingerprint, next);
+		const cursor = next === null ? undefined : encodeScanCursor(fingerprint, { pos: { ...next, routingHash: asRoutingHash(next.routingHash) }, inclusive: true });
 		const meta: QueryItemsResult["meta"] = { forwardCount, partitions: pageMeta, rowsReturned };
 		return { items, count, scannedCount, cursor, meta } as ScanItemsResult | QueryItemsProjectedResult;
 	}

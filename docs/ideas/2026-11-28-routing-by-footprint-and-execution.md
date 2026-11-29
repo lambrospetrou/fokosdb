@@ -256,7 +256,7 @@ Each milestone ships on its own, and the full test suite passes after each one.
 2. **The composite frontier.** `planRangeFrontier` plans a composite interval of one routingHash, and the
    projection on one hash key goes from the planner. The planner of an interval reads the topology cache, as the
    planner of a point does. The walk reads through with the executor, and its own branch in `#executeLocal` goes.
-   The plan of an interval across routingHashes waits for its first consumer (section 6.4).
+   The plan of an interval across routingHashes waits for its first consumer (section 6.4), milestone 5.
 3. **The new descriptor (breaking).** The shapes, `FokosRangeInput`, `FokosRangeVisit`, `SkInterval`, and
    `FokosRangeCursor` leave the sharding layer. Every operation of the three hosts moves. `hooks.admit` gets `spans`
    in place of `keys`. The coordinator uses a `hash_key` span, and `apiScanItems` uses a `position` span. The position
@@ -264,7 +264,10 @@ Each milestone ships on its own, and the full test suite passes after each one.
    `FokosStoragePosition` becomes `NormalizedPosition`.
 4. **The client (breaking).** `FokosShardingClient.plan(spans)` and `send` replace `resolve`, `resolveRange`,
    `resolveAll`, `point`, and `range`. `fanOut` replaces the five copies of the grouping code.
-5. **The first new consumer.** The `graphGetItems` step, with gets and queries in one `fan_out`, proves the design.
+5. **Intervals across routingHashes.** The planner of section 7.2.4 plans an interval across routingHashes on a hash
+   partition, with the limit of section 10.1 and the admission of section 10.4. `scanItems` walks inside a Durable
+   Object: the client sends one call for each root, in place of one call for each owned slice.
+6. **The first new consumer.** The `graphGetItems` step, with gets and queries in one `fan_out`, proves the design.
 
 ### 6.1 What milestone 1 built
 
@@ -439,13 +442,16 @@ suites cover the planner, the executors, and the fallbacks that they already had
 | The composite planner (milestone 2) | `range-frontier.test.ts`: the unit tests, and a property test against a brute-force cover. |
 | The range fallback after a hash jump that misses (finding 1) | `promotion.test.ts`: two queries through a planted hint to a grandchild that no split created, one of them also through a Bloom false positive and learned slices that do not exist. Both fail before milestone 1. |
 | The rules of the descriptors (milestone 3) | `operation-rules.test.ts`. |
+| The plan of an interval across routingHashes, its admission, and the descending refusal (milestone 5) | `operation-rules.test.ts`, and the scan suites: every scan page walks it on hash owners, routers, and promoted routingHashes. |
+| The limit of 10 promoted routingHashes, and the resume position (milestone 5) | `scan-items.test.ts`: a scan over 11 promoted routingHashes takes two calls, and the second starts at the eleventh. |
+| The entry of an interval across routingHashes (milestone 5) | `topology-cache.test.ts`: an interval inside a cached child goes to the child, and one across the children goes to the root. |
 
 These changes have no test, and the reason is in each row:
 
 | Change | Reason |
 | --- | --- |
 | The new plan of a fallback with more than one visit (finding 12) | Only a race reaches it. |
-| The walk after a cutover (finding 9), and the epoch check | No executor can reach them today. |
+| The walk after a cutover (finding 9), and the epoch check | Milestone 5 makes them reachable: a hash owner awaits a range tree visit, and a cutover can come before its next local visit. A test needs a cutover between two visits of one scan, which no test harness can schedule yet. |
 | The Bloom rule of a `fan_out` retry (finding 16) | No outcome depends on it. |
 | The read-through of a promoted point key, and `single_owner` read-through (findings 5 and 6) | A test needs an import in progress and a stale learned slice, or an operation that uses the path. No FokosDB operation does. |
 | `visitsOf` and `forwardVisit`, and a `hash_key` span inside a range tree | No host uses them. |
@@ -461,6 +467,46 @@ API.
 | 22 | A request of one span needs no plan. | The design gave the client `plan`, `send`, and `fanOut` only, so a point read builds a plan of one entry. | `entryOf` and `call` take one span. A point read makes the same allocations as before. |
 | 23 | A failed part means a different thing to each caller. | Each caller grouped its items, sent each group, and settled the groups itself. A batch read gives each item of a failed group an outcome, and a transaction cancels. | `fanOut` gives back every part, settled, with its request. The caller decides what a failed part means for its items. |
 | 24 | The client bundle went over its budget. | The client bundle was 135.8 kB, under a budget of 136 kB. | It is 136.2 kB: `entryOf`, `plan`, `call`, and `fanOut` are about 0.4 kB more than the methods they replace. The budget is 137 kB now. It exists to catch a Durable Object class in the client, which costs tens of kB. |
+
+### 6.9 What milestone 5 built and found
+
+The planner plans an interval across routingHashes on a hash partition, and `scanItems` walks inside a Durable
+Object. The full test suite passes. Only the tests of the scan step, which had the step protocol of the slice read,
+change.
+
+- **The span.** An `interval` span can cross routingHashes. A `walk` plans it in ascending order only, and refuses a
+  descending order with `sharding_operation_invalid`. An interval that ends at the start of the next routingHash
+  stays inside one routingHash, as before.
+- **A hash router** plans one visit for each child that the interval touches. Each visit goes to the deepest
+  hash descendant that the hash arena or the topology cache knows and that holds the whole part. The children got the
+  route overrides of the router in the overrides phase of their split, so each child applies them. A promoted
+  routingHash under a router thus costs one more hop than a point request to it, which goes from the router to the
+  range tree directly.
+- **A hash owner** plans its rows between the cut-over route overrides as local visits, and the range tree of each
+  promoted routingHash with the composite frontier of milestone 2 and its learned slices. `firstCutOverRouteOverride`
+  gives the next override in one seek. The plan stops at the limit of section 10.1.
+- **A read-through** of a `hash_child` caller slice plans the same way inside the slice, with the overrides of the
+  source. A promoted routingHash goes to the root of its range tree, as for an interval inside one routingHash.
+- **The scan.** `apiScanItems` is a `walk` of the interval `[start, end)`. `walkScanVisits` serves the visits in
+  order while the page budgets last, and gives `next`: the position where a budget, the visit budget, or the plan
+  limit stopped it, or null at the end of the interval. A position is inclusive now, and an exclusive start is the
+  position after it (`positionAfter`). The client cuts the interval at the end of each root and sends one call for
+  each root part, in place of one call for each owned slice. Each call of a page ends at a budget, or reads its root part to
+  the end or to the plan limit. The visits inside a root stay in the Durable Objects.
+- **The client.** `entryOf` of an interval across routingHashes gives the deepest cached hash partition that holds
+  the whole interval, or the root.
+
+| # | Finding | Before | After |
+| --- | --- | --- | --- |
+| 25 | A walk across routingHashes needs a resume position. | A walk stopped only at a budget of its host, and the host knew the position. | The plan stops at its limit, and only the runtime knows where. `FokosWalkInput.resume` gives that position. The type changes for every walk, so the change is breaking for a host that builds the input. No host does. |
+| 26 | A visit needs the part of the interval that it serves. | A visit of a range tree had the clipped span of its target. | `RangePlan.part` holds the part. The admission of local parts (section 10.4) and the new plan of a fallback use it. |
+| 27 | A new plan after a fallback can have a resume position. | The new plan of a fallback took the place of the visit when it had one remote visit. | It also needs no resume position. Else the walk of the host walks the new plan, as for a plan with more than one visit. |
+| 28 | The walk made the spans of each local visit. | The spans of a local call were made when the handler first read them. | They stay lazy: the walk makes them only for the admission, for a new plan after a cutover, or when the handler reads them. |
+| 29 | The client bundle went over its budget. | 136.2 kB, under 137 kB. | 137.2 kB: the entry of an interval across routingHashes, `rootInterval`, and the scan loop. The budget is 138 kB. |
+
+**Performance.** A point request and a walk inside one routingHash take the same path as in milestone 4: the new
+branch is one null check of the composite interval. A scan makes fewer calls from the client, and each call walks
+more visits inside the partition tree.
 
 ## 7. Proposed solution
 
@@ -642,8 +688,8 @@ One function, `#plan(intervals, scope, opts)`, gives the visits of a footprint. 
 partition, or the caller slice during a read-through.
 
 - **A one-position interval** resolves with `#resolvePosition`, as today.
-The two items about an interval across routingHashes wait for their first consumer (section 6.4). Today an interval
-span stays inside one routingHash.
+Milestone 5 built the two items about an interval across routingHashes (section 6.9). A walk plans such an
+interval in ascending order only.
 
 - **An interval on a hash owner** is cut at each cut-over route override inside it. The parts between overrides are
   `local` visits. Each promoted routingHash `P` gets the visits of its range tree for `[P, P + 1)`, planned with the
@@ -837,6 +883,8 @@ initiateWrite: {
   request of an entry from its footprint indexes. It replaces the grouping code in `client/db.ts`, the
   coordinator, `gsi-writer.ts`, and `do-partition.ts`.
 - `itemSpan(key)` makes the `item` span of a key, with no copy of the key.
+- `rootInterval(routingHash)` gives the storage interval of the root that holds the routingHash. No partition holds
+  an interval across roots, so a caller cuts such an interval at the end of each root (milestone 5).
 
 The client does not import a descriptor. A host that wants one footprint function on both sides puts it in a shared
 module, next to the request type.
@@ -987,8 +1035,10 @@ not count, because a router has at most `hashSplitN` of them.
   span of a `fan_out` is safe to repeat, but a read such as a count or a backup counts twice. Thus only a `walk`
   pages.
 
-The limit has no code yet: an interval span stays inside one routingHash (section 6.4), so a plan holds at most one
-promoted routingHash. The planner of an interval across routingHashes gets the limit when it gets its first consumer.
+**Built in milestone 5** for a `walk`. The plan of a hash owner stops before the eleventh promoted routingHash, and
+`FokosWalkInput.resume` gives the walk of the host that position. The scan of `scanItems` gives it to the client as
+`next`, and the client continues there. A `fan_out` takes no interval span yet (finding 19), so its rule waits for
+the `graphGetItems` step.
 
 ### 10.2 A walk that writes
 
@@ -1010,8 +1060,8 @@ request is not copied into its spans. `split` always gets the request that gave 
 
 ### 10.4 Admission of intervals
 
-**Proposed.** The admission of a walk gets the part of the interval that runs here, as the admission of every other
-execution does. Today a walk admits its whole interval span.
+**Built in milestone 5.** The admission of a walk gets the parts of the interval that run here, as the admission of
+every other execution does. Before milestone 5, a walk admitted its whole interval span.
 
 Today the two give the same spans. Inside one routingHash, the visits of a walk on one partition are all local or all
 remote: a range router forwards each visit, a range leaf serves the whole interval that its parent gave it, and a
@@ -1028,8 +1078,9 @@ key of `R3` for a backfill, and its admission refuses a request that touches a f
   comes from the partition that holds the frozen key, as it does for a `fan_out`, whose admission gets only its
   local spans.
 
-The change goes with the planner of an interval across routingHashes, the first plan with local and remote visits on
-one partition.
+The change went with the planner of an interval across routingHashes, the first plan with local and remote visits
+on one partition. The admission gets the local parts of the plan, and a local visit after a new plan admits its own
+part. The spans that the admission gets are the spans of the local call.
 
 ### 10.5 The empty fan-out
 

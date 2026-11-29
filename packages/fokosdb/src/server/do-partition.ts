@@ -62,7 +62,6 @@ import {
 import { TtlExpiry } from "../shared/partition/ttl-expiry.js";
 import { promotionFloor, SplitPlanner } from "../shared/partition/split-planner.js";
 import { promotedRoutingHashOf } from "../sharding/repartition-slice.js";
-import { compareStorageKeys } from "../sharding/storage-position.js";
 import { resolvePartitionConfig, type PartitionDOConfig, type PartitionDOConfigOverrides } from "./host-config.js";
 import { FokosMigrationHost } from "../shared/partition/fokos-migration-host.js";
 import { FokosShardingRuntime } from "../sharding/runtime.js";
@@ -314,16 +313,16 @@ export type QueryItemsRpcResponse = {
 	partitions: LeafMetrics[];
 };
 
-/** One step of a scan: the read of the owned slice that holds `start`, up to `end`. */
+/** A scan of the storage interval `[start, end)`, which crosses routingHashes. */
 export type ScanItemsRpcRequest = {
+	/** The first position of the scan, inclusive. The position after a key is `(routingHash, hk, KeyCodec.after(sk))`. */
 	start: FokosStoragePosition;
-	/** True for a slice boundary. False for the position after a start key or after the last evaluated row. */
-	startInclusive: boolean;
-	/** The end of the segment. Null when the request has no upper bound. */
+	/** The end of the scan, exclusive: the end of the segment or of the root of `start`. Null at the end of the table. */
 	end: FokosStoragePosition | null;
 	remainingEvaluatedItems: number;
 	remainingEvaluatedBytes: number;
 	remainingResponseBytes: number;
+	remainingPartitionVisits: number;
 	allowOversizedFirstItem: boolean;
 	select: QuerySelect;
 	plan: QueryExpressions | null;
@@ -340,11 +339,12 @@ export type ScanItemsRpcResponse = {
 	rowsReturned: number;
 	/** The entry of the partition that read the slice. */
 	partitions: LeafMetrics[];
-	/** The key of the last row that this step evaluated. Null when the step evaluated no row. */
+	/** The key of the last row that the scan evaluated. Null when it evaluated no row. */
 	lastEvaluated: { hk: KeyBytes; sk: KeyBytes } | null;
-	/** True when the step read its slice to the end. False when a budget stopped it. */
-	sliceComplete: boolean;
-	/** When `sliceComplete` is true: the start of the next slice, or null at the end of the table or the segment. */
+	/**
+	 * The position where the scan continues, inclusive, or null when it read the whole interval. A budget,
+	 * the visit budget, or the limit of a plan stops the scan before the end of the interval.
+	 */
 	next: FokosStoragePosition | null;
 };
 
@@ -951,14 +951,24 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				admissionTag: "read",
 				local: (req) => this.queryItemsLocal(req),
 			},
-			// A step names a position and no item. It reads one owned slice from the position.
+			// A scan walks the storage interval `[start, end)` inside the partition tree. The runtime plans the
+			// local rows between promoted routingHashes, and the range tree of each promoted routingHash.
 			apiScanItems: {
-				footprint: (req) => [{ kind: "position", position: req.start }],
-				execution: { kind: "one_owner" },
+				footprint: (req) => [{ kind: "interval", interval: { start: req.start, end: req.end } }],
+				execution: {
+					kind: "walk",
+					order: () => "asc",
+					split: (req, spans) => {
+						const [span] = spans;
+						invariant(span?.kind === "interval", "fokos/partition.apiScanItems: a scan visit has one interval span");
+						return { ...req, start: span.interval.start, end: span.interval.end };
+					},
+					walk: ({ request, visits, resume, local, forward }) => walkScanVisits(request, visits, resume, local, forward),
+				},
 				whileMigrating: "read_source",
 				readOnly: true,
 				admissionTag: "read",
-				local: (req, call) => this.scanItemsLocal(req, call),
+				local: (req) => this.scanItemsLocal(req),
 			},
 			// A batch is not atomic, so a part that fails does not fail the request: `merge` gives each of
 			// its items an outcome from the error.
@@ -1780,12 +1790,10 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 
 	/**
-	 * Reads the owned slice that holds `req.start`, from `req.start` to the end of the slice or of the
-	 * segment, until a budget stops the read. A budget stop leaves `nextCursor` of the collector set.
+	 * Reads the rows of `[req.start, req.end)`, until a budget stops the read. The runtime gives a local
+	 * visit only a part of the interval that this partition owns, with no promoted routingHash in it.
 	 */
-	private scanItemsLocal(req: ScanItemsRpcRequest, call: FokosLocalCall): ScanItemsRpcResponse {
-		const sliceEnd = call.ownedSliceEnd(req.start);
-		const segmentEnds = req.end !== null && (sliceEnd === null || compareStorageKeys(req.end, sliceEnd) <= 0);
+	private scanItemsLocal(req: ScanItemsRpcRequest): ScanItemsRpcResponse {
 		const collector = createQueryPageCollector({
 			select: req.select,
 			budget: req,
@@ -1793,9 +1801,9 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		});
 		const { rowsRead, rowsWritten } = this.#store.scanStoragePage(
 			{
-				interval: { start: req.start, end: segmentEnds ? req.end : sliceEnd },
-				startInclusive: req.startInclusive,
-				// One row beyond the budget tells a stopped step from a complete slice.
+				interval: { start: req.start, end: req.end },
+				startInclusive: true,
+				// One row beyond the budget tells a stopped read from a complete one.
 				limit: Math.max(0, req.remainingEvaluatedItems) + 1,
 				select: req.select,
 				plan: req.plan,
@@ -1803,8 +1811,14 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			collector.consume,
 		);
 		const page = collector.state;
-		const sliceComplete = page.nextCursor === null;
 		const last = page.lastEvaluatedCursor;
+		const lastEvaluated = last && { hk: last.hk, sk: last.sk };
+		let next: FokosStoragePosition | null = null;
+		if (page.nextCursor !== null) {
+			// A budget stopped the read. It continues after the last evaluated row, or at its start when it
+			// evaluated no row.
+			next = lastEvaluated ? { routingHash: this.fokos.routingHashForKey(lastEvaluated.hk), hk: lastEvaluated.hk, sk: KeyCodec.after(lastEvaluated.sk) } : req.start;
+		}
 		return {
 			items: page.items,
 			count: page.count,
@@ -1813,9 +1827,8 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			responseBytes: page.responseBytes,
 			rowsReturned: page.rowsReturned,
 			partitions: [{ ...this.answered({ rowsRead, rowsWritten })[0], itemCount: page.items.length }],
-			lastEvaluated: last && { hk: last.hk, sk: last.sk },
-			sliceComplete,
-			next: sliceComplete && !segmentEnds ? sliceEnd : null,
+			lastEvaluated,
+			next,
 		};
 	}
 
@@ -2076,6 +2089,67 @@ function clipQueryToVisit(req: QueryItemsRpcRequest, visit: { start: KeyBytes | 
 		cursor = cursorFallsInChild(start, visit.end, req.cursor) ? req.cursor : null;
 	}
 	return { ...req, interval: clipToChildRange(req.interval, visit.start, visit.end), cursor };
+}
+
+/**
+ * The walk of a scan: each visit in storage order, while the budgets of the page last. A part that a
+ * budget stopped ends the walk at the position where the part stopped. A visit that the budgets leave
+ * no room for ends the walk at its start. After the last visit, the walk ends at `resume`, where the plan
+ * stopped, or at the end of the interval.
+ */
+async function walkScanVisits(
+	req: ScanItemsRpcRequest,
+	visits: readonly FokosVisit[],
+	resume: FokosStoragePosition | null,
+	local: (req: ScanItemsRpcRequest) => ScanItemsRpcResponse | Promise<ScanItemsRpcResponse>,
+	forward: (visit: FokosVisit, req: ScanItemsRpcRequest) => Promise<ScanItemsRpcResponse>,
+): Promise<ScanItemsRpcResponse> {
+	const budget = new QueryPageBudget(req);
+	const out: ScanItemsRpcResponse = {
+		items: [],
+		count: 0,
+		scannedCount: 0,
+		evaluatedBytes: 0,
+		responseBytes: 0,
+		rowsReturned: 0,
+		partitions: [],
+		lastEvaluated: null,
+		next: null,
+	};
+	for (const visit of visits) {
+		const [span] = visit.spans;
+		invariant(span?.kind === "interval", "fokos/partition.walkScanVisits: a scan visit has one interval span");
+		if (budget.exhausted) {
+			out.next = span.interval.start;
+			return out;
+		}
+		const sub: ScanItemsRpcRequest = {
+			...req,
+			start: span.interval.start,
+			end: span.interval.end,
+			remainingEvaluatedItems: budget.remainingEvaluatedItems,
+			remainingEvaluatedBytes: budget.remainingEvaluatedBytes,
+			remainingResponseBytes: budget.remainingResponseBytes,
+			remainingPartitionVisits: budget.remainingPartitionVisits,
+			allowOversizedFirstItem: budget.allowOversizedFirstItem,
+		};
+		const part = visit.target === "local" ? await local(sub) : await forward(visit, sub);
+		out.items.push(...part.items);
+		out.count += part.count;
+		out.scannedCount += part.scannedCount;
+		out.evaluatedBytes += part.evaluatedBytes;
+		out.responseBytes += part.responseBytes;
+		out.rowsReturned += part.rowsReturned;
+		out.partitions.push(...part.partitions);
+		out.lastEvaluated = part.lastEvaluated ?? out.lastEvaluated;
+		budget.consume(part);
+		if (part.next !== null) {
+			out.next = part.next;
+			return out;
+		}
+	}
+	out.next = resume;
+	return out;
 }
 
 /**

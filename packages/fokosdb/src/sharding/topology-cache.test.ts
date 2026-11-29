@@ -26,7 +26,7 @@ import {
 	promotedKeysBloom,
 } from "./topology-encode.js";
 import { hashDigits } from "../../test/hash-digits.js";
-import { compareRoutingHashes, routingHashOf, type RoutingHash, defaultRoutingHashSeedResolver } from "./hash-primitives.js";
+import { compareRoutingHashes, routingHashInterval, routingHashOf, type RoutingHash, defaultRoutingHashSeedResolver } from "./hash-primitives.js";
 
 type Ops = { op: { req: { n: number }; res: string } };
 
@@ -166,6 +166,24 @@ describe("topology cache — hash entries", () => {
 				PartitionIdHelper.hashId(shardGroup, root, [child]).doName,
 			);
 		}
+	});
+
+	it("enters an interval across routingHashes at the deepest known partition that holds the whole interval", async () => {
+		const key = { hashKey: KeyCodec.encode("alpha"), sortKey: NO_SORT_KEY };
+		const shardGroup = newShardGroup();
+		const { root, child } = childOf(shardGroup, key.hashKey);
+		const t = setup(new Map([[GET, () => hashBody({ version: 1, splits: [rootId(root)] })]]), undefined, {}, shardGroup);
+		t.client.entryOf(itemSpan(key));
+		await t.settle();
+		const routingHash = routingHashOf(key.hashKey, shardGroup, defaultRoutingHashSeedResolver);
+		// The interval of the child of the key, from the routingHash of the key: the child holds it.
+		const childInterval = routingHashInterval(2, 2, root, [child]);
+		const inChild = { start: { routingHash }, end: childInterval.end === null ? null : { routingHash: childInterval.end } };
+		expect(t.client.entryOf({ kind: "interval", interval: inChild }).doName).toBe(PartitionIdHelper.hashId(shardGroup, root, [child]).doName);
+		// To the end of the root: only the root holds it.
+		// From the start of the root to its end, the interval crosses both children: only the root holds it.
+		const acrossChildren = { start: { routingHash: routingHashInterval(2, 2, root, []).start }, end: t.client.rootInterval(routingHash).end };
+		expect(t.client.entryOf({ kind: "interval", interval: acrossChildren }).doName).toBe(PartitionIdHelper.hashId(shardGroup, root).doName);
 	});
 
 	it("stops waiting for a fetch that does not end, aborts its signal, and can refresh again", async () => {

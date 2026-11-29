@@ -116,3 +116,21 @@ export function sortKeysOf(hashKey: KeyBytes, interval: FokosStorageInterval): S
 export function itemSpan(key: RouteKey): FokosSpan {
 	return { kind: "item", key };
 }
+
+/** The next routingHash in numeric order, or null after the last one. */
+export function nextRoutingHash(routingHash: RoutingHash): RoutingHash | null {
+	const next = routingHash.slice();
+	for (let i = next.length - 1; i >= 0; i--) {
+		if (next[i] < 0xff) {
+			next[i] += 1;
+			return next as RoutingHash;
+		}
+		next[i] = 0;
+	}
+	return null;
+}
+
+/** The first position after `pos`: no position is between the two. */
+export function positionAfter(pos: FokosStoragePosition): FokosStoragePosition {
+	return { routingHash: pos.routingHash, hk: pos.hk ?? NO_KEY, sk: KeyCodec.after(pos.sk ?? NO_KEY) };
+}
