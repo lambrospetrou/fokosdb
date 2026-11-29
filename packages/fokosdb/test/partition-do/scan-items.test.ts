@@ -1,6 +1,7 @@
 /**
- * `apiScanItems`: one step of a scan. A step reads the owned slice that holds its start position, in
- * the storage order `(routingHash, hk, sk)`, and answers with the start of the next slice.
+ * `apiScanItems`: one call of a scan. A call walks the storage interval `[start, end)` inside the
+ * partition tree, in the storage order `(routingHash, hk, sk)`, and answers with the position where the
+ * scan continues, or null at the end of the interval.
  */
 import { describe, expect, it } from "vitest";
 import type { ScanItemsRpcRequest, ScanItemsRpcResponse } from "../../src/server/do-partition.js";
@@ -17,11 +18,11 @@ const ZERO = new Uint8Array(8);
 
 const stepRequest = (start: FokosStoragePosition, overrides: Partial<ScanItemsRpcRequest> = {}): ScanItemsRpcRequest => ({
 	start,
-	startInclusive: true,
 	end: null,
 	remainingEvaluatedItems: MAX_EVALUATED_ITEMS_PER_PAGE,
 	remainingEvaluatedBytes: MAX_EVALUATED_BYTES_PER_PAGE,
 	remainingResponseBytes: 64 * 1024 * 1024,
+	remainingPartitionVisits: 100,
 	allowOversizedFirstItem: true,
 	select: "projection",
 	plan: null,
@@ -51,30 +52,28 @@ async function putAll(partition: TestPartition, keys: Array<[string, string]>): 
 const KEYS: Array<[string, string]> = Array.from({ length: 12 }, (_, i) => [`user-${i % 5}`, `s${i}`]);
 
 describe("FokosDBPartitionDO — apiScanItems", () => {
-	it("reads the whole slice of an owner in the storage order, and ends the table with no next slice", async () => {
+	it("reads every row of an owner in the storage order, and ends the table with no next position", async () => {
 		const partition = makePartition();
 		await putAll(partition, KEYS);
 		const { value, routing } = await step(partition, stepRequest({ routingHash: ZERO }));
 		expect(keysOf(value)).toEqual(inStorageOrder(partition, KEYS));
-		expect(value).toMatchObject({ count: KEYS.length, scannedCount: KEYS.length, sliceComplete: true, next: null });
+		expect(value).toMatchObject({ count: KEYS.length, scannedCount: KEYS.length, next: null });
 		expect(routing.forwardCount).toBe(0);
 	});
 
-	it("stops at the budget with the key of the last evaluated row, and the next step starts after it", async () => {
+	it("stops at the budget at the position after the last evaluated row, and the next call starts there", async () => {
 		const partition = makePartition();
 		await putAll(partition, KEYS);
 		const expected = inStorageOrder(partition, KEYS);
 		const first = (await step(partition, stepRequest({ routingHash: ZERO }, { remainingEvaluatedItems: 5 }))).value;
 		expect(keysOf(first)).toEqual(expected.slice(0, 5));
-		expect(first.sliceComplete).toBe(false);
-		expect(first.next).toBeNull();
 		const last = first.lastEvaluated!;
 		expect(`${KeyCodec.decode(last.hk) as string}/${KeyCodec.decode(last.sk) as string}`).toBe(expected[4]);
+		expect(first.next).toEqual({ routingHash: partition.routingHashOf(KeyCodec.decode(last.hk) as string), hk: last.hk, sk: KeyCodec.after(last.sk) });
 
-		const after = { routingHash: partition.routingHashOf(KeyCodec.decode(last.hk) as string), hk: last.hk, sk: last.sk };
-		const second = (await step(partition, stepRequest(after, { startInclusive: false }))).value;
+		const second = (await step(partition, stepRequest(first.next!))).value;
 		expect(keysOf(second)).toEqual(expected.slice(5));
-		expect(second.sliceComplete).toBe(true);
+		expect(second.next).toBeNull();
 	});
 
 	it("gives no last key when the response budget stops the step before its first row", async () => {
@@ -84,7 +83,8 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 			partition,
 			stepRequest({ routingHash: ZERO }, { remainingResponseBytes: 1, allowOversizedFirstItem: false }),
 		);
-		expect(value).toMatchObject({ items: [], scannedCount: 0, lastEvaluated: null, sliceComplete: false, next: null });
+		// The call evaluated no row, so the scan continues at its start.
+		expect(value).toMatchObject({ items: [], scannedCount: 0, lastEvaluated: null, next: { routingHash: ZERO } });
 	});
 
 	it("ends at the end of the segment, with no next slice", async () => {
@@ -98,10 +98,10 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 				(key) => compareStorageKeys({ routingHash: partition.routingHashOf(key.split("/")[0]) }, { routingHash: middle }) < 0,
 			),
 		);
-		expect(value).toMatchObject({ sliceComplete: true, next: null });
+		expect(value).toMatchObject({ next: null });
 	});
 
-	it("ends a hash slice at a promoted routingHash, reads the range tree for it, and continues after it", async () => {
+	it("walks the rows of a hash partition, the range tree of a promoted routingHash, and the rows after it, in one call", async () => {
 		const partition = makePartition();
 		const keys: Array<[string, string]> = [...KEYS, ["alice", "a1"], ["alice", "a2"]];
 		await putAll(partition, keys);
@@ -109,18 +109,33 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 		const rangeRoot = await partition.awaitPromoted("alice");
 		const promoted = partition.routingHashOf("alice");
 
+		const { value, routing } = await step(partition, stepRequest({ routingHash: ZERO }));
+		expect(value.next).toBeNull();
+		expect(routing.servedBy.map((node) => node.ref.doName)).toContain(rangeRoot.doName);
+		expect(keysOf(value).filter((key) => key.startsWith("alice/"))).toEqual(["alice/a1", "alice/a2"]);
+		// The hash partition keeps stale copies of the promoted rows until its cleanup, and the scan reads
+		// the rows of the range tree in their place, one time each.
+		expect(keysOf(value)).toEqual(inStorageOrder(partition, keys));
+		expect(compareStorageKeys({ routingHash: promoted }, { routingHash: ZERO })).toBeGreaterThan(0);
+	});
+
+	it("plans at most 10 promoted routingHashes in one call, and continues at the next one", async () => {
+		const partition = makePartition();
+		const hot = Array.from({ length: 11 }, (_, i) => `hot-${i}`);
+		const keys: Array<[string, string]> = [...KEYS, ...hot.map((hk): [string, string] => [hk, "a"])];
+		await putAll(partition, keys);
+		for (const hk of hot) {
+			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb(hk) });
+			await partition.awaitPromoted(hk);
+		}
+		const promoted = hot.map((hk) => partition.routingHashOf(hk)).sort((a, b) => compareStorageKeys({ routingHash: a }, { routingHash: b }));
+
 		const first = (await step(partition, stepRequest({ routingHash: ZERO }))).value;
-		expect(first.next).toEqual({ routingHash: promoted });
-		const tree = await step(partition, stepRequest(first.next!));
-		expect(tree.routing.servedBy[0].ref.doName).toBe(rangeRoot.doName);
-		expect(keysOf(tree.value)).toEqual(["alice/a1", "alice/a2"]);
-		const next = tree.value.next!;
-		expect(compareStorageKeys(next, { routingHash: promoted })).toBeGreaterThan(0);
-		expect(next.hk).toBeUndefined();
-		const rest = (await step(partition, stepRequest(next))).value;
-		expect(rest.next).toBeNull();
-		// The hash partition keeps stale copies of the promoted rows until its cleanup, and no step reads them.
-		expect([...keysOf(first), ...keysOf(tree.value), ...keysOf(rest)]).toEqual(inStorageOrder(partition, keys));
+		// The plan stops at the 11th promoted routingHash, and the scan continues there.
+		expect(first.next).toEqual({ routingHash: promoted[10], hk: KeyCodec.encodeOptional(undefined), sk: KeyCodec.encodeOptional(undefined) });
+		const second = (await step(partition, stepRequest(first.next!))).value;
+		expect(second.next).toBeNull();
+		expect([...keysOf(first), ...keysOf(second)]).toEqual(inStorageOrder(partition, keys));
 	});
 
 	it("reads only the caller slice when a hash child reads through its source", { concurrent: false }, async () => {
@@ -136,13 +151,14 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 			];
 			for (const child of await partition.children()) {
 				const { start, end } = PartitionIdHelper.routingHashInterval(child.ctx.partitionId, child.ctx.topology);
-				const { value, routing } = await step(child, stepRequest({ routingHash: start }, { select: "count" }));
+				const childEnd = end === null ? null : { routingHash: end };
+				const { value, routing } = await step(child, stepRequest({ routingHash: start }, { select: "count", end: childEnd }));
 				expect(routing.servedBy.find((n) => n.ref.doName === child.doName)?.role).toBe("read_through");
 				const inChild = all.filter(([hk]) => {
 					const rh = { routingHash: partition.routingHashOf(hk) };
 					return compareStorageKeys(rh, { routingHash: start }) >= 0 && (end === null || compareStorageKeys(rh, { routingHash: end }) < 0);
 				});
-				expect(value).toMatchObject({ scannedCount: inChild.length, sliceComplete: true, next: end && { routingHash: end } });
+				expect(value).toMatchObject({ scannedCount: inChild.length, next: null });
 			}
 		});
 	});

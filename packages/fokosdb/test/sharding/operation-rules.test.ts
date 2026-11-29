@@ -1,6 +1,6 @@
 // The rules of the operation descriptors: the checks of the constructor, the span kinds that each
 // execution plans, the routingHash of an interval span, and the spans that admission and a local call
-// get.
+// get. An interval across routingHashes walks in ascending order only.
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FokosShardingRuntime } from "../../src/sharding/runtime.js";
@@ -15,7 +15,7 @@ import { fokosErrorWith } from "../errors-matchers.js";
 type Ops = {
 	tokenRead: { req: { token: string }; res: { spans: FokosSpan[] } };
 	intervalAsOwner: { req: { token: string }; res: null };
-	scan: { req: { routingHash: Uint8Array; end: Uint8Array }; res: { spans: FokosSpan[] } };
+	scan: { req: { routingHash: Uint8Array; end: Uint8Array; desc?: boolean }; res: { spans: FokosSpan[] } };
 };
 
 const hooks = (admitted: FokosSpan[][]): FokosShardingHooks<CounterPolicy> => ({
@@ -47,7 +47,7 @@ const validOps: FokosOperations<Ops> = {
 		footprint: (req) => [{ kind: "interval", interval: { start: { routingHash: req.routingHash }, end: { routingHash: req.end } } }],
 		execution: {
 			kind: "walk",
-			order: () => "asc",
+			order: (req) => (req.desc === true ? "desc" : "asc"),
 			split: (req) => req,
 			walk: async ({ request, local }) => await local(request),
 		},
@@ -109,16 +109,21 @@ describe("operation rules", () => {
 		});
 	});
 
-	it("walks an interval that ends at the next routingHash, and refuses one that ends further", async () => {
-		await withRuntime(validOps, async (runtime, root) => {
+	it("walks an interval inside one routingHash and one across routingHashes, and refuses a descending walk across routingHashes", async () => {
+		await withRuntime(validOps, async (runtime, root, admitted) => {
 			const routingHash = new Uint8Array(8).fill(0x11);
 			const next = new Uint8Array(8).fill(0x11);
 			next[7] = 0x12;
-			const { value } = await runtime.dispatch("scan", root, { routingHash, end: next });
-			expect(value.spans).toHaveLength(1);
+			const inside = await runtime.dispatch("scan", root, { routingHash, end: next });
+			expect(inside.value.spans).toEqual([{ kind: "interval", interval: { start: { routingHash }, end: { routingHash: next } } }]);
 			const further = new Uint8Array(8).fill(0x11);
 			further[7] = 0x13;
-			await expect(runtime.dispatch("scan", root, { routingHash, end: further })).rejects.toThrow(
+			// The partition owns the whole interval and holds no promoted routingHash, so one local visit serves it.
+			const across = await runtime.dispatch("scan", root, { routingHash, end: further });
+			expect(across.value.spans).toHaveLength(1);
+			// The walk admits the parts that run here: the same spans as its local call.
+			expect(admitted.at(-1)).toEqual(across.value.spans);
+			await expect(runtime.dispatch("scan", root, { routingHash, end: further, desc: true })).rejects.toThrow(
 				fokosErrorWith("sharding_operation_invalid", { operation: "scan" }),
 			);
 		});

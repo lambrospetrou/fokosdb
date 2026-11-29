@@ -8,6 +8,7 @@ import {
 import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
 import type { FokosTopology } from "./route-context.js";
 import type { FokosStorageInterval } from "./runtime-types.js";
+import { nextRoutingHash } from "./storage-position.js";
 import invariant from "../shared/invariant.js";
 
 /**
@@ -103,19 +104,6 @@ export function promotedRoutingHashOf(plan: { targets: ReadonlyArray<{ slice: Fo
 /** The storage interval of a hash node interval `[start, end)`. A null `end` has no upper bound. */
 export function hashStorageInterval(start: RoutingHash, end: RoutingHash | null): FokosStorageInterval {
 	return { start: { routingHash: start }, end: end === null ? null : { routingHash: end } };
-}
-
-/** The next routingHash in numeric order, or null after the last one. */
-function nextRoutingHash(routingHash: RoutingHash): RoutingHash | null {
-	const next = routingHash.slice();
-	for (let i = next.length - 1; i >= 0; i--) {
-		if (next[i] < 0xff) {
-			next[i] += 1;
-			return next as RoutingHash;
-		}
-		next[i] = 0;
-	}
-	return null;
 }
 
 /**

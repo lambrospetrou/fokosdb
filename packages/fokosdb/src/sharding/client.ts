@@ -6,7 +6,14 @@ import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { tryWhile } from "durable-utils/retries";
 import { SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
 import { KeyCodec, type KeyBytes } from "./key-codec.js";
-import { routingHashOf, type RoutingHash, type RoutingHashSeedResolver } from "./hash-primitives.js";
+import {
+	compareRoutingHashes,
+	routingHashInterval,
+	routingHashOf,
+	RoutingHashDigitCursor,
+	type RoutingHash,
+	type RoutingHashSeedResolver,
+} from "./hash-primitives.js";
 import type {
 	FokosImportState,
 	FokosPromotionsCursor,
@@ -19,7 +26,7 @@ import type {
 } from "./repartition-types.js";
 import { isRangePartition, resolveDescendantHashPartitionContext, resolveRangePartitionContext } from "./partition-id.js";
 import { refOf, type FokosPartitionRef, type FokosRangeConfig, type FokosRouteContext, type FokosTopology } from "./route-context.js";
-import { storagePositionOf } from "./storage-position.js";
+import { nextRoutingHash, storagePositionOf } from "./storage-position.js";
 import { FokosRouter, publicRouting } from "./router.js";
 import type {
 	FokosEnvelope,
@@ -28,6 +35,7 @@ import type {
 	FokosSpan,
 	FokosStorageInterval,
 	FokosStoragePosition,
+	NormalizedPosition,
 } from "./runtime-types.js";
 import type { RepartitionKind } from "./sharding-store.js";
 import { cachedHashTopology, cachedRangeTopology, cutTopologyHint, type FokosTopologyCacheOptions } from "./topology-cache.js";
@@ -224,17 +232,64 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 	}
 
 	#entryOfInterval(interval: FokosStorageInterval, speculative: boolean): FokosRouteContext<TPolicy> {
-		const start = storagePositionOf(interval.start, this.#router.topology.shardGroup, this.#router.routingHashSeedResolver);
-		const { end } = interval;
-		// An end in another routingHash is the end of this routingHash.
-		const inside = end !== null && KeyCodec.compare(end.routingHash as KeyBytes, start.routingHash as unknown as KeyBytes) === 0;
-		const composite = { start, end: inside ? { hk: end.hk ?? NO_KEY, sk: end.sk ?? NO_KEY } : null };
-		return this.#resolveKey(start.routingHash, (view, cut) => rangeIntervalLookup(view, composite, cut), true, speculative);
+		const { shardGroup } = this.#router.topology;
+		const start = storagePositionOf(interval.start, shardGroup, this.#router.routingHashSeedResolver);
+		const end = interval.end === null ? null : storagePositionOf(interval.end, shardGroup, this.#router.routingHashSeedResolver);
+		if (end !== null && compareRoutingHashes(end.routingHash, start.routingHash) === 0) {
+			const composite = { start, end: { hk: end.hk, sk: end.sk } };
+			return this.#resolveKey(start.routingHash, (view, cut) => rangeIntervalLookup(view, composite, cut), true, speculative);
+		}
+		if (endsBy(end, nextRoutingHash(start.routingHash))) {
+			// The end of the routingHash of the start.
+			return this.#resolveKey(start.routingHash, (view, cut) => rangeIntervalLookup(view, { start, end: null }, cut), true, speculative);
+		}
+		return this.#entryAcross(start.routingHash, end);
+	}
+
+	/**
+	 * The deepest known hash partition that holds an interval across routingHashes: the deepest ancestor
+	 * of the cached leaf of the start whose hash interval holds the end. An interval across roots has no
+	 * such partition, so a caller cuts it at the roots.
+	 */
+	#entryAcross(start: RoutingHash, end: NormalizedPosition | null): FokosRouteContext<TPolicy> {
+		const root = this.#router.rootContextOf(start);
+		const opts = this.#topologyCache;
+		const { rootTreesN, hashSplitN } = this.#router.topology;
+		const hash = opts && cachedHashTopology(opts, this.#router.topology);
+		if (!hash) {
+			return root;
+		}
+		const leaf = findLeaf(hash.view, rootTreesN, hashSplitN, start, hash.cut);
+		for (let depth = leaf.path.length; depth > 0; depth--) {
+			const path = leaf.path.slice(0, depth);
+			if (endsBy(end, routingHashInterval(rootTreesN, hashSplitN, leaf.root, path).end)) {
+				const ctx = resolveDescendantHashPartitionContext(root, path);
+				// The topology records only partitions that a completed split made, so a miss means a stale
+				// cache: the request goes to the root.
+				this.#fallbacks.set(ctx, {
+					root,
+					next: (e) => (notInitializedAt(e, SHARDING_ROUTING_CODES.hash_partition_not_initialized, ctx.doName) ? root : null),
+				});
+				return ctx;
+			}
+		}
+		return root;
 	}
 
 	/** The routingHash of a hash key in the shard group of this client: the first part of its position. */
 	routingHashOf(hashKey: KeyBytes): RoutingHash {
 		return routingHashOf(hashKey, this.#router.topology.shardGroup, this.#router.routingHashSeedResolver);
+	}
+
+	/**
+	 * The storage interval of the root partition that holds `routingHash`. No partition holds an interval
+	 * across roots, so a caller cuts such an interval at the end of each root.
+	 */
+	rootInterval(routingHash: RoutingHash): FokosStorageInterval {
+		const { rootTreesN, hashSplitN } = this.#router.topology;
+		const root = new RoutingHashDigitCursor(routingHash, rootTreesN).root;
+		const bounds = routingHashInterval(rootTreesN, hashSplitN, root, []);
+		return { start: { routingHash: bounds.start }, end: bounds.end === null ? null : { routingHash: bounds.end } };
 	}
 
 	/** The shard group of this client. */
@@ -585,4 +640,13 @@ export async function callFokosRpc<A extends FokosShardingAction>(
 	req: FokosShardingActions[A]["req"],
 ): Promise<FokosShardingActions[A]["res"]> {
 	return await (stub as FokosShardingRpc).fokosRpc(action, req);
+}
+
+/** True if an interval that ends at `end` ends at or before the start of routingHash `bound` (null: after the last). */
+function endsBy(end: NormalizedPosition | null, bound: RoutingHash | null): boolean {
+	if (bound === null || end === null) {
+		return bound === null;
+	}
+	const c = compareRoutingHashes(end.routingHash, bound);
+	return c < 0 || (c === 0 && end.hk.length === 0 && end.sk.length === 0);
 }

@@ -136,7 +136,10 @@ export type FokosSpan =
 	| { kind: "hash_key"; hashKey: KeyBytes }
 	/** A position that names no item, for example the start of a slice read. */
 	| { kind: "position"; position: FokosStoragePosition }
-	/** A half-open storage interval inside one routingHash. `hashKeyInterval` builds the interval of one hash key. */
+	/**
+	 * A half-open storage interval. `hashKeyInterval` builds the interval of one hash key. A `walk` plans
+	 * an interval across routingHashes in ascending order only.
+	 */
 	| { kind: "interval"; interval: FokosStorageInterval };
 
 /** The spans of one request, in the order of the request. */
@@ -342,6 +345,12 @@ export type FokosExecution<Req, Res, S extends FokosSpan = FokosSpan> =
 export type FokosWalkInput<Req, Res, S extends FokosSpan = FokosSpan> = {
 	request: Req;
 	visits: readonly FokosVisit<S>[];
+	/**
+	 * The first position of the interval that `visits` does not cover, or null when the visits cover the
+	 * whole interval. A plan stops at its limit of promoted routingHashes. A walk that serves every visit
+	 * resumes at this position, for example with a cursor.
+	 */
+	resume: FokosStoragePosition | null;
 	/** This callback does not use a receiver. TypeScript removes `this: void` from JavaScript output. */
 	local(this: void, req: Req): Res | Promise<Res>;
 	/**

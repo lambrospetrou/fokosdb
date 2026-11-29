@@ -41,7 +41,7 @@ import {
 } from "./partition-id.js";
 import { isStrictSubSlice, planRangeFrontier, segmentIntersects, startCmp, endCmp, type FrontierBase } from "./range-frontier.js";
 import { RepartitionSource, RepartitionTarget, type RepartitionCommonDeps } from "./repartition-flow.js";
-import { storagePositionOf, type CompositeInterval } from "./storage-position.js";
+import { nextRoutingHash, storagePositionOf, type CompositeInterval } from "./storage-position.js";
 import {
 	compositeInInterval,
 	hashStorageInterval,
@@ -218,11 +218,16 @@ type PointSpan =
 	| { kind: "item"; key: RouteKey; position: NormalizedPosition; span: FokosSpan; footprintIndex: number }
 	| { kind: "position"; position: NormalizedPosition; span: FokosSpan; footprintIndex: number }
 	| { kind: "hash_key"; position: NormalizedPosition; span: FokosSpan; footprintIndex: number };
-/** An interval of one routingHash. `position` is its start. */
+/**
+ * An interval span. `position` is its start, and `end` is its end, or null at the end of the table.
+ * `routingHash` is the routingHash of the start. `interval` is the composite interval inside that
+ * routingHash, or null when the interval crosses routingHashes.
+ */
 type IntervalSpan = {
 	kind: "interval";
 	routingHash: RoutingHash;
-	interval: CompositeInterval;
+	interval: CompositeInterval | null;
+	end: NormalizedPosition | null;
 	position: NormalizedPosition;
 	span: FokosSpan;
 	footprintIndex: number;
@@ -263,10 +268,22 @@ type WalkExecution = Extract<AnyExecution, { kind: "walk" }>;
  */
 type RangePlan = {
 	visit: FokosVisit;
+	/** The part of the interval that the visit serves. */
+	part: IntervalSpan;
 	base: FrontierBase;
 	learned: LearnedRangeSlice | null;
 	hint: MissHint;
 };
+
+/** The visits of a walk, and the first position that they do not cover (`FokosWalkInput.resume`). */
+type WalkPlan = { plans: RangePlan[]; resume: FokosStoragePosition | null };
+
+/**
+ * The most promoted routingHashes that one plan of an interval across routingHashes holds. A walk
+ * resumes after them with `FokosWalkInput.resume`. A router does not count its hash children, because it
+ * has at most `hashSplitN` of them.
+ */
+const MAX_PROMOTED_ROUTING_HASHES_PER_PLAN = 10;
 
 /** The execution kinds that this runtime runs. */
 type ExecutionKind = AnyExecution["kind"] | "local";
@@ -542,8 +559,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				return { kind: "hash_key", position: this.#positionOf({ hashKey: span.hashKey, sortKey: NO_SORT_KEY }), span, footprintIndex };
 			case "interval": {
 				const position = this.#positionOf(span.interval.start);
-				const interval = compositeIntervalOf(op, position, span.interval.end);
-				return { kind: "interval", routingHash: position.routingHash, interval, position, span, footprintIndex };
+				const end = span.interval.end === null ? null : this.#positionOf(span.interval.end);
+				const interval = compositeIntervalOf(position, end);
+				return { kind: "interval", routingHash: position.routingHash, interval, end, position, span, footprintIndex };
 			}
 			default:
 				throw invalidSpan(op, "unknown", (span as { kind: string }).kind);
@@ -595,7 +613,11 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		// span it owns is answered by the source for as long as the import runs.
 		for (const span of spans) {
 			if (span.kind === "interval") {
-				this.#assertCanOwnInterval(op, span.routingHash, span.interval);
+				if (span.interval === null) {
+					this.#hashScopeOf(op, span, null);
+				} else {
+					this.#assertCanOwnInterval(op, span.routingHash, span.interval);
+				}
 			} else if (!this.#ownsByTopology(span.position)) {
 				throw misrouted(op, "key outside this partition");
 			}
@@ -1171,10 +1193,12 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	// ═══ the walk executor ══════════════════════════════════════════════════
 
 	/**
-	 * The read-through of a walk on the source: one visit for the part of the interval inside the caller
-	 * slice. The source holds every row of the slice, so the handler answers for the whole part, and no
-	 * walk runs. A promoted routingHash of a `hash_child` caller slice goes to its range root, because
-	 * the rows here are stale copies or already collected; the routers below the root fan out.
+	 * The read-through of a walk on the source. For an interval inside one routingHash: one visit for the
+	 * part of the interval inside the caller slice. The source holds every row of the slice, so the
+	 * handler answers for the whole part, and no walk runs. A promoted routingHash of a `hash_child`
+	 * caller slice goes to its range root, because the rows here are stale copies or already collected;
+	 * the routers below the root fan out. An interval across routingHashes is walked inside the
+	 * `hash_child` caller slice, as an owner walks it.
 	 */
 	async #runWalkReadThrough(
 		op: string,
@@ -1186,6 +1210,12 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	): Promise<unknown> {
 		const descriptor = routedDescriptor(compiled);
 		const { routingHash, interval } = span;
+		if (interval === null) {
+			if (slice.kind !== "hash_child") {
+				throw misrouted(op, "interval across routingHashes outside a hash caller slice");
+			}
+			return await this.#walkPlans(op, compiled, req, this.#planAcross(op, span, slice), collector, { kind: "readThrough", slice });
+		}
 		if (!sliceIncludesRoutingHash(slice, routingHash, this.identity().topology)) {
 			throw misrouted(op, "hash key outside the caller slice");
 		}
@@ -1207,28 +1237,64 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		return await this.#runLocal(descriptor, request, this.#localCall(slice, [part]).call);
 	}
 
-	/** Runs a walk: the host walks the planned visits of the interval. */
+	/** Runs a walk on this partition: the host walks the planned visits of the interval. */
 	async #runWalk(op: string, compiled: CompiledOperation, span: IntervalSpan, req: unknown, collector: RouteCollector): Promise<unknown> {
+		const plan = this.#planWalk(op, span, walkExecution(compiled).order(req) === "desc", true);
+		return await this.#walkPlans(op, compiled, req, plan, collector, OWNED);
+	}
+
+	/**
+	 * The plan of a walk of `span` on this partition, in the owned scope. An interval inside one
+	 * routingHash plans with the composite frontier, and an interval across routingHashes with
+	 * `#planAcross`, in ascending order only.
+	 */
+	#planWalk(op: string, span: IntervalSpan, descending: boolean, bloom: boolean): WalkPlan {
+		if (span.interval !== null) {
+			return { plans: this.#planInterval(op, span, descending, bloom), resume: null };
+		}
+		if (descending) {
+			throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
+				message: "a walk plans an interval across routingHashes in ascending order only",
+				attributes: { operation: op },
+			});
+		}
+		return this.#planAcross(op, span, null);
+	}
+
+	/**
+	 * Gives the visits of a plan to the walk of the host. In the owned scope the walk admits the spans
+	 * of its local visits one time, runs `beforeForward`, and applies the signals. In a read-through it
+	 * does none of these, and each local call has the caller slice.
+	 */
+	async #walkPlans(
+		op: string,
+		compiled: CompiledOperation,
+		req: unknown,
+		plan: WalkPlan,
+		collector: RouteCollector,
+		scope: ExecutionScope,
+	): Promise<unknown> {
 		const descriptor = routedDescriptor(compiled);
 		const execution = walkExecution(compiled);
-		const epoch = this.#ownershipEpoch;
-		const planned = this.#planInterval(op, span, execution.order(req) === "desc", true);
-		const visits = planned.map((p) => p.visit);
-		// The walk admits one time, before the first local run: at the start when the plan has a local
-		// visit, or at the first local visit of a new plan after a fallback or a cutover.
+		const owned = scope.kind === "owned";
+		const slice = sliceOf(scope);
+		// The walk admits one time, before the first local run, with the parts that run here: at the start
+		// when the plan has a local visit, or at the first local visit of a new plan after a fallback or a
+		// cutover.
 		let admitted = false;
-		const admitOnce = () => {
-			if (!admitted) {
+		const admitOnce = (spans: readonly NormalizedSpan[]) => {
+			if (owned && !admitted) {
 				admitted = true;
-				this.#admit(op, descriptor, [span]);
+				this.#admit(op, descriptor, spans);
 			}
 		};
-		if (visits.some((visit) => visit.target === "local")) {
-			admitOnce();
+		const localParts = plan.plans.filter((p) => p.visit.target === "local").map((p) => p.part);
+		if (localParts.length > 0) {
+			admitOnce(localParts);
 		}
-		const signals = this.#beforeForward(descriptor, req);
-		const local = (r: unknown) => {
-			const { call, signals: own } = this.#localCall(null, () => this.#spansOf(op, compiled, r));
+		const signals = owned ? this.#beforeForward(descriptor, req) : [];
+		const local = (r: unknown, spans: () => readonly NormalizedSpan[]) => {
+			const { call, signals: own } = this.#localCall(slice, spans);
 			collector.add(this.#selfNode("executed"));
 			const out = this.#runLocal(descriptor, r, call);
 			signals.push(...own);
@@ -1238,21 +1304,23 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		// later local visit. After a cutover this partition can own less of the interval: a local visit
 		// then plans its part again, and walks the owners of now from that point. The part of the nested
 		// walk has the form of a forward to a router, so the outer walk folds it unchanged.
-		const walk = async (request: unknown, plans: readonly RangePlan[], epochOfPlan: number): Promise<unknown> =>
+		const walk = async (request: unknown, next: WalkPlan, epochOfPlan: number): Promise<unknown> =>
 			await execution.walk({
 				request,
-				visits: plans.map((p) => p.visit),
+				visits: next.plans.map((p) => p.visit),
+				resume: next.resume,
 				local: (r) => {
-					if (epochOfPlan !== this.#ownershipEpoch) {
+					// The spans of a visit are made only when the admission, a new plan, or the handler reads them.
+					let spans: readonly NormalizedSpan[] | undefined;
+					const spansOfVisit = () => (spans ??= this.#spansOf(op, compiled, r));
+					if (owned && epochOfPlan !== this.#ownershipEpoch) {
 						const epochNow = this.#ownershipEpoch;
-						return walk(
-							r,
-							this.#planInterval(op, intervalSpan(this.#spansOf(op, compiled, r)), execution.order(r) === "desc", true),
-							epochNow,
-						);
+						return walk(r, this.#planWalk(op, intervalSpan(spansOfVisit()), execution.order(r) === "desc", true), epochNow);
 					}
-					admitOnce();
-					return local(r);
+					if (owned && !admitted) {
+						admitOnce(spansOfVisit());
+					}
+					return local(r, spansOfVisit);
 				},
 				forward: async (visit, r) => {
 					// A walk that forwards makes this partition a router of the request. A leaf that also ran
@@ -1261,9 +1329,143 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					return await this.#forwardRangeVisit(op, compiled, visit, r, collector, (part, again) => walk(part, again, this.#ownershipEpoch));
 				},
 			});
-		const value = await walk(req, planned, epoch);
-		await this.#applySignals(signals);
+		const value = await walk(req, plan, this.#ownershipEpoch);
+		if (owned) {
+			await this.#applySignals(signals);
+		}
 		return value;
+	}
+
+	/**
+	 * The scope of an interval across routingHashes on this hash partition: the hash interval of this
+	 * partition, or of the `hash_child` caller slice. It throws `partition_misrouted` when the interval
+	 * is outside the scope, or when this is a range partition.
+	 */
+	#hashScopeOf(op: string, span: IntervalSpan, slice: FokosSlice | null): { start: NormalizedPosition; end: NormalizedPosition | null } {
+		const identity = this.identity();
+		if (identity.kind !== "hash") {
+			throw misrouted(op, "interval across routingHashes outside the hash tree");
+		}
+		const hash = identity.hash!;
+		const { rootTreesN, hashSplitN } = identity.topology;
+		let bounds: { start: RoutingHash; end: RoutingHash | null } = { start: hash.start, end: hash.end };
+		if (slice !== null) {
+			invariant(slice.kind === "hash_child", "fokos/runtime.hashScopeOf: the caller slice is a hash child");
+			bounds = routingHashInterval(rootTreesN, hashSplitN, hash.rootIndex, [...hash.path, slice.childIndex]);
+		}
+		const start = positionAt(bounds.start);
+		const end = bounds.end === null ? null : positionAt(bounds.end);
+		if (comparePositions(span.position, start) < 0 || compareEnds(span.end, end) > 0) {
+			throw misrouted(op, slice === null ? "interval outside this partition" : "interval outside the caller slice");
+		}
+		return { start, end };
+	}
+
+	/**
+	 * The plan of an interval across routingHashes on a hash partition, in the owned scope or inside a
+	 * `hash_child` caller slice. A router plans one visit for each hash child that the interval touches.
+	 * An owner plans its rows between the cut-over route overrides as local visits, and the range tree of
+	 * each promoted routingHash as the visits of that tree, up to `MAX_PROMOTED_ROUTING_HASHES_PER_PLAN`.
+	 */
+	#planAcross(op: string, span: IntervalSpan, slice: FokosSlice | null): WalkPlan {
+		this.#hashScopeOf(op, span, slice);
+		if (slice === null && this.#source.routerRole()) {
+			return { plans: this.#planAcrossChildren(span), resume: null };
+		}
+		const plans: RangePlan[] = [];
+		const { end } = span;
+		// An override at the routingHash of the end touches the interval only when the end is inside that
+		// routingHash, after its first position.
+		const before = end === null ? null : end.hk.length > 0 || end.sk.length > 0 ? nextRoutingHash(end.routingHash) : end.routingHash;
+		let pos = span.position;
+		for (let promoted = 0; ; promoted++) {
+			const promotedHash = this.#store.firstCutOverRouteOverride(pos.routingHash, before);
+			const localEnd = promotedHash === null ? end : minEnd(end, positionAt(promotedHash));
+			if (localEnd === null || comparePositions(pos, localEnd) < 0) {
+				plans.push(this.#localPlan(span, pos, localEnd));
+			}
+			if (promotedHash === null) {
+				return { plans, resume: null };
+			}
+			if (promoted === MAX_PROMOTED_ROUTING_HASHES_PER_PLAN) {
+				return { plans, resume: positionAt(promotedHash) };
+			}
+			const next = nextRoutingHash(promotedHash);
+			const partStart = maxPosition(pos, positionAt(promotedHash));
+			const part = intervalPart(span, partStart, minEnd(end, next === null ? null : positionAt(next)));
+			if (slice === null) {
+				plans.push(...this.#planInterval(op, part, false, true));
+			} else {
+				// A read-through enters the range tree at its root, and the routers below it fan out.
+				const root = refOf(resolveRangePartitionContext(this.routeContext(), promotedHash, null, null));
+				plans.push(this.#remotePlan(part, root, { via: "override", learned: null }));
+			}
+			if (next === null || (end !== null && comparePositions(positionAt(next), end) >= 0)) {
+				return { plans, resume: null };
+			}
+			pos = positionAt(next);
+		}
+	}
+
+	/** One visit for each hash child of this router that the interval touches, at the deepest known partition that holds the part. */
+	#planAcrossChildren(span: IntervalSpan): RangePlan[] {
+		const identity = this.identity();
+		const hash = identity.hash!;
+		const { rootTreesN, hashSplitN } = identity.topology;
+		const plans: RangePlan[] = [];
+		for (let child = 0; child < hashSplitN; child++) {
+			const bounds = routingHashInterval(rootTreesN, hashSplitN, hash.rootIndex, [...hash.path, child]);
+			const start = maxPosition(span.position, positionAt(bounds.start));
+			const end = minEnd(span.end, bounds.end === null ? null : positionAt(bounds.end));
+			if (end !== null && comparePositions(start, end) >= 0) {
+				continue;
+			}
+			const owner = this.#hashTargetHolding(start, end);
+			plans.push(this.#remotePlan(intervalPart(span, start, end), owner.target, owner));
+		}
+		return plans;
+	}
+
+	/**
+	 * The deepest hash descendant that the hash arena or the topology cache knows, and that holds the
+	 * whole part `[start, end)`. The caches know the leaf of one routingHash, so the target is the deepest
+	 * ancestor of the leaf of `start` whose hash interval also holds `end`.
+	 */
+	#hashTargetHolding(start: NormalizedPosition, end: NormalizedPosition | null): RemoteResolution {
+		const owner = this.#hashTopologyOwner(start.routingHash, true);
+		invariant(owner.kind === "remote", "fokos/runtime.hashTargetHolding: a router forwards");
+		const identity = this.identity();
+		const { rootTreesN, hashSplitN } = identity.topology;
+		const depth = identityDepth(identity);
+		let relDepth = owner.relDepth ?? 1;
+		for (; relDepth > 1; relDepth--) {
+			const digits = routingHashDigits(start.routingHash, rootTreesN, hashSplitN, depth + relDepth);
+			const bounds = routingHashInterval(rootTreesN, hashSplitN, digits.root, digits.path);
+			if (bounds.end === null || (end !== null && comparePositions(end, positionAt(bounds.end)) <= 0)) {
+				break;
+			}
+		}
+		if (relDepth === (owner.relDepth ?? 1)) {
+			return owner;
+		}
+		return { kind: "remote", target: this.#hashDescendant(start.routingHash, relDepth), speculative: false, via: "hash", relDepth, learned: null };
+	}
+
+	/** A local visit of the part `[start, end)` of `span`. */
+	#localPlan(span: IntervalSpan, start: NormalizedPosition, end: NormalizedPosition | null): RangePlan {
+		const part = intervalPart(span, start, end);
+		const visit: FokosVisit = { target: "local", spans: [part.span], speculative: false };
+		const plan: RangePlan = { visit, part, base: LOCAL_BASE, learned: null, hint: { via: "range", learned: null } };
+		this.#plans.set(visit, plan);
+		return plan;
+	}
+
+	/** A remote visit of `part` at `target`, with the hint of its resolution for the miss ladder. */
+	#remotePlan(part: IntervalSpan, target: FokosPartitionRef, hint: MissHint): RangePlan {
+		const visit: FokosVisit = { target, spans: [part.span], speculative: false };
+		const plan: RangePlan = { visit, part, base: { target, start: null, end: null, speculative: false }, learned: null, hint };
+		this.#plans.set(visit, plan);
+		return plan;
 	}
 
 	// ═══ the primitive API ══════════════════════════════════════════════════
@@ -1440,11 +1642,12 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * The planned visits of a `walk` request on this partition: a disjoint, ordered cover of its interval.
 	 * A host that walks the visits itself forwards each remote one with `forwardVisit`.
 	 */
-	visitsOf<K extends keyof Ops & string>(op: K, req: Ops[K]["req"]): FokosVisit[] {
+	visitsOf<K extends keyof Ops & string>(op: K, req: Ops[K]["req"]): { visits: FokosVisit[]; resume: FokosStoragePosition | null } {
 		const compiled = this.#compiled[op];
 		invariant(compiled?.kind === "walk", () => `fokos/runtime: ${op} is not a walk`);
 		const span = intervalSpan(this.#spansOf(op, compiled, req));
-		return this.#planInterval(op, span, walkExecution(compiled).order(req) === "desc", true).map((p) => p.visit);
+		const plan = this.#planWalk(op, span, walkExecution(compiled).order(req) === "desc", true);
+		return { visits: plan.plans.map((p) => p.visit), resume: plan.resume };
 	}
 
 	/** Forwards one registered operation to one target and learns its routes. The envelope is that call's own. */
@@ -1475,10 +1678,11 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			signals.push(...own);
 			return out;
 		};
-		const walkAgain = async (part: unknown, plans: readonly RangePlan[]): Promise<unknown> =>
+		const walkAgain = async (part: unknown, plan: WalkPlan): Promise<unknown> =>
 			await execution.walk({
 				request: part,
-				visits: plans.map((p) => p.visit),
+				visits: plan.plans.map((p) => p.visit),
+				resume: plan.resume,
 				local,
 				forward: async (next, r) => await this.#forwardRangeVisit(op, compiled, next, r, collector, walkAgain),
 			});
@@ -2110,7 +2314,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	#planInterval(op: string, span: IntervalSpan, descending: boolean, bloom: boolean): RangePlan[] {
 		const identity = this.identity();
 		const routeCtx = this.routeContext();
-		const { interval, routingHash } = span;
+		const { routingHash } = span;
+		const interval = span.interval;
+		invariant(interval !== null, "fokos/runtime.planInterval: the interval is inside one routingHash");
 		let bases: FrontierBase[];
 		let learned: LearnedRangeSlice[] = [];
 		this.#assertCanOwnInterval(op, routingHash, interval);
@@ -2163,6 +2369,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			const baseHint = hints.get(from);
 			const plan: RangePlan = {
 				visit,
+				part,
 				base: from,
 				learned: slice,
 				// A visit to a learned slice misses as that slice does. The base gives the Bloom fact.
@@ -2189,7 +2396,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		visit: FokosVisit,
 		req: unknown,
 		collector: RouteCollector,
-		walkAgain: (req: unknown, plans: readonly RangePlan[]) => Promise<unknown>,
+		walkAgain: (req: unknown, plan: WalkPlan) => Promise<unknown>,
 	): Promise<unknown> {
 		let plan: RangePlan | undefined = this.#plans.get(visit);
 		invariant(plan, "fokos/runtime.forwardRangeVisit: the visit was not planned by this runtime");
@@ -2215,17 +2422,17 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				if (learnedMissed) {
 					invariant(base.target !== "local", "fokos/runtime.forwardRangeVisit: a learned slice never overlays a local base");
 					target = base.target;
-					plan = { visit, base, learned: null, hint: { via: plan.hint.via, learned: null } };
+					plan = { visit, part: plan.part, base, learned: null, hint: { via: plan.hint.via, learned: null } };
 					continue;
 				}
 				// The new plan of the visit: one remote target takes the place of the old one. Every other plan
 				// (a local visit, or a range tree with learned slices) is walked for the part of this visit.
-				const again = this.#planInterval(op, span, walkExecution(compiled).order(req) === "desc", opts.bloom);
-				if (again.length !== 1 || again[0].visit.target === "local") {
+				const again = this.#planWalk(op, span, walkExecution(compiled).order(req) === "desc", opts.bloom);
+				if (again.plans.length !== 1 || again.resume !== null || again.plans[0].visit.target === "local") {
 					return await walkAgain(req, again);
 				}
-				target = again[0].visit.target;
-				plan = again[0];
+				target = again.plans[0].visit.target;
+				plan = again.plans[0];
 			}
 		}
 	}
@@ -3066,46 +3273,94 @@ function oneRoutingHash(spans: readonly NormalizedSpan[]): boolean {
 }
 
 /**
- * The composite interval of an interval span inside the routingHash of its start. The end must be in
- * the same routingHash, or be the start of the next routingHash, which ends the routingHash.
+ * The composite interval of an interval inside the routingHash of its start, or null when the interval
+ * crosses routingHashes. An end in the same routingHash, or at the start of the next routingHash, keeps
+ * the interval inside one routingHash.
  */
-function compositeIntervalOf(op: string, start: NormalizedPosition, end: FokosStoragePosition | null): CompositeInterval {
-	if (end !== null) {
-		const endHash = asRoutingHash(end.routingHash);
-		if (compareRoutingHashes(endHash, start.routingHash) === 0) {
-			return { start, end: { hk: end.hk ?? NO_SORT_KEY, sk: end.sk ?? NO_SORT_KEY } };
-		}
-		const next = rangeStorageInterval(start.routingHash, null, null).end;
-		if (
-			next !== null &&
-			end.hk === undefined &&
-			end.sk === undefined &&
-			compareRoutingHashes(endHash, asRoutingHash(next.routingHash)) === 0
-		) {
-			return { start, end: null };
-		}
+function compositeIntervalOf(start: NormalizedPosition, end: NormalizedPosition | null): CompositeInterval | null {
+	if (end === null) {
+		return null;
 	}
-	throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
-		message: "an interval span must stay inside one routingHash",
-		attributes: { operation: op },
-	});
+	if (compareRoutingHashes(end.routingHash, start.routingHash) === 0) {
+		return { start, end: { hk: end.hk, sk: end.sk } };
+	}
+	const next = nextRoutingHash(start.routingHash);
+	return next !== null && end.hk.length === 0 && end.sk.length === 0 && compareRoutingHashes(end.routingHash, next) === 0
+		? { start, end: null }
+		: null;
 }
 
-/** The part of an interval span inside `[start, end)`, which the interval intersects. */
+/** The part of an interval span inside `[start, end)` of its routingHash, which the interval intersects. */
 function clipIntervalSpan(span: IntervalSpan, start: FokosCompositeKey | null, end: FokosCompositeKey | null): IntervalSpan {
-	const from = startCmp(start, span.interval.start) > 0 ? start! : span.interval.start;
-	const to = endCmp(end, span.interval.end) < 0 ? end : span.interval.end;
+	const { interval } = span;
+	invariant(interval !== null, "fokos/runtime.clipIntervalSpan: the interval is inside one routingHash");
+	const from = startCmp(start, interval.start) > 0 ? start! : interval.start;
+	const to = endCmp(end, interval.end) < 0 ? end : interval.end;
 	const position: NormalizedPosition = { routingHash: span.routingHash, hk: from.hk, sk: from.sk };
-	const interval = rangeStorageInterval(span.routingHash, from, to);
+	const toPosition = to === null ? nextPositionOf(span.routingHash) : { routingHash: span.routingHash, hk: to.hk, sk: to.sk };
 	return {
 		kind: "interval",
 		routingHash: span.routingHash,
 		interval: { start: position, end: to },
+		end: toPosition,
 		position,
-		span: { kind: "interval", interval },
+		span: { kind: "interval", interval: rangeStorageInterval(span.routingHash, from, to) },
 		footprintIndex: span.footprintIndex,
 	};
 }
+
+/** The part `[start, end)` of an interval span, as a span of its own. */
+function intervalPart(span: IntervalSpan, start: NormalizedPosition, end: NormalizedPosition | null): IntervalSpan {
+	return {
+		kind: "interval",
+		routingHash: start.routingHash,
+		interval: compositeIntervalOf(start, end),
+		end,
+		position: start,
+		span: { kind: "interval", interval: { start: publicPosition(start), end: end && publicPosition(end) } },
+		footprintIndex: span.footprintIndex,
+	};
+}
+
+/** The public form of a position: the first position of a routingHash names only the routingHash. */
+function publicPosition(pos: NormalizedPosition): FokosStoragePosition {
+	return pos.hk.length === 0 && pos.sk.length === 0 ? { routingHash: pos.routingHash } : pos;
+}
+
+/** The first position of a routingHash. */
+function positionAt(routingHash: RoutingHash): NormalizedPosition {
+	return { routingHash, hk: NO_SORT_KEY, sk: NO_SORT_KEY };
+}
+
+/** The first position after every position of a routingHash, or null after the last routingHash. */
+function nextPositionOf(routingHash: RoutingHash): NormalizedPosition | null {
+	const next = nextRoutingHash(routingHash);
+	return next === null ? null : positionAt(next);
+}
+
+/** The order of two positions in the storage order `(routingHash, hk, sk)`. */
+function comparePositions(a: NormalizedPosition, b: NormalizedPosition): number {
+	return compareRoutingHashes(a.routingHash, b.routingHash) || KeyCodec.compareComposite(a, b);
+}
+
+/** The order of two ends, where null is the end of the table. */
+function compareEnds(a: NormalizedPosition | null, b: NormalizedPosition | null): number {
+	if (a === null || b === null) {
+		return a === b ? 0 : a === null ? 1 : -1;
+	}
+	return comparePositions(a, b);
+}
+
+function minEnd(a: NormalizedPosition | null, b: NormalizedPosition | null): NormalizedPosition | null {
+	return compareEnds(a, b) <= 0 ? a : b;
+}
+
+function maxPosition(a: NormalizedPosition, b: NormalizedPosition): NormalizedPosition {
+	return comparePositions(a, b) >= 0 ? a : b;
+}
+
+/** The base of a local visit, which the miss ladder never reads. */
+const LOCAL_BASE: FrontierBase = { target: "local", start: null, end: null, speculative: false };
 
 /** A span kind that the execution does not plan: a defect of the host. */
 function invalidSpan(op: string, execution: string, kind: string): FokosInternalError {
