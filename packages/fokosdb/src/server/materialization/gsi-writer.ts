@@ -3,6 +3,7 @@
  * GSI shard group, sends `gsiWriteEntries` to the owner partition of each entry, and maps each entry
  * to one outcome. It does not use `FokosDB`.
  */
+import { itemSpan } from "../../sharding/storage-position.js";
 import { classifyBatchFailure } from "../../shared/batch-failure.js";
 import { gsiTableConfig, type FokosDBPolicy, type FokosDBRouteContext, type FokosDBTableConfig } from "../../shared/partition-context.js";
 import { FokosShardingClient } from "../../sharding/client.js";
@@ -33,27 +34,25 @@ export class GsiWriter {
 	async write(target: GsiTargetDefinition, req: GsiWriteEntriesRequest): Promise<GsiEntryOutcome[]> {
 		const client = this.#client(target.targetId);
 		const out: Array<GsiEntryOutcome | undefined> = Array.from({ length: req.items.length });
-		await Promise.all(
-			client.resolveAll(req.items).map(async ({ ctx, indexes }) => {
-				const part = indexes.map((i) => req.items[i]);
-				try {
-					const { value } = await client.send("gsiWriteEntries", ctx, { ...req, items: part }, part);
-					for (const { opIndex } of value.applied) {
-						out[opIndex] = { outcome: "applied" };
-					}
-					for (const failure of value.failed) {
-						for (const opIndex of failure.opIndexes) {
-							out[opIndex] = { outcome: failure.outcome, code: failure.code };
-						}
-					}
-				} catch (error) {
-					const failure = classifyBatchFailure(error, { write: true, local: false });
-					for (const i of indexes) {
-						out[i] = { outcome: failure.outcome, code: failure.code, wholeCall: true };
+		const parts = await client.fanOut("gsiWriteEntries", req.items.map(itemSpan), (at) => ({ ...req, items: at.map((i) => req.items[i]) }));
+		for (const part of parts) {
+			if (part.status === "fulfilled") {
+				const { value } = part.value;
+				for (const { opIndex } of value.applied) {
+					out[opIndex] = { outcome: "applied" };
+				}
+				for (const failure of value.failed) {
+					for (const opIndex of failure.opIndexes) {
+						out[opIndex] = { outcome: failure.outcome, code: failure.code };
 					}
 				}
-			}),
-		);
+				continue;
+			}
+			const failure = classifyBatchFailure(part.reason, { write: true, local: false });
+			for (const i of part.footprintIndexes) {
+				out[i] = { outcome: failure.outcome, code: failure.code, wholeCall: true };
+			}
+		}
 		return out.map((outcome) => outcome ?? { outcome: "unknown", code: "invariant_failed" });
 	}
 

@@ -6,6 +6,7 @@ import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { counterKey, makeCounterTable, stub } from "./counter-table.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
+import { itemSpan } from "../../src/sharding/storage-position.js";
 
 describe.concurrent("Sharding runtime — counter host", () => {
 	it("splits the root on request volume and routes the next write through it", async () => {
@@ -42,7 +43,7 @@ describe.concurrent("Sharding runtime — counter host", () => {
 		for (let i = 0; i < 5; i++) {
 			const owner = await table.increment(`k-${i}`);
 			const routingHash = routingHashOf(KeyCodec.encode(`k-${i}`), shardGroup, testRoutingHashSeedResolver);
-			const located = await table.client.send("locate", table.root, { routingHash }, []);
+			const located = await table.client.send("locate", table.root, { routingHash });
 			expect(located.routing.forwardCount).toBe(1);
 			expect(located.routing.servedBy.map((n) => n.ref.doName)).toEqual(owner.routing.servedBy.map((n) => n.ref.doName));
 			const { end } = PartitionIdHelper.routingHashInterval(owner.routing.servedBy[0].ref.partitionId, table.root.topology);
@@ -137,9 +138,9 @@ describe.concurrent("Sharding runtime — counter host", () => {
 		const seen: boolean[] = [];
 
 		const err = await table.client
-			.point(
+			.call(
 				"increment",
-				counterKey("k"),
+				itemSpan(counterKey("k")),
 				{ hashKey: KeyCodec.encode("k"), amount: 1 },
 				{
 					retry: {

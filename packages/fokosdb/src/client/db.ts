@@ -50,7 +50,15 @@ import type { FokosTopologyCacheOptions } from "../sharding/topology-cache.js";
 import { FOKOS_HASH_PARTITIONS_MAX, type FokosPartitionRef } from "../sharding/route-context.js";
 import { asRoutingHash, type RoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
-import { callFokosRpc, FokosShardingClient, dropCallCost, type FokosCallResult, type FokosRetryPolicy } from "../sharding/client.js";
+import {
+	callFokosRpc,
+	FokosShardingClient,
+	dropCallCost,
+	type FokosCallResult,
+	type FokosFanOutPart,
+	type FokosRetryPolicy,
+} from "../sharding/client.js";
+import { itemSpan } from "../sharding/storage-position.js";
 import type {
 	BatchFailure,
 	BatchGetItemsRpcRequest,
@@ -553,8 +561,7 @@ type BatchFailureFields = { code: BatchUnprocessedCode; error_id?: string; parti
  * routing.
  */
 function joinBatchAnswers<R extends { failed: BatchFailure[]; partitions: WirePartitionMeta[] }>(
-	settled: ReadonlyArray<PromiseSettledResult<FokosCallResult<R>>>,
-	groups: ReadonlyArray<{ indexes: number[] }>,
+	parts: ReadonlyArray<FokosFanOutPart<unknown, unknown, R>>,
 	write: boolean,
 	on: {
 		answer(value: R, at: (partitionIndex: number) => number): void;
@@ -564,7 +571,7 @@ function joinBatchAnswers<R extends { failed: BatchFailure[]; partitions: WirePa
 ): FokosMeta {
 	const join = new PartitionMetaJoin();
 	let forwardCount = 0;
-	settled.forEach((r, g) => {
+	parts.forEach((r) => {
 		if (r.status === "fulfilled") {
 			const { value, routing } = r.value;
 			const answer = answerMeta(value.partitions, routing);
@@ -598,7 +605,7 @@ function joinBatchAnswers<R extends { failed: BatchFailure[]; partitions: WirePa
 			error_id,
 			...(partitionIndex === undefined ? {} : { partitionIndex }),
 		};
-		for (const opIndex of groups[g].indexes) {
+		for (const opIndex of r.footprintIndexes) {
 			on.failure(opIndex, { outcome, fields });
 		}
 	});
@@ -1089,9 +1096,9 @@ export class FokosDB implements FokosDBAPI {
 		// Measured on the ENCODED form, so a json payload is capped by the text actually stored and
 		// the same item is accepted or rejected identically here and in transactWriteItems.
 		validateItemDataSize(encoded.data, "putItem");
-		const { value: res, routing } = await this.#partitions.point(
+		const { value: res, routing } = await this.#partitions.call(
 			"apiPutItem",
-			{ hashKey, sortKey },
+			{ kind: "item", key: { hashKey, sortKey } },
 			{
 				hashKey,
 				sortKey,
@@ -1116,9 +1123,9 @@ export class FokosDB implements FokosDBAPI {
 		const sortKey = encodeSortKey(opts.sortKey, this.#limits);
 		const { projection } = opts;
 		const names = projection === undefined ? undefined : withExpressionErrors(() => validateProjectionExpression(projection)).names;
-		const { value: res, routing } = await this.#partitions.point(
+		const { value: res, routing } = await this.#partitions.call(
 			"apiGetItem",
-			{ hashKey, sortKey },
+			{ kind: "item", key: { hashKey, sortKey } },
 			{ hashKey, sortKey, ...(projection === undefined ? {} : { projection }) },
 		);
 		const meta = singleMeta(res.partitions, routing);
@@ -1146,9 +1153,9 @@ export class FokosDB implements FokosDBAPI {
 		const hashKey = encodeHashKey(opts.hashKey, this.#limits);
 		const sortKey = encodeSortKey(opts.sortKey, this.#limits);
 		this.#checkCondition(opts.condition);
-		const { value: res, routing } = await this.#partitions.point(
+		const { value: res, routing } = await this.#partitions.call(
 			"apiDeleteItem",
-			{ hashKey, sortKey },
+			{ kind: "item", key: { hashKey, sortKey } },
 			{
 				hashKey,
 				sortKey,
@@ -1219,9 +1226,9 @@ export class FokosDB implements FokosDBAPI {
 		// method here. See TransactWriteItemsResult.
 		let answer: FokosCallResult<CoordinatorOps["initiateWrite"]["res"]>;
 		try {
-			answer = await this.#coordinators.point(
+			answer = await this.#coordinators.call(
 				"initiateWrite",
-				{ hashKey: encodeHashKey(idempotencyToken, this.#limits), sortKey: encodeSortKey(undefined, this.#limits) },
+				{ kind: "hash_key", hashKey: encodeHashKey(idempotencyToken, this.#limits) },
 				{ clientRequestToken: idempotencyToken, table: this.#table, items, executionMode },
 				{
 					retry: {
@@ -1263,8 +1270,8 @@ export class FokosDB implements FokosDBAPI {
 
 		// A hint only: a split or a promotion below the entry can still spread the items over several
 		// partitions. The partition then answers `not_applicable`.
-		const groups = this.#partitions.resolveAll(items);
-		if (groups.length !== 1) {
+		const entries = this.#partitions.plan(items.map(itemSpan));
+		if (entries.length !== 1) {
 			return null;
 		}
 
@@ -1274,7 +1281,7 @@ export class FokosDB implements FokosDBAPI {
 		let answer: FokosCallResult<SingleShotResponse>;
 		try {
 			// No retry, matching the coordinator path, which does not retry a write either.
-			answer = await this.#partitions.send("txExecuteSingleShot", groups[0].ctx, request, items);
+			answer = await this.#partitions.send("txExecuteSingleShot", entries[0].ctx, request);
 		} catch (err) {
 			// The partition does not throw after its apply commits, so an error that partition code raised
 			// means nothing applied: the transaction cancelled, and that one partition owns every operation,
@@ -1370,16 +1377,21 @@ export class FokosDB implements FokosDBAPI {
 			return null;
 		}
 		// A hint only, as on the write fast path.
-		const groups = this.#partitions.resolveAll(items);
-		if (groups.length !== 1) {
+		const entries = this.#partitions.plan(items.map(itemSpan));
+		if (entries.length !== 1) {
 			return null;
 		}
 
 		// Every error, a transport failure included, is the caller's, exactly as on the two-phase path.
 		const { value: response, routing } = await this.#partitions
-			.send("txReadSnapshot", groups[0].ctx, { items }, items, {
-				retry: this.#options.retry === DEFAULT_RETRY ? SNAPSHOT_READ_RETRY : readRetry(this.#options.retry, isRuntimeRetryableError),
-			})
+			.send(
+				"txReadSnapshot",
+				entries[0].ctx,
+				{ items },
+				{
+					retry: this.#options.retry === DEFAULT_RETRY ? SNAPSHOT_READ_RETRY : readRetry(this.#options.retry, isRuntimeRetryableError),
+				},
+			)
 			.catch((err: unknown) => {
 				throw responseTooLargeError(err);
 			});
@@ -1399,8 +1411,8 @@ export class FokosDB implements FokosDBAPI {
 	async #readTransaction(requestedItems: TransactionReadItem[]): Promise<InitiateReadResponseEncoded> {
 		const transactionId = this.#platform.randomId();
 		// Both phases send the same groups.
-		const groups = this.#partitions.resolveAll(requestedItems).map(({ ctx, indexes }) => {
-			const items = indexes.map((i) => requestedItems[i]);
+		const groups = this.#partitions.plan(requestedItems.map(itemSpan)).map(({ ctx, footprintIndexes }) => {
+			const items = footprintIndexes.map((i) => requestedItems[i]);
 			return { ctx, items };
 		});
 		const retry =
@@ -1412,7 +1424,6 @@ export class FokosDB implements FokosDBAPI {
 						"txReadForTransaction",
 						ctx,
 						{ transactionId, items: phase === "first" ? items : items.map((item) => ({ ...item, projection: KEY_ONLY_PROJECTION })) },
-						items,
 						{ retry },
 					),
 				),
@@ -1588,9 +1599,9 @@ export class FokosDB implements FokosDBAPI {
 
 			let answer: FokosCallResult<PartitionOps["apiQueryItems"]["res"]>;
 			try {
-				answer = await partitions.range(
+				answer = await partitions.call(
 					"apiQueryItems",
-					sortKeyStorageInterval(partitions.routingHashOf(query.hashKey), query.hashKey, query.interval),
+					{ kind: "interval", interval: sortKeyStorageInterval(partitions.routingHashOf(query.hashKey), query.hashKey, query.interval) },
 					{
 						hashKey: query.hashKey,
 						interval: query.interval,
@@ -1713,17 +1724,21 @@ export class FokosDB implements FokosDBAPI {
 			const { pos, inclusive } = next;
 			let answer: FokosCallResult<PartitionOps["apiScanItems"]["res"]>;
 			try {
-				answer = await partitions.point("apiScanItems", pos, {
-					start: pos,
-					startInclusive: inclusive,
-					end,
-					remainingEvaluatedItems: budget.remainingEvaluatedItems,
-					remainingEvaluatedBytes: budget.remainingEvaluatedBytes,
-					remainingResponseBytes: budget.remainingResponseBytes,
-					allowOversizedFirstItem: budget.allowOversizedFirstItem,
-					select,
-					plan: expressions,
-				});
+				answer = await partitions.call(
+					"apiScanItems",
+					{ kind: "position", position: pos },
+					{
+						start: pos,
+						startInclusive: inclusive,
+						end,
+						remainingEvaluatedItems: budget.remainingEvaluatedItems,
+						remainingEvaluatedBytes: budget.remainingEvaluatedBytes,
+						remainingResponseBytes: budget.remainingResponseBytes,
+						allowOversizedFirstItem: budget.allowOversizedFirstItem,
+						select,
+						plan: expressions,
+					},
+				);
 			} catch (e) {
 				throw withMetaSoFar(e, { forwardCount, partitions: pageMeta });
 			}
@@ -1826,19 +1841,16 @@ export class FokosDB implements FokosDBAPI {
 			...(item.projection === undefined ? {} : { projection: item.projection }),
 		}));
 
-		const groups = this.#partitions.resolveAll(items);
-		const settled = await Promise.allSettled(
-			groups.map(({ ctx, indexes }) => {
-				const part = indexes.map((i) => items[i]);
-				const request = { items: part, ...(opts.projection === undefined ? {} : { projection: opts.projection }), maxResponseBytes };
-				return this.#partitions.send("apiBatchGetItems", ctx, request, part);
-			}),
-		);
+		const parts = await this.#partitions.fanOut("apiBatchGetItems", items.map(itemSpan), (at) => ({
+			items: at.map((i) => items[i]),
+			...(opts.projection === undefined ? {} : { projection: opts.projection }),
+			maxResponseBytes,
+		}));
 
 		const keysOf = (i: number) => ({ hashKey: opts.items[i].hashKey, sortKey: opts.items[i].sortKey });
 		const results: Array<BatchGetItemResult | undefined> = Array.from({ length: items.length });
 		const found: BatchGetItemsRpcResponse["found"] = [];
-		const meta = joinBatchAnswers(settled, groups, false, {
+		const meta = joinBatchAnswers(parts, false, {
 			answer: (value, at) => {
 				for (const entry of value.found) {
 					found.push({ ...entry, partitionIndex: at(entry.partitionIndex) });
@@ -1906,19 +1918,13 @@ export class FokosDB implements FokosDBAPI {
 		validateBatchWritePayload(payloadBytes);
 
 		// No retry: a write whose answer is lost could then apply twice.
-		const groups = this.#partitions.resolveAll(items);
-		const settled = await Promise.allSettled(
-			groups.map(({ ctx, indexes }) => {
-				const part = indexes.map((i) => items[i]);
-				return this.#partitions.send("apiBatchWriteItems", ctx, { items: part }, part);
-			}),
-		);
+		const parts = await this.#partitions.fanOut("apiBatchWriteItems", items.map(itemSpan), (at) => ({ items: at.map((i) => items[i]) }));
 
 		// Each root caps the images of its own answer, so the answers together can still be above the cap.
-		applyBatchImageCap(settled.flatMap((r) => (r.status === "fulfilled" ? r.value.value.failed : [])));
+		applyBatchImageCap(parts.flatMap((r) => (r.status === "fulfilled" ? r.value.value.failed : [])));
 		const results: Array<BatchWriteItemResult | undefined> = Array.from({ length: items.length });
 		const conditionFailures: Array<{ opIndex: number; reason: RejectionReasonEncoded; itemOmitted?: "response_too_large" }> = [];
-		const meta = joinBatchAnswers(settled, groups, true, {
+		const meta = joinBatchAnswers(parts, true, {
 			answer: (value, at) => {
 				for (const { opIndex, version, partitionIndex } of value.appliedPuts) {
 					results[opIndex] = { outcome: "ok", operation: "put", version, partitionIndex: at(partitionIndex) };

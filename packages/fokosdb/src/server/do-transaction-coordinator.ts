@@ -1,3 +1,4 @@
+import { itemSpan } from "../sharding/storage-position.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { DurableObject } from "cloudflare:workers";
 import { SQLSchemaMigration, SQLSchemaMigrations } from "durable-utils/sql-migrations";
@@ -951,8 +952,8 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 		// too. Only the client that resolved an address can fall back after a miss, so each address must
 		// name a partition that exists: no speculative range root of a Bloom hit.
 		const participants: PrepareParticipant[] = partitions
-			.resolveAll(request.items, { speculative: false })
-			.map(({ ctx, indexes }, index) => ({ index, context: ctx, items: indexes.map((i) => request.items[i]) }));
+			.plan(request.items.map(itemSpan), { speculative: false })
+			.map(({ ctx, footprintIndexes }, index) => ({ index, context: ctx, items: footprintIndexes.map((i) => request.items[i]) }));
 		const participantOf: number[] = [];
 		for (const p of participants) {
 			invariant(p.items.length > 0, () => `fokos/tc: participant ${p.context.doName} of transaction ${transactionId} has no items`);
@@ -1669,7 +1670,6 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 						"txPrepare",
 						p.context,
 						{ transactionId, coordinator, transactionTimestamp: transactionTs, items: p.items },
-						p.items,
 						// Backpressure is deterministic for the life of this transaction: the partition is over
 						// its cap, and a split will not land inside a retry budget of a few seconds. Retrying
 						// only adds latency before the same cancellation.
@@ -1808,7 +1808,6 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 						"txCommit",
 						pCtx,
 						{ transactionId, transactionTimestamp: stateRow.transaction_ts, items: pendingKeys[i] },
-						pendingKeys[i],
 						{ retry: this.fanoutRetry(deadlineMs) },
 					),
 				);
@@ -1909,12 +1908,17 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 				const retry = this.fanoutRetry(deadlineMs);
 				try {
 					seen.add(
-						await this.partitionClient(pCtx).send("txCancel", pCtx, { transactionId, items: keys }, keys, {
-							retry: {
-								...retry,
-								shouldRetry: (err, nextAttempt) => !hasNoIdentity(err, pCtx.doName) && retry.shouldRetry(err, nextAttempt),
+						await this.partitionClient(pCtx).send(
+							"txCancel",
+							pCtx,
+							{ transactionId, items: keys },
+							{
+								retry: {
+									...retry,
+									shouldRetry: (err, nextAttempt) => !hasNoIdentity(err, pCtx.doName) && retry.shouldRetry(err, nextAttempt),
+								},
 							},
-						}),
+						),
 					);
 				} catch (err) {
 					// A partition with no identity holds no lock of this transaction, so the cancel is done
@@ -1983,7 +1987,6 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 						"txPrepare",
 						pCtx,
 						{ transactionId, coordinator, transactionTimestamp: stateRow.transaction_ts, items: partitionItems },
-						partitionItems,
 						// Same as the first prepare pass: an over-size partition will not clear by retrying.
 						{ retry: prepareRetry(retry, retry.prepareRecoveryMaxAttempts) },
 					)

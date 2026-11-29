@@ -1258,7 +1258,10 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			const walk = vi.spyOn(FokosShardingClient.prototype, "destroy").mockImplementation(async function (
 				this: FokosShardingClient<unknown, FokosOperationSpec>,
 			) {
-				const { topology } = this.resolve({ hashKey: KeyCodec.encode("k"), sortKey: KeyCodec.encodeOptional(undefined) });
+				const { topology } = this.entryOf({
+					kind: "item",
+					key: { hashKey: KeyCodec.encode("k"), sortKey: KeyCodec.encodeOptional(undefined) },
+				});
 				walked.push({ shardGroup: topology.shardGroup, rootTreesN: topology.rootTreesN });
 			});
 			try {

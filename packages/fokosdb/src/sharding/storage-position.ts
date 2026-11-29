@@ -5,7 +5,7 @@
 import { asRoutingHash, compareRoutingHashes, routingHashOf, type RoutingHash, type RoutingHashSeedResolver } from "./hash-primitives.js";
 import { KeyCodec } from "./key-codec.js";
 import type { RouteKey } from "./repartition-types.js";
-import type { FokosStorageInterval, FokosStoragePosition, NormalizedPosition } from "./runtime-types.js";
+import type { FokosSpan, FokosStorageInterval, FokosStoragePosition, NormalizedPosition } from "./runtime-types.js";
 import type { FokosCompositeKey, KeyBytes } from "./key-codec.js";
 
 /** The empty key: the minimum `hk` or `sk` of a position. */
@@ -110,4 +110,9 @@ export function sortKeysOf(hashKey: KeyBytes, interval: FokosStorageInterval): S
 		{ hk: start.hk ?? NO_KEY, sk: start.sk ?? NO_KEY },
 		sameHash ? { hk: end.hk ?? NO_KEY, sk: end.sk ?? NO_KEY } : null,
 	);
+}
+
+/** The `item` span of a key. The span holds `key` itself, so a key with more fields makes no copy. */
+export function itemSpan(key: RouteKey): FokosSpan {
+	return { kind: "item", key };
 }

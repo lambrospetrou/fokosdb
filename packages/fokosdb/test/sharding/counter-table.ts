@@ -9,6 +9,7 @@ import {
 	type RouteKey,
 } from "../../src/sharding/index-client.js";
 import type { CounterOps, CounterPartitionDO, CounterPolicy, CounterStats } from "./counter-host.js";
+import { itemSpan } from "../../src/sharding/storage-position.js";
 
 /** How long a test waits for the runtime to finish a split. The fallback alarm of the runtime is 5 seconds. */
 const SETTLE_TIMEOUT_MS = 20_000;
@@ -37,16 +38,16 @@ export function makeCounterTable(maxRequests = 5) {
 		stub: (_ctx, doName) => stub(doName),
 	});
 	// The table has one root, so every key resolves to it.
-	const root = client.resolve(counterKey("root"));
+	const root = client.entryOf(itemSpan(counterKey("root")));
 	const expected = new Map<string, number>();
 
 	/** Sends one write through the root. It sends the write again while the owner of the key imports. */
 	async function increment(key: string, amount = 1) {
 		const hashKey = KeyCodec.encode(key);
 		const deadline = Date.now() + SETTLE_TIMEOUT_MS;
-		const result = await client.point(
+		const result = await client.call(
 			"increment",
-			counterKey(key),
+			itemSpan(counterKey(key)),
 			{ hashKey, amount },
 			{
 				retry: {
@@ -63,7 +64,7 @@ export function makeCounterTable(maxRequests = 5) {
 	/** Sends one `incrementMany` of 1 for each key to the root, and records each counter that the answer applied. */
 	async function incrementMany(keys: string[]) {
 		const items = keys.map((key) => ({ hashKey: KeyCodec.encode(key), amount: 1 }));
-		const result = await client.send("incrementMany", root, { items }, keys.map(counterKey));
+		const result = await client.send("incrementMany", root, { items });
 		for (const { key } of result.value.applied) {
 			expected.set(key, (expected.get(key) ?? 0) + 1);
 		}

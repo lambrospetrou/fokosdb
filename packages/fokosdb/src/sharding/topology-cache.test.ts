@@ -4,7 +4,7 @@ import { FokosShardingClient } from "./client.js";
 import { SHARDING_ROUTING_CODES } from "./errors.js";
 import { KeyCodec, type KeyBytes } from "./key-codec.js";
 import { PartitionIdHelper, resolveRangePartitionContext } from "./partition-id.js";
-import { hashKeyInterval } from "./storage-position.js";
+import { itemSpan, hashKeyInterval } from "./storage-position.js";
 import type { FokosRouteContext } from "./route-context.js";
 import type { FokosEnvelope } from "./runtime-types.js";
 import {
@@ -134,15 +134,15 @@ describe("topology cache — hash entries", () => {
 		const shardGroup = newShardGroup();
 		const { root, child } = childOf(shardGroup, key.hashKey);
 		const t = setup(new Map([[GET, () => hashBody({ version: 1, splits: [rootId(root)] })]]), undefined, {}, shardGroup);
-		const first = t.client.resolve(key);
+		const first = t.client.entryOf(itemSpan(key));
 		expect(first.doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root).doName);
 		// The refresh is in flight, so a second read starts no fetch.
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		expect(t.pending).toHaveLength(1);
 		await t.settle();
-		expect(t.client.resolve(key).doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root, [child]).doName);
+		expect(t.client.entryOf(itemSpan(key)).doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root, [child]).doName);
 		// The entry is old at once (refreshMs -1), so each read starts a new fetch.
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		expect(t.pending).toHaveLength(1);
 		await t.settle();
 		expect(t.fetched).toHaveLength(2);
@@ -157,12 +157,14 @@ describe("topology cache — hash entries", () => {
 			routingHash: routingHashOf(key.hashKey, shardGroup, defaultRoutingHashSeedResolver),
 		});
 		for (const key of keys) {
-			expect(t.client.resolve(position(key)).doName).toBe(t.client.resolve(key).doName);
+			expect(t.client.entryOf({ kind: "position", position: position(key) }).doName).toBe(t.client.entryOf(itemSpan(key)).doName);
 		}
 		await t.settle();
 		for (const key of keys) {
 			const { root, child } = childOf(shardGroup, key.hashKey);
-			expect(t.client.resolve(position(key)).doName).toBe(PartitionIdHelper.hashId(shardGroup, root, [child]).doName);
+			expect(t.client.entryOf({ kind: "position", position: position(key) }).doName).toBe(
+				PartitionIdHelper.hashId(shardGroup, root, [child]).doName,
+			);
 		}
 	});
 
@@ -178,10 +180,10 @@ describe("topology cache — hash entries", () => {
 				return new Promise<Response>(() => {});
 			},
 		});
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
 		expect(signals[0].aborted).toBe(true);
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		expect(t.pending).toHaveLength(1);
 		await t.settle();
 		expect(signals).toHaveLength(2);
@@ -193,12 +195,12 @@ describe("topology cache — hash entries", () => {
 		const { root, child } = childOf(shardGroup, key.hashKey);
 		let version = 5;
 		const t = setup(new Map([[GET, () => hashBody({ version, splits: version === 5 ? [rootId(root)] : [] })]]), undefined, {}, shardGroup);
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
 		version = 3;
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
-		expect(t.client.resolve(key).doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root, [child]).doName);
+		expect(t.client.entryOf(itemSpan(key)).doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root, [child]).doName);
 	});
 
 	it("drops a body of another hashSplitN, and a body larger than the budget", async () => {
@@ -226,9 +228,9 @@ describe("topology cache — hash entries", () => {
 			const shardGroup = newShardGroup();
 			const { root } = childOf(shardGroup, key.hashKey);
 			const t = setup(new Map([[GET, () => body(root)]]), undefined, {}, shardGroup);
-			t.client.resolve(key);
+			t.client.entryOf(itemSpan(key));
 			await t.settle();
-			expect(t.client.resolve(key).doName).toBe(PartitionIdHelper.hashId(shardGroup, root).doName);
+			expect(t.client.entryOf(itemSpan(key)).doName).toBe(PartitionIdHelper.hashId(shardGroup, root).doName);
 		}
 		const errors = warn.mock.calls.map(([entry]) => String((entry as { error: string }).error));
 		expect(errors.some((e) => e.includes("hashSplitN 3"))).toBe(true);
@@ -249,14 +251,14 @@ describe("topology cache — hash entries", () => {
 			{},
 			shardGroup,
 		);
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
-		const result = await t.client.point("op", key, { n: 1 });
+		const result = await t.client.call("op", itemSpan(key), { n: 1 });
 		expect(result.value).toBe(PartitionIdHelper.hashId(t.shardGroup, root).doName);
 		expect(result.clientRpcs).toBe(2);
 		expect(t.sent).toEqual([deep(t.shardGroup), PartitionIdHelper.hashId(t.shardGroup, root).doName]);
 		// The cut stays for this version: the next request goes to the parent first.
-		expect(t.client.resolve(key).doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root).doName);
+		expect(t.client.entryOf(itemSpan(key)).doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root).doName);
 	});
 });
 
@@ -335,9 +337,9 @@ describe("topology cache — bounded fallback", () => {
 			Array.from({ length: 2 ** depth }, (_, n) => Array.from({ length: depth }, (_, d) => (n >>> (depth - d - 1)) & 1)),
 		).flat();
 		const t = setupTree(() => paths);
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
-		const target = t.client.resolve(key);
+		const target = t.client.entryOf(itemSpan(key));
 		const entry = cachedHashTopology(t.cache, target.topology)!;
 		const leaf = findLeaf(entry.view, 2, 2, routingHashOf(key.hashKey, t.shardGroup, defaultRoutingHashSeedResolver), entry.cut);
 		for (let pos = 2048; entry.cut.size < TOPOLOGY_CUT_MAX; pos++) {
@@ -345,7 +347,7 @@ describe("topology cache — bounded fallback", () => {
 				cutTopologyHint(entry, pos);
 			}
 		}
-		const result = await t.client.point("op", key, { n: 1 });
+		const result = await t.client.call("op", itemSpan(key), { n: 1 });
 		expect(result.value).toBe(t.rootName);
 		expect(result.clientRpcs).toBe(2);
 		expect(t.sent).toEqual([target.doName, t.rootName]);
@@ -354,9 +356,9 @@ describe("topology cache — bounded fallback", () => {
 
 	it.each([17, 32])("enters at the root after bounded fallback through %i stale levels", async (depth) => {
 		const t = setupTree((chain) => chain(depth));
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
-		const result = await t.client.point("op", key, { n: 1 });
+		const result = await t.client.call("op", itemSpan(key), { n: 1 });
 		expect(result.value).toBe(t.rootName);
 		expect(result.clientRpcs).toBeLessThanOrEqual(18);
 		expect(t.sent.at(-1)).toBe(t.rootName);
@@ -365,9 +367,9 @@ describe("topology cache — bounded fallback", () => {
 
 	it("propagates a miss at the root after the final fallback", async () => {
 		const t = setupTree((chain) => chain(32), missing);
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
-		await expect(t.client.point("op", key, { n: 1 })).rejects.toMatchObject({ attributes: { doName: t.rootName } });
+		await expect(t.client.call("op", itemSpan(key), { n: 1 })).rejects.toMatchObject({ attributes: { doName: t.rootName } });
 		expect(t.sent.length).toBeLessThanOrEqual(18);
 		expect(t.sent.at(-1)).toBe(t.rootName);
 		expect(t.sent.filter((name) => name === t.rootName)).toHaveLength(1);
@@ -379,9 +381,9 @@ describe("topology cache — bounded fallback", () => {
 			(chain) => chain(32),
 			(doName) => missing(++calls === 17 ? "another-partition" : doName),
 		);
-		t.client.resolve(key);
+		t.client.entryOf(itemSpan(key));
 		await t.settle();
-		await expect(t.client.point("op", key, { n: 1 })).rejects.toMatchObject({ attributes: { doName: "another-partition" } });
+		await expect(t.client.call("op", itemSpan(key), { n: 1 })).rejects.toMatchObject({ attributes: { doName: "another-partition" } });
 		expect(t.sent).toHaveLength(17);
 		expect(t.sent).not.toContain(t.rootName);
 	});
@@ -424,33 +426,36 @@ describe("topology cache — range entries", () => {
 	it("enters at the range root before the range entry, then at the deepest known range partition", async () => {
 		const f = fixture(rangeBody);
 		const t = setup(f.bodies, undefined, {}, f.shardGroup);
-		t.client.resolve({ hashKey, sortKey: k("h") });
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
 		await t.settle();
-		expect(t.client.resolve({ hashKey, sortKey: k("h") }).doName).toBe(f.name(null, null));
+		expect(t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } }).doName).toBe(f.name(null, null));
 		await t.settle();
-		expect(t.client.resolve({ hashKey, sortKey: k("h") }).doName).toBe(f.name("g", "k"));
-		expect(t.client.resolve({ hashKey, sortKey: k("a") }).doName).toBe(f.name(null, "g"));
+		expect(t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } }).doName).toBe(f.name("g", "k"));
+		expect(t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("a") } }).doName).toBe(f.name(null, "g"));
 		const routingHash = routingHashOf(hashKey, f.shardGroup, defaultRoutingHashSeedResolver);
-		const range = (lo: string, hi: string) => t.client.resolveRange(hashKeyInterval(routingHash, hashKey, k(lo), k(hi))).doName;
+		const range = (lo: string, hi: string) =>
+			t.client.entryOf({ kind: "interval", interval: hashKeyInterval(routingHash, hashKey, k(lo), k(hi)) }).doName;
 		expect(range("h", "m")).toBe(f.name("g", "p"));
 		expect(range("a", "h")).toBe(f.name(null, null));
 		// With no upper bound, the request ends below the next hash key.
-		expect(t.client.resolveRange(hashKeyInterval(routingHash, hashKey, k("q"))).doName).toBe(f.name("p", null));
+		expect(t.client.entryOf({ kind: "interval", interval: hashKeyInterval(routingHash, hashKey, k("q")) }).doName).toBe(f.name("p", null));
 	});
 
 	it("resolves a position like a key in the range tree, and a position with no hk to the first range partition", async () => {
 		const f = fixture(rangeBody);
 		const t = setup(f.bodies, undefined, {}, f.shardGroup);
 		const routingHash = routingHashOf(hashKey, f.shardGroup, defaultRoutingHashSeedResolver);
-		t.client.resolve({ routingHash });
+		t.client.entryOf({ kind: "position", position: { routingHash } });
 		await t.settle();
-		t.client.resolve({ routingHash });
+		t.client.entryOf({ kind: "position", position: { routingHash } });
 		await t.settle();
 		for (const sk of ["a", "g", "h", "k", "o", "p", "z"]) {
-			expect(t.client.resolve({ routingHash, hk: hashKey, sk: k(sk) }).doName).toBe(t.client.resolve({ hashKey, sortKey: k(sk) }).doName);
+			expect(t.client.entryOf({ kind: "position", position: { routingHash, hk: hashKey, sk: k(sk) } }).doName).toBe(
+				t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k(sk) } }).doName,
+			);
 		}
-		expect(t.client.resolve({ routingHash }).doName).toBe(f.name(null, "g"));
-		expect(t.client.resolve({ routingHash, hk: hashKey }).doName).toBe(f.name(null, "g"));
+		expect(t.client.entryOf({ kind: "position", position: { routingHash } }).doName).toBe(f.name(null, "g"));
+		expect(t.client.entryOf({ kind: "position", position: { routingHash, hk: hashKey } }).doName).toBe(f.name(null, "g"));
 	});
 
 	it("completes through the hash path when the range root of a Bloom hit does not exist", async () => {
@@ -467,9 +472,9 @@ describe("topology cache — range entries", () => {
 			{},
 			f.shardGroup,
 		);
-		t.client.resolve({ hashKey, sortKey: k("h") });
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
 		await t.settle();
-		const result = await t.client.point("op", { hashKey, sortKey: k("h") }, { n: 1 });
+		const result = await t.client.call("op", { kind: "item", key: { hashKey, sortKey: k("h") } }, { n: 1 });
 		expect(result.clientRpcs).toBe(2);
 		expect(result.value).toBe(PartitionIdHelper.hashId(t.shardGroup, childOf(t.shardGroup, hashKey).root).doName);
 	});
@@ -488,19 +493,21 @@ describe("topology cache — range entries", () => {
 		bodies.set(topologyGetForRangePath("SG", hit), rangeBody);
 		// The entries stay fresh, so only a promoted-set hit starts a read.
 		const t = setup(bodies, undefined, { refreshMs: Number.MAX_SAFE_INTEGER }, shardGroup);
-		t.client.resolve({ hashKey, sortKey: k("h") });
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
 		await t.settle();
 		expect(t.fetched).toEqual([topologyGetPath(shardGroup)]);
 		// The hit needs two reads: the hash body, then the range body.
-		t.client.resolve({ hashKey, sortKey: k("h") });
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
 		await t.settle();
 		expect(t.fetched).toEqual([topologyGetPath(shardGroup), topologyGetForRangePath(shardGroup, hit)]);
-		expect(t.client.resolve({ hashKey, sortKey: k("h") }).doName).toContain("~r.");
+		expect(t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } }).doName).toContain("~r.");
 		// The miss stops at the hash body: no range fetch, and the answer is the hash partition.
-		t.client.resolve(miss);
+		t.client.entryOf(itemSpan(miss));
 		await t.settle();
 		expect(t.fetched).toHaveLength(2);
-		expect(t.client.resolve(miss).doName).toBe(PartitionIdHelper.hashId(shardGroup, childOf(shardGroup, miss.hashKey).root).doName);
+		expect(t.client.entryOf(itemSpan(miss)).doName).toBe(
+			PartitionIdHelper.hashId(shardGroup, childOf(shardGroup, miss.hashKey).root).doName,
+		);
 	});
 
 	it.each([
@@ -512,9 +519,9 @@ describe("topology cache — range entries", () => {
 		// No range body: the range entry is not in the cache.
 		const bodies = new Map([[GET, () => hashBody({ version: 1, promoted: [hit], promotedAs })]]);
 		const t = setup(bodies, undefined, { refreshMs: Number.MAX_SAFE_INTEGER }, shardGroup);
-		t.client.resolve({ hashKey, sortKey: k("h") });
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
 		await t.settle();
-		const doName = t.client.resolve({ hashKey, sortKey: k("h") }, { speculative: false }).doName;
+		const doName = t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } }, { speculative: false }).doName;
 		// A list hit is exact, so its range root exists. A Bloom hit can be false, so it stays at the hash partition.
 		if (toRangeRoot) {
 			expect(doName).toContain("~r.");
@@ -533,12 +540,12 @@ describe("topology cache — range entries", () => {
 		const bodies = new Map([[GET, () => hashBody({ version: 1, promoted: [hit], promotedAs })]]);
 		bodies.set(topologyGetForRangePath("SG", hit), emptyRange);
 		const t = setup(bodies, undefined, { refreshMs: Number.MAX_SAFE_INTEGER }, shardGroup);
-		t.client.resolve({ hashKey, sortKey: k("h") });
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
 		await t.settle();
-		t.client.resolve({ hashKey, sortKey: k("h") });
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
 		await t.settle();
 		expect(t.fetched).toEqual([topologyGetPath(shardGroup), topologyGetForRangePath(shardGroup, hit)]);
-		const doName = t.client.resolve({ hashKey, sortKey: k("h") }).doName;
+		const doName = t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } }).doName;
 		// A list hit is exact, so the range root exists. For a Bloom hit, the entry shows a false positive.
 		if (toRangeRoot) {
 			expect(doName).toContain("~r.");
