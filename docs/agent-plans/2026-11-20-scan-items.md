@@ -3,6 +3,8 @@
 **State:** Implemented on 2026-11-22
 **Date:** 2026-11-20
 **Author:** Lambros
+**Superseded in part by:** `docs/agent-plans/2026-11-28-routing-by-footprint-and-execution.md`,
+where the scan walks inside a Durable Object.
 
 ## Table of contents
 

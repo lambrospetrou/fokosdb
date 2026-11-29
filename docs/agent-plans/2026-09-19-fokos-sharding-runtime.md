@@ -3,6 +3,8 @@
 **State:** Implemented
 **Date:** 2026-09-19
 **Author:** Lambros Petrou
+**Superseded in part by:** `docs/agent-plans/2026-11-28-routing-by-footprint-and-execution.md`,
+which replaces the five dispatch shapes.
 
 **Status:** M1 to M4 are built (section 3 records what each one changed). `FokosShardingRuntime`, `dispatch`,
 the five shapes, the envelope, the scheduler, and the sharding error module exist in
