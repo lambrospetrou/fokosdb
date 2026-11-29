@@ -79,6 +79,26 @@ describe("FokosDB — encoded topology", () => {
 		}, WAIT);
 	});
 
+	it("a scan enters each leaf that the cache knows, with no forward", async () => {
+		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
+		const shardGroup = `fokos.p.${tableName}`;
+		const db = new FokosDB(options(tableName));
+		const keys = await splitRoot(db);
+		await vi.waitFor(async () => expect(await servedBitCount(shardGroup)).toBeGreaterThanOrEqual(1 + 2), WAIT);
+
+		const reader = new FokosDB(options(tableName, { topologyRefreshMs: 0 }));
+		// The first scan enters at the root and starts the fetch. A later scan cuts each call at the end of
+		// a cached leaf, so each call enters at its leaf, and no root forwards.
+		await vi.waitFor(async () => {
+			const { meta, count, cursor } = await reader.scanItems({ select: "count" });
+			expect(count).toBe(keys.length);
+			expect(cursor).toBeUndefined();
+			expect(meta.forwardCount).toBe(0);
+			expect(meta.partitions.length).toBeGreaterThanOrEqual(2);
+			expect(meta.partitions.every((p) => (p.hashDepth ?? 0) >= 1)).toBe(true);
+		}, WAIT);
+	});
+
 	it("a coordinator sends each participant to its deepest known partition", async () => {
 		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
 		const shardGroup = `fokos.p.${tableName}`;

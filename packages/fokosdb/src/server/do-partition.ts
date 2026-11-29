@@ -346,6 +346,12 @@ export type ScanItemsRpcResponse = {
 	 * the visit budget, or the limit of a plan stops the scan before the end of the interval.
 	 */
 	next: FokosStoragePosition | null;
+	/**
+	 * True when a budget or the visit budget stopped the scan at `next`: the page ends there. False when
+	 * the scan read the whole interval, or when the limit of a plan stopped it and the page continues.
+	 * A row that does not fit the remaining bytes stops the scan, and leaves the budget not exhausted.
+	 */
+	budgetStopped: boolean;
 };
 
 export type { FokosPartitionRef } from "../sharding/repartition-types.js";
@@ -384,10 +390,10 @@ export type PartitionStatusView = {
 
 // ─── the operation spec ───────────────────────────────────────────────────────
 
-/** The operations of the partition. The registry, `dispatch`, `forward`, and the RPC surface derive from it. */
 /** The one span of a query: the interval of its hash key. */
 export type QueryItemsSpan = Extract<FokosSpan, { kind: "interval" }>;
 
+/** The operations of the partition. The registry, `dispatch`, `forward`, and the RPC surface derive from it. */
 export type PartitionOps = {
 	apiPutItem: { req: PutItemRpcRequest; res: PutItemRpcResponse };
 	apiGetItem: { req: GetItemRpcRequest; res: GetItemRpcResponse };
@@ -1814,10 +1820,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		const last = page.lastEvaluatedCursor;
 		const lastEvaluated = last && { hk: last.hk, sk: last.sk };
 		let next: FokosStoragePosition | null = null;
-		if (page.nextCursor !== null) {
+		const budgetStopped = page.nextCursor !== null;
+		if (budgetStopped) {
 			// A budget stopped the read. It continues after the last evaluated row, or at its start when it
 			// evaluated no row.
-			next = lastEvaluated ? { routingHash: this.fokos.routingHashForKey(lastEvaluated.hk), hk: lastEvaluated.hk, sk: KeyCodec.after(lastEvaluated.sk) } : req.start;
+			next = lastEvaluated
+				? { routingHash: this.fokos.routingHashForKey(lastEvaluated.hk), hk: lastEvaluated.hk, sk: KeyCodec.after(lastEvaluated.sk) }
+				: req.start;
 		}
 		return {
 			items: page.items,
@@ -1829,6 +1838,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			partitions: [{ ...this.answered({ rowsRead, rowsWritten })[0], itemCount: page.items.length }],
 			lastEvaluated,
 			next,
+			budgetStopped,
 		};
 	}
 
@@ -2060,12 +2070,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 // ─── the range walk ───────────────────────────────────────────────────────────
 
 /**
- * Restricts a query to one planned visit: the interval is clipped to the visit, and the cursor is kept
- * when it falls inside the visit, or dropped when the visit lies entirely after it. A visit that lies
- * entirely before the cursor is a routing defect: the walk filters those out first, and a read-through
- * caller that names one asks for rows it has already consumed.
- */
-/**
  * The sort keys of the hash key of a query inside the spans of one visit: the one interval span of the
  * query, clipped to the part that the visit serves.
  */
@@ -2076,6 +2080,12 @@ function visitSortKeys(hashKey: KeyBytes, spans: readonly QueryItemsSpan[]): { s
 	return sortKeys;
 }
 
+/**
+ * Restricts a query to one planned visit: the interval is clipped to the visit, and the cursor is kept
+ * when it falls inside the visit, or dropped when the visit lies entirely after it. A visit that lies
+ * entirely before the cursor is a routing defect: the walk filters those out first, and a read-through
+ * caller that names one asks for rows it has already consumed.
+ */
 function clipQueryToVisit(req: QueryItemsRpcRequest, visit: { start: KeyBytes | null; end: KeyBytes | null }): QueryItemsRpcRequest {
 	const start = visit.start ?? NO_SORT_KEY;
 	let cursor: ScanCursor | null = null;
@@ -2093,9 +2103,9 @@ function clipQueryToVisit(req: QueryItemsRpcRequest, visit: { start: KeyBytes | 
 
 /**
  * The walk of a scan: each visit in storage order, while the budgets of the page last. A part that a
- * budget stopped ends the walk at the position where the part stopped. A visit that the budgets leave
- * no room for ends the walk at its start. After the last visit, the walk ends at `resume`, where the plan
- * stopped, or at the end of the interval.
+ * budget or its plan limit stopped ends the walk at the position where the part stopped. A visit that
+ * the budgets leave no room for ends the walk at its start. After the last visit, the walk ends at
+ * `resume`, where the plan stopped, or at the end of the interval.
  */
 async function walkScanVisits(
 	req: ScanItemsRpcRequest,
@@ -2115,12 +2125,14 @@ async function walkScanVisits(
 		partitions: [],
 		lastEvaluated: null,
 		next: null,
+		budgetStopped: false,
 	};
 	for (const visit of visits) {
 		const [span] = visit.spans;
 		invariant(span?.kind === "interval", "fokos/partition.walkScanVisits: a scan visit has one interval span");
 		if (budget.exhausted) {
 			out.next = span.interval.start;
+			out.budgetStopped = true;
 			return out;
 		}
 		const sub: ScanItemsRpcRequest = {
@@ -2144,7 +2156,9 @@ async function walkScanVisits(
 		out.lastEvaluated = part.lastEvaluated ?? out.lastEvaluated;
 		budget.consume(part);
 		if (part.next !== null) {
+			// A part that its plan limit stopped ends this walk too: the rest of the interval is after it.
 			out.next = part.next;
+			out.budgetStopped = part.budgetStopped;
 			return out;
 		}
 	}

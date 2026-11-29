@@ -324,13 +324,13 @@ function tableNames(state: DurableObjectState): string[] {
 		.map((r) => r.name);
 }
 
+/** The retry budget of a direct call to a drive method: the one that a request uses. */
+const BUDGET_MS = DEFAULT_COORDINATOR_CONFIG.fanoutRequestBudgetMs;
+
 /**
  * Runs `fn` inside a root coordinator that owns every token. A first request gives the runtime its
  * identity, because each transition of the state machine tests that the coordinator owns the token.
  */
-/** The retry budget of a direct call to a drive method: the one that a request uses. */
-const BUDGET_MS = DEFAULT_COORDINATOR_CONFIG.fanoutRequestBudgetMs;
-
 async function withCoordinator(
 	fn: (tc: CoordinatorInternals, state: DurableObjectState, ctx: FokosDBRouteContext, table: FokosDBTableConfig) => void | Promise<void>,
 ): Promise<void> {

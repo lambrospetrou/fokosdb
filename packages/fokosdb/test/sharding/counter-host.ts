@@ -39,11 +39,6 @@ export type CounterOps = {
 		res: { key: string; val: number };
 	};
 	/**
-	 * Increments many counters with the failure policy `collect`. Admission refuses a part with a key
-	 * that starts with `refuse-`, and the local handler throws, before any write, for a part with a key
-	 * that starts with `throw-`.
-	 */
-	/**
 	 * Answers the end of the owned slice of a position in the storage order, so a test can see which
 	 * partition owns it and where its slice ends. Admission refuses it when it gets a key, because a position names no item.
 	 */
@@ -51,6 +46,11 @@ export type CounterOps = {
 		req: { routingHash: Uint8Array };
 		res: FokosStoragePosition | null;
 	};
+	/**
+	 * Increments many counters with the failure policy `collect`. Admission refuses a part with a key
+	 * that starts with `refuse-`, and the local handler throws, before any write, for a part with a key
+	 * that starts with `throw-`.
+	 */
 	incrementMany: {
 		req: { items: Array<{ hashKey: KeyBytes; amount: number }> };
 		res: { applied: CounterRow[]; failed: CounterFailure[] };

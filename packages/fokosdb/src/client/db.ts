@@ -1722,12 +1722,13 @@ export class FokosDB implements FokosDBAPI {
 		// The position where the next call starts, inclusive. An exclusive start begins at the position
 		// after it: no key is between a key and `KeyCodec.after` of it.
 		let next: FokosStoragePosition | null = resume.inclusive ? resume.pos : positionAfter(resume.pos);
-		// Each call walks the part of the interval inside one root, from `next`. It ends at a budget, at the
-		// visit budget, at the limit of its plan, or at the end of the part.
+		// Each call walks the part of the interval inside the deepest known hash partition of `next`, from
+		// `next`, so it enters at the partition that serves it. It ends at a budget, at the visit budget, at
+		// the limit of its plan, or at the end of the part.
 		for (let calls = 0; next !== null && !budget.exhausted && calls < MAX_PARTITION_VISITS_PER_PAGE; calls++) {
 			const start: FokosStoragePosition = next;
-			const rootEnd = partitions.rootInterval(asRoutingHash(start.routingHash)).end;
-			const partEnd = end === null || (rootEnd !== null && compareStorageKeys(rootEnd, end) < 0) ? rootEnd : end;
+			const knownEnd = partitions.knownHashPartitionEnd(asRoutingHash(start.routingHash));
+			const partEnd = end === null || (knownEnd !== null && compareStorageKeys(knownEnd, end) < 0) ? knownEnd : end;
 			let answer: FokosCallResult<PartitionOps["apiScanItems"]["res"]>;
 			try {
 				answer = await partitions.call(
@@ -1760,11 +1761,20 @@ export class FokosDB implements FokosDBAPI {
 				);
 			}
 			budget.consume(step);
-			// The call stopped inside its part, or it read the part to its end. After the last part, the end of
-			// the segment or of the table, the scan is complete. Else the next call starts at the next root.
+			if (step.budgetStopped) {
+				// A budget stopped the call: the page ends where it stopped. A row that does not fit the
+				// remaining bytes leaves the budget not exhausted, so the loop condition does not stop the page.
+				next = step.next;
+				break;
+			}
+			// The call read its part to the end, or the limit of its plan stopped it. After the last part, the
+			// end of the segment or of the table, the scan is complete.
 			next = step.next ?? (partEnd === end ? null : partEnd);
 		}
-		const cursor = next === null ? undefined : encodeScanCursor(fingerprint, { pos: { ...next, routingHash: asRoutingHash(next.routingHash) }, inclusive: true });
+		const cursor =
+			next === null
+				? undefined
+				: encodeScanCursor(fingerprint, { pos: { ...next, routingHash: asRoutingHash(next.routingHash) }, inclusive: true });
 		const meta: QueryItemsResult["meta"] = { forwardCount, partitions: pageMeta, rowsReturned };
 		return { items, count, scannedCount, cursor, meta } as ScanItemsResult | QueryItemsProjectedResult;
 	}

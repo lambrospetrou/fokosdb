@@ -874,6 +874,24 @@ describe.concurrent("FokosDBPartitionDO — a query through a cache hint that na
 		expect(page.meta.forwardCount).toBeGreaterThanOrEqual(2);
 	});
 
+	it("forgets the hint of a miss also when the retries run out, for a point read and for a query", async () => {
+		const partition = await splitHashOnce({ ns: CONTROLLED_NS, hashSplitN: 2 });
+		const hashKey = "jump-no-retry";
+		await partition.put({ hashKey: kb(hashKey), sortKey: kb("a"), data: "a", kind: "text" });
+
+		// With no retry, the forward to the grandchild that does not exist fails the request. The miss still
+		// forgets the hint, so the next request goes to the owner.
+		const point = await plantHints(partition, hashKey);
+		await point.controlled.testRuntimeConfig({ maxForwardRetries: 0 });
+		await expect(point.get({ hashKey: kb(hashKey), sortKey: kb("a") })).rejects.toThrow(fokosErrorWith("hash_partition_not_initialized"));
+		expect(await point.get({ hashKey: kb(hashKey), sortKey: kb("a") })).toMatchObject({ found: true });
+
+		const walk = await plantHints(partition, hashKey);
+		await walk.controlled.testRuntimeConfig({ maxForwardRetries: 0 });
+		await expect(walk.rpc.apiQueryItems(walk.ctx, queryAll(hashKey))).rejects.toThrow(fokosErrorWith("hash_partition_not_initialized"));
+		expect((await walk.rpc.apiQueryItems(walk.ctx, queryAll(hashKey))).count).toBe(1);
+	});
+
 	it("falls back through a learned slice, a Bloom false positive, and a hash jump that all miss, and answers every row", async () => {
 		const partition = await splitHashOnce({ ns: CONTROLLED_NS, hashSplitN: 2 });
 		await useSmallBloom(partition);

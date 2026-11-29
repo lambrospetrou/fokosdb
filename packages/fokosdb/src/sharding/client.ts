@@ -166,6 +166,9 @@ function awaitingData(e: unknown): boolean {
 	return FokosError.isCode(e, SHARDING_UNAVAILABLE_CODES.partition_migrating) && e.attributes.importState === "awaiting_data";
 }
 
+/** The empty key: the minimum `hk` or `sk` of a position. */
+const NO_KEY = KeyCodec.encodeOptional(undefined);
+
 /**
  * The caller side of one shard group. It resolves the entry partition of a request, gets the stub,
  * sends the operation, retries by the policy of the caller, and removes the internal route hints.
@@ -178,9 +181,6 @@ function awaitingData(e: unknown): boolean {
  * caller knows if its operation is idempotent. A client is cheap to make, so a caller can make one
  * for each request.
  */
-/** The empty key: the minimum `hk` or `sk` of a position. */
-const NO_KEY = KeyCodec.encodeOptional(undefined);
-
 export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 	#router: FokosRouter<TPolicy>;
 	#stub: FokosShardingClientOptions<TPolicy>["stub"];
@@ -282,14 +282,22 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 	}
 
 	/**
-	 * The storage interval of the root partition that holds `routingHash`. No partition holds an interval
-	 * across roots, so a caller cuts such an interval at the end of each root.
+	 * The end of the deepest known hash partition of `routingHash`: of its leaf in the topology cache, or
+	 * of its root without one. Null after the last routingHash. No partition holds an interval across
+	 * roots, so a caller that walks an interval across routingHashes cuts it there, and each call enters
+	 * at the partition that serves it. A stale cache only moves the cut: a leaf that split since is a
+	 * router that walks its children, and a leaf that does not exist sends the call to the root.
 	 */
-	rootInterval(routingHash: RoutingHash): FokosStorageInterval {
-		const { rootTreesN, hashSplitN } = this.#router.topology;
-		const root = new RoutingHashDigitCursor(routingHash, rootTreesN).root;
-		const bounds = routingHashInterval(rootTreesN, hashSplitN, root, []);
-		return { start: { routingHash: bounds.start }, end: bounds.end === null ? null : { routingHash: bounds.end } };
+	knownHashPartitionEnd(routingHash: RoutingHash): FokosStoragePosition | null {
+		const topology = this.#router.topology;
+		const { rootTreesN, hashSplitN } = topology;
+		const opts = this.#topologyCache;
+		const hash = opts && cachedHashTopology(opts, topology);
+		const leaf = hash
+			? findLeaf(hash.view, rootTreesN, hashSplitN, routingHash, hash.cut)
+			: { root: new RoutingHashDigitCursor(routingHash, rootTreesN).root, path: [] };
+		const { end } = routingHashInterval(rootTreesN, hashSplitN, leaf.root, leaf.path);
+		return end === null ? null : { routingHash: end };
 	}
 
 	/** The shard group of this client. */
