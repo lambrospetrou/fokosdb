@@ -28,7 +28,7 @@ References:
 - [7. Proposed solution](#7-proposed-solution)
 - [8. Future compatibility: adding a dispatch kind later](#8-future-compatibility-adding-a-dispatch-kind-later)
 - [9. Alternative options](#9-alternative-options)
-- [10. Open questions](#10-open-questions)
+- [10. Decisions on the open questions](#10-decisions-on-the-open-questions)
 - [11. Frequently asked questions](#11-frequently-asked-questions)
 
 ## 1. Overview and context
@@ -312,9 +312,9 @@ milestone 1 removes them:
 | 6 | `single_owner` could not read through. | `#validateOperations` refused it, because `#executeLocal` had no branch for it. | The rule is in `EXECUTION_RULES`, and `one_owner` reads through. |
 | 7 | The Bloom guard grouped spans by hash key. | The Bloom filter answers for a routingHash. Two hash keys with one routingHash were two groups. | The guard groups by routingHash. It needs no hash of the key. |
 | 8 | A forward hashed each key again for the learning. | `#forwardGroup` and `#forwardSingleOwner` hashed each key a second time. | Each span carries its routingHash. |
-| 9 | A walk could read stale rows after a cutover. | The walk planned its visits one time, and the host awaits each visit. A local visit after a cutover read the rows of this partition, which are stale when a child completed its import during the walk. | A local visit whose plan is older than the last cutover plans its part again, and walks the owners of now from that point (section 7.2.2). |
+| 9 | A walk could read stale rows after a cutover. | The walk planned its visits one time, and the host awaits each visit. A local visit after a cutover read the rows of this partition. | A local visit whose plan is older than the last cutover plans its part again, and walks the owners of now from that point (section 7.2.2). **Latent today:** inside one routingHash the visits of a walk on one partition are all local or all remote, so a local visit runs in the tick of its plan. The fix applies when an interval crosses routingHashes. |
 
-One finding stays open, because a fix changes behaviour (section 10.5): an empty `group` runs its handler here and
+One finding stayed open, because a fix changes behaviour (section 10.5, now decided): an empty `group` runs its handler here and
 lists no `executed` node in `servedBy`. Each other local run lists one.
 
 Milestone 1 also changed two things in the design of section 7.2.5:
@@ -353,7 +353,7 @@ test suite passes, with two new tests and no other test change.
 | --- | --- | --- | --- |
 | 10 | The planner ignored a learned slice that holds every sort key of the hash key. | It compared the projections on the hash key, and the projection of such a slice equals the projection of its base, when the slice is narrower than the base in the composite order. | The planner compares composite bounds, and sends the visit to the deeper slice. That saves one hop. |
 | 11 | A range request on a hash router read the hash arena only. | A point read the arena and the topology cache, so a range request could take more hops than a point to the same partition. | Both use `#hashTopologyOwner`. |
-| 12 | The fallback of a range visit expected one new visit. | An invariant failed when the new plan had more than one visit. A Bloom hit after a hash miss, or a promotion that cut over during the request, gives such a plan. | One remote visit takes the place of the failed target. Every other new plan is walked for the part of the visit. |
+| 12 | The fallback of a range visit expected one new visit. | An invariant failed when the new plan had more than one visit. | One remote visit takes the place of the failed target. Every other new plan is walked for the part of the visit. **Only a race reaches it:** a fallback plans the part of its own visit, which the learned slices of the first plan already cut, so the new plan has one visit unless the Bloom filter learned the routingHash, or a promotion cut over, during the request. |
 | 13 | The read-through cursor check ignored the hash key of the cursor. | It compared the sort key only. | It compares the composite key. |
 | 14 | The planner compared each learned slice with each base. | It did O(bases × slices) composite compares. | Each slice finds its base with a binary search. |
 | 15 | An exclusive lower bound on a partition edge was not exact. | A partition that ends at `after(v)` counted as part of the interval "above `v`", which holds no key of it. | The composite bounds are exact. |
@@ -407,7 +407,7 @@ the helpers that build a range request, and the admission check of the counter h
 
 | # | Finding | Before | After |
 | --- | --- | --- | --- |
-| 16 | The Bloom rule of section 7.2.5 is not safe for a `fan_out`. | The design kept the Bloom step on a retry when the spans of the visit have one routingHash. A `fan_out` visit holds part of the request. After a hash miss, a Bloom hit sends the spans of routingHash A to the range root of A, while another sub-request sends other spans to the exact owner of A. When the hit is false, that owner gets two sub-requests, and `txCommit` fails with `commit_keyset_mismatch`. | The Bloom step stays on a retry only for a `one_owner` visit of one routingHash, which holds the whole request (`bloomOnRetry`). A `fan_out` retry turns it off, as a `group` retry did. |
+| 16 | The Bloom rule of section 7.2.5 for a `fan_out` retry. | The design kept the Bloom step on a retry when the spans of the visit have one routingHash. | A `fan_out` retry turns the Bloom step off, as a `group` retry did, and a `one_owner` retry of one routingHash keeps it (`bloomOnRetry`). **Correction:** the design rule was safe. A Bloom hit answers for a whole routingHash, so it cannot split the spans of a visit of one routingHash. An owner that gets a second sub-request after a fallback gets it with the Bloom step off too, because the fallback plans the spans of its own visit only. The code keeps the conservative rule, which costs one speculative hop at most on a retry. |
 | 17 | A mapped type cannot infer the span type of each operation from its footprint function. | `FokosOperations<Ops>` gives each operation `FokosSpan`, so `split` and `walk` get every span kind. | The spec entry of an operation has an optional `span` type (`apiQueryItems` declares `QueryItemsSpan`). |
 | 18 | A `hash_key` span inside a range tree has no single owner. | The coordinator made up the route key `(token, empty sort key)`. | A `hash_key` span routes as the start of its hash key, in the hash tree. Inside a range tree the runtime refuses it with `sharding_operation_invalid`. The coordinator never promotes a hash key, and no other host uses the kind yet. |
 | 19 | A `fan_out` of interval spans has no consumer yet. | The design gave every execution every span kind. | `EXECUTION_RULES` gives each execution the span kinds that it plans: point kinds for `one_owner` and `fan_out`, one interval for `walk`. Another kind throws `sharding_operation_invalid`. The `graphGetItems` step adds intervals to `fan_out`. |
@@ -427,6 +427,28 @@ user. The `continue` executor of the `graphGetItems` step (section 8.7) is that 
 **Performance.** A point request makes one more small object than before: the span that the footprint function gives.
 `#spansOf` checks the kind of each span against a list of at most three kinds. The planner and the forward are the
 same as in milestone 2.
+
+### 6.7 Test coverage of the milestones
+
+The suites of each milestone pass with no change of a test, except for the new API in milestone 3. Every FokosDB
+operation runs through the executors, so the query, scan, split, promotion, read-through, transaction, and routing
+suites cover the planner, the executors, and the fallbacks that they already had. These tests cover the new code:
+
+| Change | Test |
+| --- | --- |
+| The composite planner (milestone 2) | `range-frontier.test.ts`: the unit tests, and a property test against a brute-force cover. |
+| The range fallback after a hash jump that misses (finding 1) | `promotion.test.ts`: two queries through a planted hint to a grandchild that no split created, one of them also through a Bloom false positive and learned slices that do not exist. Both fail before milestone 1. |
+| The rules of the descriptors (milestone 3) | `operation-rules.test.ts`. |
+
+These changes have no test, and the reason is in each row:
+
+| Change | Reason |
+| --- | --- |
+| The new plan of a fallback with more than one visit (finding 12) | Only a race reaches it. |
+| The walk after a cutover (finding 9), and the epoch check | No executor can reach them today. |
+| The Bloom rule of a `fan_out` retry (finding 16) | No outcome depends on it. |
+| The read-through of a promoted point key, and `single_owner` read-through (findings 5 and 6) | A test needs an import in progress and a stale learned slice, or an operation that uses the path. No FokosDB operation does. |
+| `visitsOf` and `forwardVisit`, and a `hash_key` span inside a range tree | No host uses them. |
 
 ## 7. Proposed solution
 
@@ -477,16 +499,16 @@ The new form adds the combinations that have no shape today:
 #### 7.2.1 The footprint
 
 ```ts
-/** One element of a footprint. `data` is opaque host data: the runtime gives it back in the visit. */
-export type FokosSpan<D = unknown> =
+/** One element of a footprint. `split` gets the footprint index of each span (section 10.3). */
+export type FokosSpan =
 	/** An item. The runtime hashes `key.hashKey`. */
-	| { kind: "item"; key: RouteKey; data?: D }
+	| { kind: "item"; key: RouteKey }
 	/** Every position of one hash key, for a host that routes by a hash key with no sort key. */
-	| { kind: "hash_key"; hashKey: KeyBytes; data?: D }
+	| { kind: "hash_key"; hashKey: KeyBytes }
 	/** A position that names no item, for example the start of a slice read. */
-	| { kind: "position"; position: FokosStoragePosition; data?: D }
+	| { kind: "position"; position: FokosStoragePosition }
 	/** A half-open storage interval. */
-	| { kind: "interval"; interval: FokosStorageInterval; data?: D };
+	| { kind: "interval"; interval: FokosStorageInterval };
 
 /** The spans of one request, in the order of the request. */
 export type FokosFootprint<S extends FokosSpan = FokosSpan> = readonly S[];
@@ -753,12 +775,13 @@ txExecuteSingleShot: {
 	local: (req, call) => this.singleShotLocal(req, call),
 },
 txCommit: {
-	footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item), data: item })),
+	footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
 	execution: {
 		kind: "fan_out",
 		failurePolicy: "attempt_all",
 		onEmpty: "local",
-		split: (req, spans) => ({ ...req, items: spans.map((t) => t.data!) }),
+		// One span for each item, in order, so a footprint index is an index into `req.items`.
+		split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 		merge: (parts) => ({ outcome: "committed", partitions: parts.flatMap((p) => p.result.partitions) }),
 	},
 	whileMigrating: "throw", admissionTag: "ignore_size_reject",
@@ -931,35 +954,72 @@ The executor uses only the context primitives. The epoch check replaces the rule
 - **Always walk in the client.** Rejected. A walk inside a Durable Object saves one round trip for each visit. The
   place of the walk is a choice of each operation.
 
-## 10. Open questions
+## 10. Decisions on the open questions
 
 ### 10.1 The fan-out width of a large interval
 
-A `fan_out` over the whole table reaches each owner. A router fans out to at most `hashSplitN` children, plus one range
-tree for each promoted routingHash inside its interval. The number of promoted routingHashes has no bound today.
-Options: a cap with an error, or a paged fan-out executor. The answer decides if a backup can use `fan_out`.
+**Decided.** A plan holds at most 10 promoted routingHashes (`MAX_PROMOTED_ROUTING_HASHES_PER_PLAN`). Hash children do
+not count, because a router has at most `hashSplitN` of them.
+
+- **A `walk` stops at the limit** and returns a cursor at the first position that it did not plan. A position stays
+  valid across repartitions, so the next page starts there. The walk of `queryItems` and the scan of `scanItems`
+  already page this way with their visit budget.
+- **A `fan_out` fails at the limit** with `sharding_operation_invalid`, and the error says to use a `walk`. A
+  `fan_out` runs its parts in parallel. When one part stops at the limit and a later part completes, the resume
+  position is the first stop, and the next page runs the completed part again. A write can accept that, because each
+  span of a `fan_out` is safe to repeat, but a read such as a count or a backup counts twice. Thus only a `walk`
+  pages.
+
+The limit has no code yet: an interval span stays inside one routingHash (section 6.4), so a plan holds at most one
+promoted routingHash. The planner of an interval across routingHashes gets the limit when it gets its first consumer.
 
 ### 10.2 A walk that writes
 
-A delete over an interval is a `walk` or a `fan_out` with `readOnly: false` and `whileMigrating: "throw"`. It must be
-idempotent for each span, and it must stop at a budget. Option: allow `fan_out` writes over intervals first, and keep
-`walk` read-only.
+**Decided: not now.** `needsReadOnly` of `walk` in `EXECUTION_RULES` refuses it, and a later change lifts the rule
+without a change of the API. A walk that writes must:
+
+1. use `whileMigrating: "throw"`, because only a read can run on the source during an import;
+2. give a cursor that is a resume position for a write, because a walk that stops at its budget leaves the interval
+   written in part;
+3. make each visit safe to repeat, because a retry runs again the visits that applied;
+4. keep the epoch check of section 7.2.2, which plans a local visit again after a cutover.
 
 ### 10.3 Data on the span or an index
 
-`data` keeps the shape of `items(req)` today. An index into the footprint needs no generic type for the data. Option:
-give `split` both the spans and their indexes.
+**Decided and built: an index.** A span holds no host data. `split(req, spans, footprintIndexes)` gets the position of
+each span in `footprint(req)`, and the host reads the part of its request by that position:
+`footprintIndexes.map((i) => req.items[i])`. The type of `req` types the result, so `split` needs no cast, and the
+request is not copied into its spans. `split` always gets the request that gave the footprint, also on a retry.
 
 ### 10.4 Admission of intervals
 
-A host can then refuse a scan on a partition that is over its size. The host must decide which tags refuse an
-interval, because a refused read on a full partition does not make it smaller.
+**Proposed.** The admission of a walk gets the part of the interval that runs here, as the admission of every other
+execution does. Today a walk admits its whole interval span.
+
+Today the two give the same spans. Inside one routingHash, the visits of a walk on one partition are all local or all
+remote: a range router forwards each visit, a range leaf serves the whole interval that its parent gave it, and a
+hash owner serves the routingHash or forwards it to its range tree. The difference starts when an interval crosses
+routingHashes.
+
+Example: a scan walks the interval `[R1, R5)` on a hash owner H. The routingHash `R3` is promoted, so H serves
+`[R1, R3)` and `[R3 + 1, R5)` itself, and forwards `[R3, R3 + 1)` to the range tree of `R3`. The host freezes the hash
+key of `R3` for a backfill, and its admission refuses a request that touches a frozen key.
+
+- When H admits the whole interval `[R1, R5)`, H refuses the scan, also for the rows that H holds. The rows of `R3`
+  are not on H.
+- When H admits only its local parts, H serves its rows, and the range tree of `R3` refuses its own part. The refusal
+  comes from the partition that holds the frozen key, as it does for a `fan_out`, whose admission gets only its
+  local spans.
+
+The change goes with the planner of an interval across routingHashes, the first plan with local and remote visits on
+one partition.
 
 ### 10.5 The empty fan-out
 
-An empty `group` request runs the handler on the partition that receives it, also on a router, and lists no
-`executed` node. `txPrepare` has a handler branch for it. With `onEmpty` (section 7.2.2), each operation declares this
-behaviour. Option: an empty request with `onEmpty: "local"` lists `executed`, as every other local run does.
+**Decided: no change.** Two internal paths send a request with no spans: the recovery of a coordinator, which sends
+`txPrepare` with no items to a participant, and `debugForceResolveTransaction` with no pending rows. Both are no-ops
+on the partition that gets them, and no span was served, so `servedBy` lists no `executed` node. Each `fan_out`
+declares `onEmpty: "local"`.
 
 ## 11. Frequently asked questions
 
