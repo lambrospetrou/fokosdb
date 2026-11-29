@@ -30,6 +30,7 @@ References:
 - [9. Alternative options](#9-alternative-options)
 - [10. Decisions on the open questions](#10-decisions-on-the-open-questions)
 - [11. Frequently asked questions](#11-frequently-asked-questions)
+- [12. Future extension: the client walks into the range trees](#12-future-extension-the-client-walks-into-the-range-trees)
 
 ## 1. Overview and context
 
@@ -1128,3 +1129,38 @@ one route, and they must plan the same way.
 **Does the design change the order of rows?**
 No. The storage order `(routingHash, hk, sk)` and the tree order stay the same. The design only lets an interval cross
 routingHashes in the planner, which `scanItems` already does in the client.
+
+## 12. Future extension: the client walks into the range trees
+
+**Status: planned, after this branch merges.** The behaviour below is the behaviour before this branch too, so the
+branch does not make it worse.
+
+**The rule.** The client uses the cached topology as much as it can, and sends each request to the deepest partition
+that it knows. A point request and a batch already do this. A walk does it at the hash level only.
+
+**Today.**
+
+- A `queryItems` of a promoted hash key enters the deepest range partition that holds the whole interval of the
+  query. For a query of the whole key this is the range root, which forwards to each range leaf.
+- A scan cuts each call at the end of the cached hash leaf of its start (finding 31). The hash leaf walks the range
+  tree of each promoted routingHash in its interval.
+- Each router hop costs one more Durable Object call, and the items of the page go through the router a second time.
+
+**The extension.**
+
+1. **`queryItems`.** When the range topology of the routingHash is in the cache, the client walks the range
+   partitions itself: one call for each range leaf that the interval touches, in storage order, with the remaining
+   page budget, as the scan loop does. A stale range cache stays correct: a leaf that split since is a router that
+   walks its children, and a partition that does not exist sends the call to its fallback. With no range topology in
+   the cache, the call enters the deepest known hash partition, as today.
+2. **`scanItems`.** When the hash topology holds the exact `promoted` list, the client can list the promoted
+   routingHashes inside a hash leaf. It then cuts each call at the start and the end of each promoted routingHash, and
+   walks each range tree as in item 1. When the topology holds only the Bloom section, the client cannot list the
+   promoted routingHashes of an interval, and a hit can be a false positive. The hash leaf then walks them, as today.
+3. **The Bloom section.** A walk can ignore the Bloom section and use only the exact list. A point request keeps the
+   Bloom step.
+
+**To measure first.** A range topology comes into the cache one time for each routingHash, and then it stays. The
+measurement compares that fetch with a forward through the deepest known hash partition, and the gain of one hop and
+one copy of the page for each range tree. Range trees exist only for hot keys, so the gain is largest for large
+queries of those keys.
