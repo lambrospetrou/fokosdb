@@ -29,6 +29,9 @@ import {
 	useSmallBloom,
 } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import type { QueryItemsRpcRequest } from "../../src/server/do-partition.js";
+import type { StoredItem } from "../../src/shared/partition/partition-store.js";
+import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 
 describe.concurrent("FokosDBPartitionDO — promotion detection and queuing", () => {
@@ -805,4 +808,100 @@ describe.concurrent("FokosDBPartitionDO — the Bloom step of the transaction sh
 		await partition.awaitPromoted(hashKey);
 		expect(await partition.get(key)).toMatchObject({ found: true, item: { data: "v2" } });
 	}, 30_000);
+});
+
+/** A query of every sort key of `hashKey`, with every budget wide open. */
+function queryAll(hashKey: string): QueryItemsRpcRequest {
+	return {
+		hashKey: kb(hashKey),
+		interval: {},
+		direction: "asc",
+		remainingEvaluatedItems: MAX_EVALUATED_ITEMS_PER_PAGE,
+		remainingEvaluatedBytes: MAX_EVALUATED_BYTES_PER_PAGE,
+		remainingResponseBytes: 64 * 1024 * 1024,
+		remainingPartitionVisits: 100,
+		allowOversizedFirstItem: true,
+		cursor: null,
+		select: "projection",
+		plan: null,
+	};
+}
+
+/**
+ * Writes the hint "the routingHash of `hashKey` is at hash depth 2" into the hash arena of the root, and
+ * restarts the root so that it reads the hint from storage. No split created that grandchild. With
+ * `learned`, the root also learns the range slices of the routingHash, as a read of a range tree teaches
+ * them. A stub of an aborted object stays broken, thus the answer is the root behind a new stub.
+ */
+async function plantHints(
+	partition: TestPartition,
+	hashKey: string,
+	learned: Array<[string | null, string | null]> = [],
+): Promise<TestPartition> {
+	const root = TestPartition.at(partition.ctx);
+	const routingHash = routingHashOf(kb(hashKey), partition.ctx.topology.shardGroup, testRoutingHashSeedResolver);
+	await runInDurableObject(root.stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
+		const store = new FokosShardingStore(state.storage);
+		const arena = HashTopology.create(partition.ctx.topology.rootTreesN, partition.ctx.topology.hashSplitN, 0);
+		arena.updateFromHint(routingHash, 2);
+		store.putHashArena(arena.toSnapshot());
+		const edge = (sk: string | null) => (sk === null ? null : { hk: kb(hashKey), sk: kb(sk) });
+		for (const [start, end] of learned) {
+			store.learnRangeBoundary(routingHash, edge(start), edge(end), 1, 60_000, Date.now());
+		}
+	});
+	await runInDurableObject(root.stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
+		state.abort("reload the hash arena");
+	}).catch(() => {});
+	return TestPartition.at(partition.ctx);
+}
+
+describe.concurrent("FokosDBPartitionDO — a query through a cache hint that names a partition that does not exist", () => {
+	it("falls back from a hash jump to a grandchild that no split created, and answers every row", async () => {
+		const partition = await splitHashOnce({ ns: CONTROLLED_NS, hashSplitN: 2 });
+		const hashKey = "jump-query";
+		for (const sk of ["a", "b", "c"]) {
+			await partition.put({ hashKey: kb(hashKey), sortKey: kb(sk), data: sk, kind: "text" });
+		}
+
+		const root = await plantHints(partition, hashKey);
+		const page = await root.rpc.apiQueryItems(root.ctx, queryAll(hashKey));
+
+		expect(page.count).toBe(3);
+		expect((page.items as StoredItem[]).map((item) => KeyCodec.decode(item.sk))).toEqual(["a", "b", "c"]);
+		expect(page.nextCursor).toBeNull();
+		// The forward to the grandchild that does not exist, then the forward to the owner.
+		expect(page.meta.forwardCount).toBeGreaterThanOrEqual(2);
+	});
+
+	it("falls back through a learned slice, a Bloom false positive, and a hash jump that all miss, and answers every row", async () => {
+		const partition = await splitHashOnce({ ns: CONTROLLED_NS, hashSplitN: 2 });
+		await useSmallBloom(partition);
+		// The root holds a Bloom filter only after it learns a promotion.
+		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("bob") });
+		await raised(await partition.childOwning("bob")).awaitPromoted("bob");
+		await partition.get({ hashKey: kb("bob"), sortKey: kb("sk1") });
+		const rootBloom = await storedBloom(partition);
+
+		// A hash key that the filter of the root reports as promoted, and that no promotion moved.
+		const hashKey = findKey("walk-again", (k) => rootBloom.maybePromoted(partition.routingHashOf(k)));
+		for (const sk of ["a", "m", "x"]) {
+			await partition.put({ hashKey: kb(hashKey), sortKey: kb(sk), data: sk, kind: "text" });
+		}
+
+		// The plan of the query: two learned slices of a range tree that does not exist. Each visit misses
+		// at its slice, then at the range root, which the Bloom false positive named. With the Bloom step
+		// off, the visit goes to a grandchild that does not exist, and misses again. The plan after that
+		// miss turns the Bloom step on, so the visit misses at its slice and its root once more, and then
+		// reaches the owner with the Bloom step off.
+		const root = await plantHints(partition, hashKey, [
+			[null, "m"],
+			["m", null],
+		]);
+		const page = await root.rpc.apiQueryItems(root.ctx, queryAll(hashKey));
+
+		expect(page.count).toBe(3);
+		expect((page.items as StoredItem[]).map((item) => KeyCodec.decode(item.sk))).toEqual(["a", "m", "x"]);
+		expect(page.nextCursor).toBeNull();
+	});
 });
