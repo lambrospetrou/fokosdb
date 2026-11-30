@@ -1242,7 +1242,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: { kind: "local" },
 				local: async () => await this.statusView(),
 				// A read-only test view stays available behind the destroy fence.
-				allowedWhileDestroying: true,
+				whileDestroying: "allow",
 			},
 			promotedKeyStatus: {
 				execution: { kind: "local" },
@@ -1250,7 +1250,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 					const state = this.fokos.promotionState(req.hashKey);
 					return state === undefined ? null : promotedKeyStatusOf(state);
 				},
-				allowedWhileDestroying: true,
+				whileDestroying: "allow",
 			},
 		};
 	}

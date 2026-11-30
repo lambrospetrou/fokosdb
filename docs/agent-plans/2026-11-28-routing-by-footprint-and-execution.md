@@ -407,7 +407,7 @@ An operation has three independent parts:
 1. **A footprint function** gives the spans of a request.
 2. **An execution** says how the runtime runs the owners of the spans.
 3. **Gates** say what the runtime does around the handler: `whileMigrating`, `readOnly`, `admissionTag`,
-   `localMode`, `allowedWhileDestroying`.
+   `localMode`, and, for a `local` operation, `whileDestroying`.
 
 Inside the runtime, every request goes through one pipeline. Only the executor step depends on the execution, and the
 executor reaches partitions only through the primitives of the pipeline.
@@ -770,9 +770,10 @@ export type FokosOperation<Req, Res, S extends FokosSpan = FokosSpan> = FokosOpe
 };
 ```
 
-`FokosOperationGates` holds `whileMigrating`, `readOnly`, `admissionTag`, `localMode`, `allowedWhileDestroying`,
-`local`, `beforeForward`, and `forward`. Each gate is optional or has a default, so a later gate is a new optional
-field (section 4.3.2).
+`FokosOperationGates` holds `whileMigrating`, `readOnly`, `admissionTag`, `localMode`, `local`, `beforeForward`, and
+`forward`. A `local` operation has `whileDestroying`: "throw" (the default) throws `partition_migrating` behind the
+destroy fence, and "allow" answers there. It is a value and not a flag, as `whileMigrating` is, so a later value is an
+additive change. Each gate is optional or has a default, so a later gate is a new optional field (section 4.3.2).
 
 Examples, with FokosDB operations:
 
