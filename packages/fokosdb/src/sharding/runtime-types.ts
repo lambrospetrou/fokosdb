@@ -292,7 +292,7 @@ export type FokosPart<Req, Res> = { target: FokosPartitionRef | "local"; request
  */
 export type FokosPartFailure<Req> = { target: FokosPartitionRef | "local"; request: Req; error: unknown };
 
-type FokosFanOutBase<Req, Res, S extends FokosSpan> = {
+type FokosFanOutBase<Req, S extends FokosSpan> = {
 	/**
 	 * Each owner gets one sub-request with all its spans, and one owner can apply before another fails.
 	 * The runtime or the caller can then retry a sub-request, so the local effect of each span must be
@@ -327,13 +327,13 @@ export type FokosExecution<Req, Res, S extends FokosSpan = FokosSpan> =
 			/** The answer when the spans have more than one owner. Returned, never thrown. Absent: `partition_misrouted`. */
 			onManyOwners?: { answer: Res };
 	  }
-	| (FokosFanOutBase<Req, Res, S> & {
+	| (FokosFanOutBase<Req, S> & {
 			/** Each part carries the sub-request it was given, so a merge can answer for every span. */
 			merge(parts: Array<FokosPart<Req, Res>>): Res;
 			/** "fail_fast": stop at the first failure. "attempt_all": run every part, then throw if any failed. */
 			failurePolicy: "fail_fast" | "attempt_all";
 	  })
-	| (FokosFanOutBase<Req, Res, S> & {
+	| (FokosFanOutBase<Req, S> & {
 			/**
 			 * Gets every part, the failed parts included, and must not throw: `dispatch` returns its
 			 * result. A part that fails does not stop the other parts.
