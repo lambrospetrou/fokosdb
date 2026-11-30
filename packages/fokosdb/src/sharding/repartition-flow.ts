@@ -108,8 +108,13 @@ export type RepartitionCommonDeps = {
 	platform: FokosPlatform;
 	/** Runs inside the completion transaction, after `beforeComplete`. Synchronous. */
 	onCompleted?: (plan: FokosRepartitionPlan, completedAt: number) => void;
-	/** Runs inside the cutover transaction, after `onRepartitionCutover`. Synchronous. */
-	onCutover?: () => void;
+	/**
+	 * The runtime's own step of a cutover, not a host hook: the runtime increments its ownership epoch
+	 * here, so a walk that planned before the cutover plans its next local visit again. Host code uses
+	 * `hooks.onRepartitionCutover`. It runs inside the cutover transaction, after the state moves to
+	 * `cutover`. Synchronous.
+	 */
+	runtimeInternalOnCutover?: () => void;
 };
 
 export type RepartitionSourceDeps = RepartitionCommonDeps;
@@ -564,7 +569,7 @@ export class RepartitionSource {
 
 			this.deps.hooks.onRepartitionCutover?.(this.#hookPlan(current));
 			this.store.setRepartitionState(row.id, "cutover", { cutoverAt: now });
-			this.deps.onCutover?.();
+			this.deps.runtimeInternalOnCutover?.();
 			this.store.refreshRepartitionDue(row.id, now);
 			return "progressed";
 		});
