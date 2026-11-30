@@ -394,7 +394,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			routingHashSeedResolver: this.#routingHashSeedResolver,
 			platform: this.#platform,
 			onCompleted: (plan, completedAt) => this.#recordCompletion(plan, completedAt),
-			onCutover: () => {
+			runtimeInternalOnCutover: () => {
 				this.#ownershipEpoch++;
 			},
 		};

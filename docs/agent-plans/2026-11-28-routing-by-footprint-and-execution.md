@@ -297,8 +297,8 @@ and the stored state do not change. The full test suite passes with no test chan
 - **One read-through path for the point executors.** `#executeLocal` runs the same executor as the owner, with an
   `ExecutionScope` of kind `readThrough`. The scope turns off the admission, `beforeForward`, and the signals, and it
   gives the local call the caller slice. The walk keeps its own read-through branch until milestone 2.
-- **The epoch check.** A cutover increments `#ownershipEpoch` (`onCutover` of the repartition flow). A point plan
-  records the epoch, and `#runLocalScope` and the local part of a `fan_out` check it with an invariant.
+- **The epoch check.** A cutover increments `#ownershipEpoch` (`runtimeInternalOnCutover` of the repartition flow).
+  A point plan records the epoch, and `#runLocalScope` and the local part of a `fan_out` check it with an invariant.
 
 ### 3.2 What milestone 2 built
 
