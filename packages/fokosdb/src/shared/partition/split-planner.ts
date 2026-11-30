@@ -503,7 +503,8 @@ function firstIndex(length: number, test: (i: number) => boolean): number {
 	let low = 0;
 	let high = length;
 	while (low < high) {
-		const middle = (low + high) >>> 1;
+		// `low + (high - low) / 2` stays below `high`, so the 32 bits of `>>>` hold it for any length.
+		const middle = low + ((high - low) >>> 1);
 		if (test(middle)) {
 			high = middle;
 		} else {

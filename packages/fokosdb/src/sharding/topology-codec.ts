@@ -390,7 +390,8 @@ function countBoundaries(view: RangeTopologyView, key: FokosCompositeKey, orEqua
 	let lo = 0;
 	let hi = view.n;
 	while (lo < hi) {
-		const mid = (lo + hi) >>> 1;
+		// `lo + (hi - lo) / 2` stays below `hi`, so the 32 bits of `>>>` hold it for any `n`.
+		const mid = lo + ((hi - lo) >>> 1);
 		const o = view.offsets;
 		const cmp =
 			KeyCodec.compareSlice(view.bytes, o[2 * mid], o[2 * mid + 1], key.hk) ||
