@@ -251,13 +251,21 @@ describe("the route of each operation through a partition tree", () => {
 		const name = (p: TestPartition) => `p:${nameOf(p.doName)}`;
 		const freshRows = rows.filter((r) => r.scenario === "fresh");
 		// With a cache that knows the whole tree, a request makes no forward. Two requests need a router:
-		// a query of the whole range tree enters at its root, and a scan enters at the hash leaf of `alice`,
-		// which reads the range tree. Both forward to each range leaf directly.
-		expect(fwd("fresh")).toEqual(
-			Object.fromEntries(
-				freshRows.map((r) => [r.op, r.op === "queryItems alice, whole range tree" || r.op === "scanItems the table (count)" ? 2 : 0]),
-			),
+		// a query of the whole range tree enters at its root, which forwards to each range leaf, and a scan
+		// enters at the hash leaf of `alice`, which reads the range tree.
+		const SCAN = "scanItems the table (count)";
+		const WHOLE_RANGE_TREE = "queryItems alice, whole range tree";
+		const { [SCAN]: _scanForwards, ...freshForwards } = fwd("fresh");
+		expect(freshForwards).toEqual(
+			Object.fromEntries(freshRows.filter((r) => r.op !== SCAN).map((r) => [r.op, r.op === WHOLE_RANGE_TREE ? 2 : 0])),
 		);
+		// The scan forwards only into the range tree, never through a hash router. The hash leaf goes to a
+		// range leaf directly when it learned the slice of that leaf before, else through the range root. So
+		// the scan makes 2 forwards, or 3 with the range root.
+		const scan = freshRows.find((r) => r.op === SCAN)!;
+		const intoRangeTree = scan.calls.filter((c) => c.startsWith("p:r."));
+		expect(intoRangeTree.length, scan.calls.join(" > ")).toBe(scan.forwardCount);
+		expect([2, 3], scan.calls.join(" > ")).toContain(scan.forwardCount);
 		for (const row of freshRows.filter((r) => r.forwardCount === 0)) {
 			expect(
 				row.calls.filter((c) => c.startsWith("p:")).every((c) => row.executed.includes(c.slice(2))),
