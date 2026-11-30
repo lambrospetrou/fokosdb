@@ -117,7 +117,9 @@ export function planRangeFrontier(
 		let hi = bases.length - 1;
 		let at = -1;
 		while (lo <= hi) {
-			const mid = (lo + hi) >> 1;
+			// `lo + (hi - lo) / 2` stays at or below `hi`, so the 32 bits of `>>>` hold it. `(lo + hi) >> 1`
+			// turns a sum at or above 2^31 negative.
+			const mid = lo + ((hi - lo) >>> 1);
 			if (startCmp(bases[mid].start, slice.startBoundary) <= 0) {
 				at = mid;
 				lo = mid + 1;
