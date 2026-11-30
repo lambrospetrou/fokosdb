@@ -246,7 +246,6 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "collect",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ items: footprintIndexes.map((i) => req.items[i]) }),
 					merge: (parts) => {
 						const out: CounterOps["incrementMany"]["res"] = { applied: [], failed: [] };

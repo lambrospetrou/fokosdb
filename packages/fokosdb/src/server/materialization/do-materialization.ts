@@ -322,7 +322,6 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "collect",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 					merge: (parts) =>
 						mergeBatchParts(

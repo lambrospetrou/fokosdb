@@ -281,21 +281,23 @@ type FokosFanOutBase<Req, Res, S extends FokosSpan> = {
 	/**
 	 * Each owner gets one sub-request with all its spans, and one owner can apply before another fails.
 	 * The runtime or the caller can then retry a sub-request, so the local effect of each span must be
-	 * safe to repeat.
+	 * safe to repeat. A request whose footprint has no spans names no owner: the partition that gets it
+	 * runs the handler.
 	 */
 	kind: "fan_out";
 	/**
-	 * Builds the request for one owner: `req` with only `spans`, the spans of that owner in input order.
-	 * `footprintIndexes[i]` is the position of `spans[i]` in `footprint(req)`. A host that builds its
-	 * footprint from a list of the request reads that part of the request by the index, for example
-	 * `footprintIndexes.map((i) => req.items[i])`. Keep the fields of `req` that are the same for each
-	 * span, for example a transaction id. The runtime calls it for the local part, for each forward to a
-	 * remote owner, and for the request that a failed part gives to `merge`. Each call must give a new
-	 * object, and must not change `req`.
+	 * Builds the sub-request of one owner: `req` with only the parts that `spans` came from. `spans` are
+	 * the spans of that owner, in input order. A span holds no host data, so `footprintIndexes[i]` gives
+	 * the position of `spans[i]` in `footprint(req)`, and the host finds its part by that position. For
+	 * a footprint built from `req.items`: `footprintIndexes.map((i) => req.items[i])`.
+	 *
+	 * The footprint of the result must give exactly `spans`: the owner derives its spans from the
+	 * sub-request again, so an extra part goes on to another owner, and a missing part breaks the one call
+	 * for each owner. Keep the fields of `req` that are the same for each span, for example a transaction
+	 * id. The runtime calls it for the local part, for each remote owner, and for the sub-request of a
+	 * failed part that it gives to `merge`. Each call must give a new object, and must not change `req`.
 	 */
 	split(req: Req, spans: readonly S[], footprintIndexes: readonly number[]): Req;
-	/** A request with no spans. "local": the handler runs here. `{ answer }`: the runtime answers with no handler. */
-	onEmpty: "local" | { answer: Res };
 };
 
 /**
@@ -335,8 +337,10 @@ export type FokosExecution<Req, Res, S extends FokosSpan = FokosSpan> =
 			kind: "walk";
 			order(req: Req): "asc" | "desc";
 			/**
-			 * Restricts the request to the spans of one visit, which are clipped to the part that the visit
-			 * serves. `footprintIndexes[i]` is the position of `spans[i]` in `footprint(req)`.
+			 * Cuts the request to the part of its interval in `spans`. The runtime calls it only in a
+			 * read-through, for the part inside the caller slice. The footprint of the result must give
+			 * exactly `spans`. `walk` builds the sub-request of each visit itself, and can use the same
+			 * function. The footprint of a walk is one interval span, so `footprintIndexes` is `[0]`.
 			 */
 			split(req: Req, spans: readonly S[], footprintIndexes: readonly number[]): Req;
 			walk(input: FokosWalkInput<Req, Res, S>): Promise<Res>;
