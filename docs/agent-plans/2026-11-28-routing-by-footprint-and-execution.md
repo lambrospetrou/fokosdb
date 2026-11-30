@@ -389,6 +389,12 @@ in appendix A.6.
   budget, or reads its part to the end or to the plan limit. The visits inside a root stay in the Durable Objects.
 - **The client.** `entryOf` of an interval across routingHashes gives the deepest cached hash partition that holds
   the whole interval, or the root.
+- **The deploy.** Milestone 5 changes the request and the response of `apiScanItems`, and its execution, in place.
+  `ScanItemsRpcRequest` loses `startInclusive` and gets `remainingPartitionVisits`. `ScanItemsRpcResponse` loses
+  `sliceComplete` and gets `budgetStopped`. When a client and a partition of different versions meet, a scan call can
+  skip the first row of the call, read it twice, or stop the page early. A deploy must therefore put the client and
+  every partition on the same version before scans run. The scan cursor keeps its format, so a cursor of the old
+  version stays valid.
 
 ## 4. Proposed solution
 
@@ -1066,8 +1072,9 @@ queries of those keys. TODO: measure.
 ## 6. Frequently asked questions
 
 **Does every host change?**
-Yes, in milestone 3. The three FokosDB hosts move in the same change. The wire and the stored state do not change, so
-a deploy needs no migration.
+Yes, in milestone 3. The three FokosDB hosts move in the same change. The wire protocol and the stored state do not
+change, so the stored data needs no migration. One host request changes: milestone 5 changes `apiScanItems`, so a
+deploy of milestone 5 must put the client and every partition on the same version before scans run (section 3.5).
 
 **Is `point` gone?**
 Yes, as a name. A point is a footprint of one item, one hash key, or one position, with `one_owner`.
@@ -1077,14 +1084,15 @@ Because it needs the whole request in one synchronous handler call, for atomicit
 `one_owner` with `onManyOwners` says the rule directly.
 
 **Why keep positions when intervals exist?**
-A request that reads from one position needs "the owner of this position". An interval of `one_owner` can have more
-than one owner, and then gives `onManyOwners`. A position has one owner, so it says the rule directly. The scan step
-of milestone 3 used a position span. After milestone 5, the scan is a walk of an interval, and the `locate` operation
-of the counter test host uses a position span.
+A position names one point, so it has exactly one owner, and the owner decides how far it reads: up to the end of its
+owned slice (`ownedSliceEnd`). An interval names the whole range before the request starts, so the caller decides the
+end, and the range can have more than one owner. No FokosDB operation uses a position after milestone 5, when the scan
+became a walk of an interval. The `locate` operation of the counter test host uses one.
 
 **Why does a new dispatch for an existing operation need a new name?**
 Because each hop plans the request with its own descriptor. During a deploy, two versions of one operation can be on
-one route, and they must plan the same way.
+one route, and they must plan the same way. Milestone 5 changes `apiScanItems` in place, as part of the one-time
+breaking change of this RFC. The rule applies to each change after it (section 4.3.3).
 
 **Does the design change the order of rows?**
 No. The storage order `(routingHash, hk, sk)` and the tree order stay the same. The design only lets an interval cross
