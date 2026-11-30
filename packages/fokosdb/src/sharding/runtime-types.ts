@@ -120,15 +120,15 @@ export type FokosStorageInterval = { start: FokosStoragePosition; end: FokosStor
 // ─── the footprint ───────────────────────────────────────────────────────────
 
 /**
- * One element of the footprint of a request. The runtime gives each span its position in the footprint
- * (the footprint index), so a host finds the part of its request that a span stands for without a copy
- * of that part in the span. See `split`.
+ * One element of the footprint of a request. A host finds the part of its request that a span stands for
+ * in one of two ways. The runtime gives each span its position in the footprint (the footprint index),
+ * which is enough when the footprint has one span for each element of a list of the request. For any
+ * other footprint, the host puts what it needs in `hostData`. See `split`.
  *
  * A consumer of a value of this type must have a default branch: a later version can add a kind.
  */
-export type FokosSpan =
-	/** An item. The runtime hashes `key.hashKey`. */
-	| { kind: "item"; key: RouteKey }
+export type FokosSpan<D = unknown> = /** An item. The runtime hashes `key.hashKey`. */
+(| { kind: "item"; key: RouteKey }
 	/**
 	 * Every position of one hash key, for a host that routes by a hash key with no sort key. It routes as
 	 * the start of the hash key does. It cannot route inside a range tree: the runtime refuses it there.
@@ -140,7 +140,19 @@ export type FokosSpan =
 	 * A half-open storage interval. `hashKeyInterval` builds the interval of one hash key. A `walk` plans
 	 * an interval across routingHashes in ascending order only.
 	 */
-	| { kind: "interval"; interval: FokosStorageInterval };
+	| { kind: "interval"; interval: FokosStorageInterval }
+) & {
+	/**
+	 * Data of the host, for example the part of the request that the span stands for. The runtime never
+	 * reads it, and it does not cross an RPC: each partition calls `footprint(req)` again, so the value
+	 * comes from the request at each hop. The runtime gives the span back with the same reference in
+	 * `split`, `merge`, `walk`, `FokosLocalCall.spans`, and `hooks.admit`. A part of a clipped interval
+	 * keeps the reference of the span it came from. The runtime can give one span to more than one call,
+	 * so the host must not change it. Declare its type with the `span` type of the operation spec:
+	 * `span: FokosSpan<MyData>`.
+	 */
+	hostData?: D;
+};
 
 /** The spans of one request, in the order of the request. */
 export type FokosFootprint<S extends FokosSpan = FokosSpan> = readonly S[];
@@ -287,9 +299,9 @@ type FokosFanOutBase<Req, Res, S extends FokosSpan> = {
 	kind: "fan_out";
 	/**
 	 * Builds the sub-request of one owner: `req` with only the parts that `spans` came from. `spans` are
-	 * the spans of that owner, in input order. A span holds no host data, so `footprintIndexes[i]` gives
-	 * the position of `spans[i]` in `footprint(req)`, and the host finds its part by that position. For
-	 * a footprint built from `req.items`: `footprintIndexes.map((i) => req.items[i])`.
+	 * the spans of that owner, in input order. `footprintIndexes[i]` is the position of `spans[i]` in
+	 * `footprint(req)`. For a footprint built from `req.items`: `footprintIndexes.map((i) => req.items[i])`.
+	 * For any other footprint, read the part from `spans[i].hostData`.
 	 *
 	 * The footprint of the result must give exactly `spans`: the owner derives its spans from the
 	 * sub-request again, so an extra part goes on to another owner, and a missing part breaks the one call
