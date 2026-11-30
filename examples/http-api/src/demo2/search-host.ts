@@ -223,7 +223,10 @@ export class SearchPartitionDO extends ShardedDurableObject<SearchPolicy, Search
 				footprint: (req) => [{ kind: "interval", interval: searchInterval(this.fokos.routingHashForKey(req.hashKey), req) }],
 				execution: {
 					kind: "walk",
-					// The newest documents first.
+					// The runtime plans the visits in descending storage order. Each sort key starts with an ISO
+					// date, so the newest date partition comes first, and the local handler reads its rows newest
+					// first too. A search covers one tenant, which is one hash key and one routingHash, so a
+					// descending walk is valid here.
 					order: () => "desc",
 					split: (req, spans) => clipToVisit(req, spans),
 					// The visits do not overlap and come newest first. When the limit is full, the walk skips the older visits.
