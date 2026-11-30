@@ -455,11 +455,45 @@ export type FokosLocalOperation<Req, Res> = {
 
 export type FokosOperation<Req, Res, S extends FokosSpan = FokosSpan> = FokosRoutedOperation<Req, Res, S> | FokosLocalOperation<Req, Res>;
 
-/**
- * The host's own declaration of its operations. Every other signature derives from it. `span` is
- * optional: it narrows the spans that `split`, `merge`, and `walk` get for that operation.
- */
-export type FokosOperationSpec = Record<string, { req: unknown; res: unknown; span?: FokosSpan }>;
+/** The host's own declaration of its operations. Every other signature derives from it. */
+export type FokosOperationSpec = Record<
+	string,
+	{
+		req: unknown;
+		res: unknown;
+		/**
+		 * A type, never a value: the span type of the footprint of this operation. The runtime does not
+		 * read it. `FokosOperations` gives the operation that type, so `footprint` must return it, and
+		 * `split`, `merge`, and `walk` get it. Absent, the operation has `FokosSpan`: any kind, with
+		 * untyped `hostData`. A mapped type cannot infer it from the footprint function, so the spec
+		 * declares it.
+		 *
+		 * ```ts
+		 * // Absent: enough when `split` reads the request by `footprintIndexes`.
+		 * txCommit: { req: CommitRequest; res: CommitResponse };
+		 *
+		 * // One kind: the callbacks read `span.interval` with no check of `kind`.
+		 * apiQueryItems: { req: QueryItemsRpcRequest; res: QueryItemsRpcResponse;
+		 *                  span: Extract<FokosSpan, { kind: "interval" }> };
+		 *
+		 * // One kind, and the type of `hostData`. `hostData` stays optional, so `split` reads
+		 * // `span.hostData!.tenant`.
+		 * purge: { req: PurgeRequest; res: PurgeResult;
+		 *          span: Extract<FokosSpan<{ tenant: string }>, { kind: "hash_key" }> };
+		 *
+		 * // `hostData` required: `split` reads `span.hostData.tenant`, and a footprint that leaves
+		 * // `hostData` out does not compile.
+		 * purge: { req: PurgeRequest; res: PurgeResult;
+		 *          span: Extract<FokosSpan<{ tenant: string }>, { kind: "hash_key" }> & { hostData: { tenant: string } } };
+		 * ```
+		 *
+		 * It is a promise to the type checker only. At run time the runtime checks that each span has a
+		 * kind that the execution plans (`EXECUTION_RULES`), not that it has this type. The return type
+		 * of `footprint` keeps the two the same.
+		 */
+		span?: FokosSpan;
+	}
+>;
 type SpanOf<E> = E extends { span: infer S extends FokosSpan } ? S : FokosSpan;
 export type FokosOperations<Ops extends FokosOperationSpec> = {
 	[K in keyof Ops]: FokosOperation<Ops[K]["req"], Ops[K]["res"], SpanOf<Ops[K]>>;
