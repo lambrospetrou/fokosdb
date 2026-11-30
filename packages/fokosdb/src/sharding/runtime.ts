@@ -3327,7 +3327,7 @@ function clipIntervalSpan(span: IntervalSpan, start: FokosCompositeKey | null, e
 		interval: { start: position, end: to },
 		end: toPosition,
 		position,
-		span: { kind: "interval", interval: rangeStorageInterval(span.routingHash, from, to) },
+		span: withHostDataOf(span.span, { kind: "interval", interval: rangeStorageInterval(span.routingHash, from, to) }),
 		footprintIndex: span.footprintIndex,
 	};
 }
@@ -3340,7 +3340,7 @@ function intervalPart(span: IntervalSpan, start: NormalizedPosition, end: Normal
 		interval: compositeIntervalOf(start, end),
 		end,
 		position: start,
-		span: { kind: "interval", interval: { start: publicPosition(start), end: end && publicPosition(end) } },
+		span: withHostDataOf(span.span, { kind: "interval", interval: { start: publicPosition(start), end: end && publicPosition(end) } }),
 		footprintIndex: span.footprintIndex,
 	};
 }
@@ -3348,6 +3348,18 @@ function intervalPart(span: IntervalSpan, start: NormalizedPosition, end: Normal
 /** True when the part `a` holds the whole part `b`. */
 function coversPart(a: IntervalSpan, b: IntervalSpan): boolean {
 	return comparePositions(a.position, b.position) <= 0 && compareEnds(b.end, a.end) <= 0;
+}
+
+/**
+ * Gives `span`, a new span that is a part of `from`, the `hostData` reference of `from`. The callers make
+ * `span` for this call, so setting the field changes no other value. A span with no host data stays as it
+ * is, so a host that uses none sees the same spans as before.
+ */
+function withHostDataOf(from: FokosSpan, span: FokosSpan): FokosSpan {
+	if (from.hostData !== undefined) {
+		span.hostData = from.hostData;
+	}
+	return span;
 }
 
 /** The public form of a position: the first position of a routingHash names only the routingHash. */

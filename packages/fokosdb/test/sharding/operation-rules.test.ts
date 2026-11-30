@@ -16,7 +16,14 @@ type Ops = {
 	tokenRead: { req: { token: string }; res: { spans: FokosSpan[] } };
 	intervalAsOwner: { req: { token: string }; res: null };
 	scan: { req: { routingHash: Uint8Array; end: Uint8Array | null; desc?: boolean }; res: { spans: FokosSpan[] } };
+	/** A request with no list of parts: the footprint has one span for each distinct token of `csv`. */
+	fromCsv: { req: { csv: string }; res: { csv: string; spans: FokosSpan[] }; span: TokenSpan };
+	taggedScan: { req: { routingHash: Uint8Array; end: Uint8Array; tag: string }; res: null; span: TaggedInterval };
 };
+
+/** A `hash_key` span that carries its token, so `split` builds the sub-request from the spans alone. */
+type TokenSpan = Extract<FokosSpan<{ token: string }>, { kind: "hash_key" }>;
+type TaggedInterval = Extract<FokosSpan<{ tag: string }>, { kind: "interval" }>;
 
 const hooks = (admitted: FokosSpan[][]): FokosShardingHooks<CounterPolicy> => ({
 	evaluateSplit: () => false,
@@ -56,6 +63,37 @@ const validOps: FokosOperations<Ops> = {
 		whileMigrating: "read_source",
 		readOnly: true,
 		local: (_req, call) => ({ spans: [...call.spans] }),
+	},
+	fromCsv: {
+		footprint: (req) =>
+			[...new Set(req.csv.split(","))].map((token) => ({ kind: "hash_key", hashKey: KeyCodec.encode(token), hostData: { token } })),
+		execution: {
+			kind: "fan_out",
+			failurePolicy: "fail_fast",
+			// The request has no list that a footprint index points into: the spans carry the tokens.
+			split: (_req, spans) => ({ csv: spans.map((span) => span.hostData!.token).join(",") }),
+			merge: (parts) => parts[0].result,
+		},
+		whileMigrating: "throw",
+		local: (req, call) => ({ csv: req.csv, spans: [...call.spans] }),
+	},
+	taggedScan: {
+		footprint: (req) => [
+			{
+				kind: "interval",
+				interval: { start: { routingHash: req.routingHash }, end: { routingHash: req.end } },
+				hostData: { tag: req.tag },
+			},
+		],
+		execution: {
+			kind: "walk",
+			order: () => "asc",
+			split: (req) => req,
+			walk: async ({ request, local }) => await local(request),
+		},
+		whileMigrating: "read_source",
+		readOnly: true,
+		local: () => null,
 	},
 };
 
@@ -143,6 +181,34 @@ describe("operation rules", () => {
 			await expect(runtime.dispatch("scan", root, { routingHash: before, end: null, desc: true })).rejects.toThrow(
 				fokosErrorWith("sharding_operation_invalid", { operation: "scan" }),
 			);
+		});
+	});
+
+	it("gives the host data of each span back to split, the local call, and the admission, with the same reference", async () => {
+		await withRuntime(validOps, async (runtime, root, admitted) => {
+			const { value } = await runtime.dispatch("fromCsv", root, { csv: "t-1,t-2,t-1" });
+			// One owner gets both spans, and `split` builds its sub-request from their host data.
+			expect(value.csv).toBe("t-1,t-2");
+			expect(value.spans.map((span) => span.hostData)).toEqual([{ token: "t-1" }, { token: "t-2" }]);
+			// The admission and the local call of one partition get the same span objects.
+			expect(admitted.at(-1)!.map((span) => span.hostData)).toEqual([{ token: "t-1" }, { token: "t-2" }]);
+			expect(admitted.at(-1)![0].hostData).toBe(value.spans[0].hostData);
+		});
+	});
+
+	it("keeps the host data of an interval on the parts that the planner clips", async () => {
+		await withRuntime(validOps, async (runtime, root, admitted) => {
+			const routingHash = new Uint8Array(8).fill(0x11);
+			const inside = new Uint8Array(8).fill(0x11);
+			inside[7] = 0x12;
+			const across = new Uint8Array(8).fill(0x11);
+			across[7] = 0x13;
+			// Inside one routingHash the composite frontier clips the interval, and across routingHashes the
+			// plan of the hash owner does. The admission gets the clipped part.
+			for (const end of [inside, across]) {
+				await runtime.dispatch("taggedScan", root, { routingHash, end, tag: "tenant-7" });
+				expect(admitted.at(-1)!.map((span) => span.hostData)).toEqual([{ tag: "tenant-7" }]);
+			}
 		});
 	});
 });

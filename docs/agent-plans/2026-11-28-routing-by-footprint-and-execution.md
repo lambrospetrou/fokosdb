@@ -447,7 +447,7 @@ The new form adds the combinations that have no shape:
 
 ```ts
 /** One element of a footprint. `split` gets the footprint index of each span (section 4.2.2). */
-export type FokosSpan =
+export type FokosSpan<D = unknown> = (
 	/** An item. The runtime hashes `key.hashKey`. */
 	| { kind: "item"; key: RouteKey }
 	/** Every position of one hash key, for a host that routes by a hash key with no sort key. */
@@ -455,7 +455,11 @@ export type FokosSpan =
 	/** A position that names no item, for example the start of a slice read. */
 	| { kind: "position"; position: FokosStoragePosition }
 	/** A half-open storage interval. A `walk` plans an interval across routingHashes in ascending order only. */
-	| { kind: "interval"; interval: FokosStorageInterval };
+	| { kind: "interval"; interval: FokosStorageInterval }
+) & {
+	/** Data of the host. The runtime never reads it, and gives it back with the same reference (section 4.2.2). */
+	hostData?: D;
+};
 
 /** The spans of one request, in the order of the request. */
 export type FokosFootprint<S extends FokosSpan = FokosSpan> = readonly S[];
@@ -558,13 +562,25 @@ export type FokosExecution<Req, Res, S extends FokosSpan> =
 `S` is the span type of the footprint function of the operation. `split`, `merge`, and `walk` get only that type
 (section 4.3.2).
 
-**The footprint index.** A span holds no host data. `split(req, spans, footprintIndexes)` gets the position of each
-span in `footprint(req)`, and the host reads the part of its request by that position:
-`footprintIndexes.map((i) => req.items[i])`. The type of `req` types the result, so `split` needs no cast, and the
-runtime does not copy the request into its spans. `split` always gets the request that gave the footprint, also on a
-retry. The footprint of the result must give exactly `spans`, because the owner derives its spans from the
-sub-request again. For a `walk`, the runtime calls `split` only in a read-through, to cut the request to the caller
-slice, and `footprintIndexes` is `[0]`. The host's `walk` builds the sub-request of each visit itself.
+**From a span back to the request.** The host finds the part of its request that a span stands for in one of two
+ways:
+
+- **The footprint index.** `split(req, spans, footprintIndexes)` gets the position of each span in `footprint(req)`.
+  A host whose footprint has one span for each element of a list of the request reads the part by that position:
+  `footprintIndexes.map((i) => req.items[i])`. It costs nothing, and the FokosDB operations use it.
+- **`hostData`.** For any other footprint, the host puts what it needs on the span: a request with no list, a
+  footprint with one span for each group of elements, or spans that a computation gives. The runtime never reads the
+  field, and gives the span back with the same reference in `split`, `merge`, `walk`, `FokosLocalCall.spans`, and
+  `hooks.admit`. A part of a clipped interval keeps the reference of the span that it came from. The field does not
+  cross an RPC: each partition calls `footprint(req)` again, so the value comes from the request at each hop, and
+  no hop compares it with the value of another hop. The runtime can give one span to more than one call, so the host
+  must not change it. The operation spec declares its type with its `span` field: `span: FokosSpan<MyData>`.
+
+The type of the span types the result in both ways, so `split` needs no cast, and the runtime does not copy the
+request into its spans. `split` always gets the request that gave the footprint, also on a retry. The footprint of
+the result must give exactly `spans`, because the owner derives its spans from the sub-request again. For a `walk`,
+the runtime calls `split` only in a read-through, to cut the request to the caller slice, and `footprintIndexes` is
+`[0]`. The host's `walk` builds the sub-request of each visit itself.
 
 **The empty fan-out.** Two internal paths send a request with no spans: the recovery of a coordinator, which sends
 `txPrepare` with no items to a participant, and `debugForceResolveTransaction` with no pending rows. Both are no-ops
@@ -836,6 +852,8 @@ initiateWrite: {
   request of an entry from its footprint indexes. It replaces the grouping code in `client/db.ts`, the
   coordinator, `gsi-writer.ts`, and `do-partition.ts`.
 - `itemSpan(key)` makes the `item` span of a key, with no copy of the key.
+- A caller of `plan` and `fanOut` gives the spans itself, so it finds the `hostData` of an entry with
+  `spans[footprintIndexes[i]].hostData`.
 - `knownHashPartitionEnd(routingHash)` gives the end of the deepest known hash partition of the routingHash: its leaf
   in the topology cache, or its root. No partition holds an interval across roots, so a caller that walks an interval
   across routingHashes cuts each call there, and the call enters at the partition that serves it. A stale cache only
@@ -1069,6 +1087,9 @@ queries of those keys. TODO: measure.
 - **A choice for each `fan_out` of how to run a request with no spans** (`onEmpty: "local" | { answer }`). Removed.
   Every `fan_out` declared `"local"`, and no operation answered with no handler. A later operation that needs the
   other choice can add an optional field, which is an additive change (section 4.3.2).
+- **Only the footprint index, with no data on the span.** The first form of this design. A footprint index finds
+  the part of a request only when the footprint has one span for each element of a list of the request. A host of the
+  sharding layer can build its footprint in any other way, so the span gets the optional `hostData` too.
 - **A lazy planner that yields visits.** The first design gave `walk` an `Iterable` of visits, so that an interval
   across many promoted routingHashes does not plan every visit at one time. The plan limit of section 4.2.4 bounds the
   plan instead, so `visits` is an array, and `resume` gives the rest of the interval.
