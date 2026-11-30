@@ -540,11 +540,23 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			}
 			spans.push(this.#normalizeSpan(op, span, footprintIndex));
 		}
-		if (compiled.kind === "walk" && spans.length !== 1) {
-			throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
-				message: "the footprint of a walk is one interval span",
-				attributes: { operation: op, spans: spans.length },
-			});
+		if (compiled.kind === "walk") {
+			if (spans.length !== 1) {
+				throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
+					message: "the footprint of a walk is one interval span",
+					attributes: { operation: op, spans: spans.length },
+				});
+			}
+			// Every path makes the spans here: a dispatch, an importing target before it sends the request to
+			// its source, the read-through on the source, and a new plan after a miss or a cutover. So the
+			// refusal holds on each path, at the first partition that gets the request.
+			const [span] = spans;
+			if (span.kind === "interval" && span.interval === null && walkExecution(compiled).order(req) === "desc") {
+				throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
+					message: "a walk plans an interval across routingHashes in ascending order only",
+					attributes: { operation: op },
+				});
+			}
 		}
 		return spans;
 	}
@@ -1250,12 +1262,8 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (span.interval !== null) {
 			return { plans: this.#planInterval(op, span, descending, bloom), resume: null };
 		}
-		if (descending) {
-			throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
-				message: "a walk plans an interval across routingHashes in ascending order only",
-				attributes: { operation: op },
-			});
-		}
+		// `#spansOf` refuses a descending walk across routingHashes, and every span comes from it.
+		invariant(!descending, "fokos/runtime.planWalk: a walk across routingHashes is ascending");
 		return this.#planAcross(op, span, null);
 	}
 
