@@ -3055,15 +3055,15 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	async #guard<T>(name: string, fn: () => Promise<T>, collector?: () => RouteCollector | undefined): Promise<T> {
 		try {
 			const descriptor = this.#ops[name];
-			const allowedWhileDestroying =
+			const passesDestroyFence =
 				name === RPC_OPERATION_NAMES.status ||
 				name === RPC_OPERATION_NAMES.promotions ||
 				name === RPC_OPERATION_NAMES.prepareDestroy ||
 				name === RPC_OPERATION_NAMES.destroy ||
 				(descriptor !== undefined &&
 					descriptor.execution.kind === "local" &&
-					(descriptor as FokosLocalOperation<unknown, unknown>).allowedWhileDestroying === true);
-			if (this.#store.isDestroying() && !allowedWhileDestroying) {
+					(descriptor as FokosLocalOperation<unknown, unknown>).whileDestroying === "allow");
+			if (this.#store.isDestroying() && !passesDestroyFence) {
 				throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
 					message: "partition destroy in progress, please retry later",
 					attributes: { operation: name },

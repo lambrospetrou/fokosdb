@@ -251,6 +251,12 @@ export type FokosLocalCall = {
 
 export type FokosOperationWhileMigrating = "throw" | "read_source";
 
+/**
+ * What an operation does while its partition is behind the destroy fence. A consumer of a value of this
+ * type must have a default branch: a later version can add a value.
+ */
+export type FokosOperationWhileDestroying = "throw" | "allow";
+
 /** The gates of a routed operation: what the runtime does around its handler. */
 export type FokosOperationGates<Req, Res> = {
 	/**
@@ -435,10 +441,11 @@ export type FokosLocalOperation<Req, Res> = {
 	/** Can be async: a `local` operation has no owner resolution to race against. */
 	local(req: Req, call: FokosLocalCall): Res | Promise<Res>;
 	/**
-	 * Answers behind the destroy fence. Only a `local` operation can set this: it runs no remote
-	 * work, so it cannot add a repartition target after the fence.
+	 * "throw" (the default): behind the destroy fence, throw `partition_migrating`. "allow": answer
+	 * behind the fence. Only a `local` operation can allow it: it runs no remote work, so it cannot add a
+	 * repartition target after the fence.
 	 */
-	allowedWhileDestroying?: boolean;
+	whileDestroying?: FokosOperationWhileDestroying;
 	/**
 	 * "throw": while this partition imports, throw `partition_migrating`. Unset: a `local`
 	 * operation runs during an import, which only a handler that touches no imported rows can do.
