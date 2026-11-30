@@ -635,7 +635,7 @@
 					);
 					tx.accounts.value = ids.map((id, i) => {
 						const r = results[i].body;
-						if (!r.found) return { id, balance: null, version: null };
+						if (!r.item) return { id, balance: null, version: null };
 						const data = JSON.parse(decodeData(r.item));
 						return { id, balance: data.balance, version: r.item.version };
 					});
@@ -666,7 +666,7 @@
 
 						const items = reads.map((r, i) => {
 							const b = r.body;
-							if (!b.found) return null;
+							if (!b.item) return null;
 							return {
 								id: selected[i],
 								balance: JSON.parse(decodeData(b.item)).balance,
