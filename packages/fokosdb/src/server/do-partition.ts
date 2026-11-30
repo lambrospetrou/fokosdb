@@ -992,7 +992,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "collect",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 					// Each part fits in the limit, but the parts together can go above it. Every node trims its
 					// answer, so no answer that crosses an RPC goes above it.
@@ -1021,7 +1020,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "collect",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ items: footprintIndexes.map((i) => req.items[i]) }),
 					merge: (parts) => {
 						const merged = this.mergeBatch(
@@ -1046,7 +1044,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "collect",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 					merge: (parts) =>
 						this.mergeBatch(parts, true, { applied: [], failed: [], partitions: [] }, (out, result, offset) => {
@@ -1062,7 +1059,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "fail_fast",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 					merge: mergePrepare,
 				},
@@ -1091,7 +1087,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "attempt_all",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 					merge: (parts) => ({ outcome: "committed", partitions: parts.flatMap((p) => p.result.partitions) }),
 				},
@@ -1110,7 +1105,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "attempt_all",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 					merge: (parts) => ({ outcome: "cancelled", partitions: parts.flatMap((p) => p.result.partitions) }),
 				},
@@ -1128,7 +1122,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "fan_out",
 					failurePolicy: "fail_fast",
-					onEmpty: "local",
 					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 					// Each part holds to the response limit, but the parts together can go above it.
 					merge: (parts) => {

@@ -983,10 +983,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const descriptor = routedDescriptor(compiled);
 		const execution = fanOutExecution(compiled);
 		if (spans.length === 0) {
-			// A request with no spans names no owner. Its operation decides where it runs.
-			if (execution.onEmpty !== "local") {
-				return execution.onEmpty.answer;
-			}
+			// A request with no spans names no owner, so the partition that gets it runs the handler.
 			this.#admitIn(scope, op, descriptor, []);
 			const before = this.#beforeForwardIn(scope, descriptor, req);
 			const { call, signals } = this.#localCall(sliceOf(scope));

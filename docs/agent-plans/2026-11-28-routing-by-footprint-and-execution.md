@@ -346,7 +346,8 @@ hosts, the helpers that build a range request, and the admission check of the co
 - **The hosts.** Every operation of the partition, the coordinator, and the materialization hosts, of the two test
   hosts, and of the two example hosts moved. The coordinator routes by a `hash_key` span. `apiScanItems` uses a
   `position` span. `apiQueryItems` is a `walk` over the interval of its hash key, and the cursor stays in the request.
-  Every `fan_out` declares `onEmpty: "local"`, the behaviour before the change.
+  Every `fan_out` declared `onEmpty: "local"`, the behaviour before the change. The field is gone: section 4.2.2
+  gives the rule for a request with no spans.
 - **The client.** `range` and `resolveRange` take a `FokosStorageInterval`. Milestone 4 does the rest of section
   4.2.9.
 - **The primitives.** `visitsOf(op, req)` and `forwardVisit(visit, op, req)` take the place of `rangeVisits` and
@@ -524,8 +525,6 @@ export type FokosExecution<Req, Res, S extends FokosSpan> =
 			split(req: Req, spans: readonly S[], footprintIndexes: readonly number[]): Req;
 			merge(parts: Array<FokosPart<Req, Res>>): Res;
 			failurePolicy: "fail_fast" | "attempt_all" | "collect";
-			/** A request with no spans: "local" runs the handler here, and `{ answer }` answers with no handler. */
-			onEmpty: "local" | { answer: Res };
 	  }
 	/** The host visits the owners in storage order, and owns the budget and the early exit. */
 	| {
@@ -545,7 +544,7 @@ export type FokosExecution<Req, Res, S extends FokosSpan> =
 - **`fan_out`.** `split` replaces `subRequest` and `clip`. In a sub-request, an interval span has the clipped interval
   of its visit, and an item span is unchanged. One owner gets one sub-request for all its spans, items and intervals
   together (G6). The `attempt_all` error stays `partition_fanout_failed`. Each `fan_out` operation must be idempotent
-  for each span (G7). `onEmpty` has no default, so the rule that `txPrepare` used before is a declared choice.
+  for each span (G7). A request with no spans runs the handler on the partition that gets it.
 - **`walk`.** `FokosWalkInput` has `request`, `visits`, `resume`, and the `local` and `forward` functions. `visits` is
   `readonly FokosVisit<S>[]`, and the plan limit of section 4.2.4 bounds its length. `resume` is the first position
   of the interval that `visits` does not cover, or null when the visits cover the whole interval. A host that serves
@@ -563,12 +562,14 @@ export type FokosExecution<Req, Res, S extends FokosSpan> =
 span in `footprint(req)`, and the host reads the part of its request by that position:
 `footprintIndexes.map((i) => req.items[i])`. The type of `req` types the result, so `split` needs no cast, and the
 runtime does not copy the request into its spans. `split` always gets the request that gave the footprint, also on a
-retry.
+retry. The footprint of the result must give exactly `spans`, because the owner derives its spans from the
+sub-request again. For a `walk`, the runtime calls `split` only in a read-through, to cut the request to the caller
+slice, and `footprintIndexes` is `[0]`. The host's `walk` builds the sub-request of each visit itself.
 
 **The empty fan-out.** Two internal paths send a request with no spans: the recovery of a coordinator, which sends
 `txPrepare` with no items to a participant, and `debugForceResolveTransaction` with no pending rows. Both are no-ops
-on the partition that gets them. No span was served, so `servedBy` lists no `executed` node. Each `fan_out` declares
-`onEmpty: "local"`.
+on the partition that gets them. No span was served, so `servedBy` lists no `executed` node. The type of `fan_out`
+documents the rule, so it is not a hidden rule of the execution (problem 5 of section 1.4).
 
 #### 4.2.3 The visit
 
@@ -788,7 +789,6 @@ txCommit: {
 	execution: {
 		kind: "fan_out",
 		failurePolicy: "attempt_all",
-		onEmpty: "local",
 		// One span for each item, in order, so a footprint index is an index into `req.items`.
 		split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
 		merge: (parts) => ({ outcome: "committed", partitions: parts.flatMap((p) => p.result.partitions) }),
@@ -1066,6 +1066,9 @@ queries of those keys. TODO: measure.
   the runtime after it is proved.
 - **Always walk in the client.** Rejected. A walk inside a Durable Object saves one round trip for each visit. The
   place of the walk is a choice of each operation.
+- **A choice for each `fan_out` of how to run a request with no spans** (`onEmpty: "local" | { answer }`). Removed.
+  Every `fan_out` declared `"local"`, and no operation answered with no handler. A later operation that needs the
+  other choice can add an optional field, which is an additive change (section 4.3.2).
 - **A lazy planner that yields visits.** The first design gave `walk` an `Iterable` of visits, so that an interval
   across many promoted routingHashes does not plan every visit at one time. The plan limit of section 4.2.4 bounds the
   plan instead, so `visits` is an array, and `resume` gives the rest of the interval.
