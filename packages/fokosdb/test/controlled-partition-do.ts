@@ -105,6 +105,7 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 	#prepareGate: (Gate & { parked: boolean }) | null = null;
 	#config: PartitionDOConfigOverrides = {};
 	#runtimeConfig: FokosRuntimeConfigOverrides = {};
+	#scanOrder: "asc" | "desc" = "asc";
 
 	/**
 	 * Logs the call, and applies the rule of `op` when one exists. Else it returns the promise of
@@ -318,6 +319,15 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 	async testReleasePrepare(): Promise<void> {
 		this.#prepareGate?.release();
 		this.#prepareGate = null;
+	}
+
+	/** Sets the order of the walk of a scan on this partition. "asc" restores the default. */
+	async testScanOrder(order: "asc" | "desc"): Promise<void> {
+		this.#scanOrder = order;
+	}
+
+	protected override scanOrder(): "asc" | "desc" {
+		return this.#scanOrder;
 	}
 
 	/** Replaces the runtime setting overrides of this partition. `{}` restores the defaults. */

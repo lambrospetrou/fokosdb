@@ -4,6 +4,7 @@
  * scan continues, or null at the end of the interval.
  */
 import { describe, expect, it } from "vitest";
+import { fokosErrorWith } from "../errors-matchers.js";
 import type { ScanItemsRpcRequest, ScanItemsRpcResponse } from "../../src/server/do-partition.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import type { StoredItem } from "../../src/shared/partition/partition-store.js";
@@ -69,7 +70,11 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 		expect(keysOf(first)).toEqual(expected.slice(0, 5));
 		const last = first.lastEvaluated!;
 		expect(`${KeyCodec.decode(last.hk) as string}/${KeyCodec.decode(last.sk) as string}`).toBe(expected[4]);
-		expect(first.next).toEqual({ routingHash: partition.routingHashOf(KeyCodec.decode(last.hk) as string), hk: last.hk, sk: KeyCodec.after(last.sk) });
+		expect(first.next).toEqual({
+			routingHash: partition.routingHashOf(KeyCodec.decode(last.hk) as string),
+			hk: last.hk,
+			sk: KeyCodec.after(last.sk),
+		});
 
 		const second = (await step(partition, stepRequest(first.next!))).value;
 		expect(keysOf(second)).toEqual(expected.slice(5));
@@ -128,11 +133,17 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb(hk) });
 			await partition.awaitPromoted(hk);
 		}
-		const promoted = hot.map((hk) => partition.routingHashOf(hk)).sort((a, b) => compareStorageKeys({ routingHash: a }, { routingHash: b }));
+		const promoted = hot
+			.map((hk) => partition.routingHashOf(hk))
+			.sort((a, b) => compareStorageKeys({ routingHash: a }, { routingHash: b }));
 
 		const first = (await step(partition, stepRequest({ routingHash: ZERO }))).value;
 		// The plan stops at the 11th promoted routingHash, and the scan continues there.
-		expect(first.next).toEqual({ routingHash: promoted[10], hk: KeyCodec.encodeOptional(undefined), sk: KeyCodec.encodeOptional(undefined) });
+		expect(first.next).toEqual({
+			routingHash: promoted[10],
+			hk: KeyCodec.encodeOptional(undefined),
+			sk: KeyCodec.encodeOptional(undefined),
+		});
 		const second = (await step(partition, stepRequest(first.next!))).value;
 		expect(second.next).toBeNull();
 		expect([...keysOf(first), ...keysOf(second)]).toEqual(inStorageOrder(partition, keys));
@@ -159,6 +170,26 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 					return compareStorageKeys(rh, { routingHash: start }) >= 0 && (end === null || compareStorageKeys(rh, { routingHash: end }) < 0);
 				});
 				expect(value).toMatchObject({ scannedCount: inChild.length, next: null });
+			}
+		});
+	});
+
+	it("refuses a descending walk across routingHashes on an importing child, before the source reads", { concurrent: false }, async () => {
+		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		await putAll(partition, KEYS);
+		await withMigrationHeld(partition, async (waitForAllChildRequests) => {
+			await partition.triggerHashSplit();
+			await partition.awaitSplitStarted();
+			await waitForAllChildRequests();
+			for (const child of await partition.children()) {
+				const { start, end } = PartitionIdHelper.routingHashInterval(child.ctx.partitionId, child.ctx.topology);
+				const childEnd = end === null ? null : { routingHash: end };
+				// FokosDB scans ascending only, so the test sets the order of the child. The child imports,
+				// so it would send the request to its source, which plans in ascending order. It refuses it first.
+				await child.controlled.testScanOrder("desc");
+				await expect(step(child, stepRequest({ routingHash: start }, { select: "count", end: childEnd }))).rejects.toThrow(
+					fokosErrorWith("sharding_operation_invalid", { operation: "apiScanItems" }),
+				);
 			}
 		});
 	});

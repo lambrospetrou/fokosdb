@@ -849,6 +849,15 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 
 	/**
+	 * The order of the walk of a scan. A scan walks an interval across routingHashes, which the runtime
+	 * plans in ascending order only, so FokosDB always gives "asc". A test host overrides it to check that
+	 * the runtime refuses "desc" on every path.
+	 */
+	protected scanOrder(): "asc" | "desc" {
+		return "asc";
+	}
+
+	/**
 	 * The clock, the timers, and the random values of this Durable Object. The constructor reads it
 	 * once, before the fields of a subclass exist.
 	 */
@@ -963,7 +972,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				footprint: (req) => [{ kind: "interval", interval: { start: req.start, end: req.end } }],
 				execution: {
 					kind: "walk",
-					order: () => "asc",
+					order: () => this.scanOrder(),
 					split: (req, spans) => {
 						const [span] = spans;
 						invariant(span?.kind === "interval", "fokos/partition.apiScanItems: a scan visit has one interval span");
