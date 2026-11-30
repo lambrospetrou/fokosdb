@@ -47,7 +47,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == true
+jsonpath "$.item" exists
 jsonpath "$.item.data" == "Alice"
 jsonpath "$.item.dataEncoding" == "utf8"
 
@@ -60,7 +60,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == false
+jsonpath "$.item" not exists
 
 # ── putItem with sortKey ───────────────────────────────────────────────────────
 
@@ -81,7 +81,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == true
+jsonpath "$.item" exists
 jsonpath "$.item.data" == "profile-data"
 jsonpath "$.item.dataEncoding" == "utf8"
 
@@ -125,7 +125,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == false
+jsonpath "$.item" not exists
 
 # item with sortKey is unaffected by deleting the bare hashKey
 POST {{base_url}}/api/rpc/{{database_name}}/getItem
@@ -136,7 +136,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == true
+jsonpath "$.item" exists
 
 # ── deleteItem with conditions ─────────────────────────────────────────────────
 
@@ -238,13 +238,13 @@ Content-Type: application/json
 HTTP 200
 [Asserts]
 jsonpath "$.items" count == 3
-jsonpath "$.items[0].found" == true
-jsonpath "$.items[0].data" == "value1"
-jsonpath "$.items[0].dataEncoding" == "utf8"
-jsonpath "$.items[1].found" == true
-jsonpath "$.items[1].data" == "value2"
-jsonpath "$.items[2].found" == true
-jsonpath "$.items[2].data" == "value3"
+jsonpath "$.items[0].item" exists
+jsonpath "$.items[0].item.data" == "value1"
+jsonpath "$.items[0].item.dataEncoding" == "utf8"
+jsonpath "$.items[1].item" exists
+jsonpath "$.items[1].item.data" == "value2"
+jsonpath "$.items[2].item" exists
+jsonpath "$.items[2].item.data" == "value3"
 
 # transactGetItems for a missing key reports not found within a committed result
 POST {{base_url}}/api/rpc/{{database_name}}/transactGetItems
@@ -258,8 +258,8 @@ Content-Type: application/json
 HTTP 200
 [Asserts]
 jsonpath "$.items" count == 2
-jsonpath "$.items[0].found" == true
-jsonpath "$.items[1].found" == false
+jsonpath "$.items[0].item" exists
+jsonpath "$.items[1].item" not exists
 
 # transactWriteItems with check operation
 POST {{base_url}}/api/rpc/{{database_name}}/transactWriteItems
@@ -304,12 +304,15 @@ Content-Type: application/json
 HTTP 200
 [Asserts]
 jsonpath "$.items" count == 3
-jsonpath "$.items[0].outcome" == "found"
-jsonpath "$.items[0].data" == "batch-value1"
-jsonpath "$.items[0].dataEncoding" == "utf8"
-jsonpath "$.items[1].outcome" == "found"
-jsonpath "$.items[1].data" == "batch-value2"
-jsonpath "$.items[2].outcome" == "not_found"
+jsonpath "$.items[0].outcome" == "ok"
+jsonpath "$.items[0].item" exists
+jsonpath "$.items[0].item.data" == "batch-value1"
+jsonpath "$.items[0].item.dataEncoding" == "utf8"
+jsonpath "$.items[1].outcome" == "ok"
+jsonpath "$.items[1].item" exists
+jsonpath "$.items[1].item.data" == "batch-value2"
+jsonpath "$.items[2].outcome" == "ok"
+jsonpath "$.items[2].item" not exists
 jsonpath "$.unprocessedKeys" count == 0
 
 # ── putItem: same hashKey, multiple sortKeys ──────────────────────────────────
@@ -341,7 +344,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == true
+jsonpath "$.item" exists
 jsonpath "$.item.data" == "range-value-a"
 
 POST {{base_url}}/api/rpc/{{database_name}}/getItem
@@ -352,7 +355,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == true
+jsonpath "$.item" exists
 jsonpath "$.item.data" == "range-value-b"
 
 # bare hashKey lookup misses when only sort-keyed entries exist
@@ -363,7 +366,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == false
+jsonpath "$.item" not exists
 
 # ── Error: unknown rpcAction ───────────────────────────────────────────────────
 
@@ -418,13 +421,17 @@ HTTP 400
 jsonpath "$.error" == "Validation failed"
 
 # ── The expired item was deleted ───────────────────────────────────────────────
-# If this assertion fails, check that the suite duration still exceeds the TTL sweep timer delay (initialDelayMs).
+# The TTL sweep runs `ttlSweepDelayMs` (500 ms by default) after the write, and the suite can end before
+# that, so the request retries until the sweep deleted the item: up to 30 times, 100 ms apart.
 
 POST {{base_url}}/api/rpc/{{database_name}}/getItem
 Content-Type: application/json
+[Options]
+retry: 30
+retry-interval: 100
 {
   "hashKey": "ttl#expired"
 }
 HTTP 200
 [Asserts]
-jsonpath "$.found" == false
+jsonpath "$.item" not exists
