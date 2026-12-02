@@ -135,7 +135,7 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
     `recoverTransactionForParticipant`, eight `FokosShardingRpc` methods (`fokosStartImport`, `fokosMigrationPull`, `fokosMigrationAck`, `fokosExecuteLocal`, `fokosRequestPromotion`, `fokosPromotions`, `fokosDestroy`, and `fokosStatus`/`fokosPrepareDestroy` when `rootContext` is absent), `fokosGsiTargetIds`, `FokosDBAutoAdminDO` methods, and `FokosDBTopologyCache.fetch` do not carry `FokosRouteContext`.
 
 25. **Exact workerd error string match in `classifyBatchFailure`** (`shared/batch-failure.ts`).
-    `isRpcTooLarge` matches the English prefix `"Serialized RPC arguments or return values are limited to 32MiB"`. A wording change in `workerd` turns oversized batch writes into `"unknown"` instead of `"rejected"`.
+    `isRpcTooLarge` matches the English prefix `"Serialized RPC arguments or return values are limited to "`. The prefix stops before the limit value (for example `32MiB`), so a change of the limit in `workerd` does not break the match. A wording change in `workerd` still turns oversized batch writes into `"unknown"` instead of `"rejected"`.
 
 ### 2.5 Public `fokosdb/server` Surface and Lifecycle Issues
 

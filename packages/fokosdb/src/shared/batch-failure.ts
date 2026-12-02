@@ -13,10 +13,11 @@ export type BatchFailureClass = { outcome: BatchFailureOutcome; code: BatchUnpro
 
 /**
  * The start of the message of the error that workerd raises for an RPC value above
- * `WORKERS_RPC_MAX_BYTES`. The text is the text of workerd. The full message continues with the size
- * of the value.
+ * `WORKERS_RPC_MAX_BYTES`. The text is the text of workerd. The full message continues with the limit
+ * (for example `32MiB`) and the size of the value. The prefix stops before the limit, so a change of
+ * the limit in workerd does not break the match.
  */
-const RPC_TOO_LARGE_PREFIX = "Serialized RPC arguments or return values are limited to 32MiB";
+const RPC_TOO_LARGE_PREFIX = "Serialized RPC arguments or return values are limited to ";
 
 /**
  * The outcome, the code, and the `error_id` of `error`. `write` is true for a batch write. `local`
