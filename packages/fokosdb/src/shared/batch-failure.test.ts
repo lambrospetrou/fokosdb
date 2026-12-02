@@ -36,7 +36,11 @@ describe("classifyBatchFailure", () => {
 		const rpc = new Error(
 			"Serialized RPC arguments or return values are limited to 32MiB, but the size of this value was: 40000000 bytes.",
 		);
-		for (const error of [rpc, new Error("outer", { cause: rpc })]) {
+		// A different limit in workerd still matches: the prefix stops before the limit value.
+		const otherLimit = new Error(
+			"Serialized RPC arguments or return values are limited to 64MiB, but the size of this value was: 70000000 bytes.",
+		);
+		for (const error of [rpc, new Error("outer", { cause: rpc }), otherLimit]) {
 			const result = classifyBatchFailure(error, { write: true, local: false });
 			expect(result).toMatchObject({ outcome: "rejected", code: VALIDATION_CODES.batch_request_too_large.code });
 			expect(result.error_id).toMatch(/^e_nhncs4_/);
