@@ -5,6 +5,7 @@ import type { FokosDBRouteContext } from "../../src/shared/partition-context.js"
 import { FOKOS_KV_KEYS } from "../../src/sharding/sharding-store.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { kb, makeStub } from "./helpers.js";
+import { fokosOf } from "../fokos-of.js";
 
 /** The same partition, with other split thresholds and another policy version. */
 function withPolicy(ctx: FokosDBRouteContext, policyVersion: number, maxSizeMb: number): FokosDBRouteContext {
@@ -19,8 +20,8 @@ describe("FokosDBPartitionDO - policy version", () => {
 		// Read the stored values WITHOUT a request, so the read does not write them.
 		const stored = async () =>
 			await runInDurableObject(stub, (instance: FokosDBPartitionDO, state) => ({
-				maxSizeMb: instance.fokos.policy().hashSplitConditions.maxSizeMb,
-				policyVersion: instance.fokos.routeContext().policyVersion,
+				maxSizeMb: fokosOf(instance).policy().hashSplitConditions.maxSizeMb,
+				policyVersion: fokosOf(instance).routeContext().policyVersion,
 				kv: state.storage.kv.get<{ policyVersion: number }>(FOKOS_KV_KEYS.POLICY)?.policyVersion,
 			}));
 

@@ -11,6 +11,7 @@ import { kb, makeStub, type PartitionOptions } from "../partition-do/helpers.js"
 import type { ReceivedPush } from "./push-target-host.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
+import { fokosOf } from "../fokos-of.js";
 
 /** The producer of the test exports. */
 const PRODUCER_ID = "dd".repeat(32);
@@ -56,8 +57,8 @@ async function driveUntil(
 		}
 		for (const stub of await stubs()) {
 			await runInDurableObject(stub, async (instance: FokosDBMaterializationDO) => {
-				if (instance.fokos.initialized()) {
-					await instance.fokos.runDueWork();
+				if (fokosOf(instance).initialized()) {
+					await fokosOf(instance).runDueWork();
 				}
 			});
 		}

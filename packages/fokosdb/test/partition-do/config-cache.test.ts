@@ -4,6 +4,7 @@ import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { PartitionDOConfig, PartitionDOConfigOverrides } from "../../src/server/host-config.js";
 import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
 import { kb, makeStub } from "./helpers.js";
+import { fokosOf } from "../fokos-of.js";
 
 /** The private settings hooks of one instance. The override goes on the instance, never on the prototype. */
 type ConfigHooks = { fokosConfig: () => PartitionDOConfigOverrides; config: () => PartitionDOConfig };
@@ -19,7 +20,9 @@ describe("FokosDBPartitionDO - fokosConfig", () => {
 			await runInDurableObject(stub, (instance: FokosDBPartitionDO) => {
 				const hooks = instance as unknown as ConfigHooks;
 				hooks.fokosConfig = () =>
-					instance.fokos?.initialized() ? { maxClockSkewMs: instance.fokos.policy().hashSplitConditions.maxSizeMb } : { maxClockSkewMs: 1 };
+					fokosOf(instance)?.initialized()
+						? { maxClockSkewMs: fokosOf(instance).policy().hashSplitConditions.maxSizeMb }
+						: { maxClockSkewMs: 1 };
 				return hooks.config().maxClockSkewMs;
 			});
 

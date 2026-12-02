@@ -140,7 +140,14 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
 ### 2.5 Public `fokosdb/server` Surface and Lifecycle Issues
 
 26. **Public `fokos` property, public override hooks, and test/debug RPCs on Durable Object classes** (`server/do-partition.ts`, `server/do-transaction-coordinator.ts`, `server/materialization/do-materialization.ts`).
-    `readonly fokos` and `fokosNow()` are `public` on all three Durable Object classes, and `fokosGetColoInfo()` (which also reads undocumented `env.FOKOS_SHOULD_FETCH_COLO_INFO`) is `public` on `FokosDBPartitionDO`. Test methods `status` and `promotedKeyStatus` and `debugForcePromoteKey` are public RPCs on production `FokosDBPartitionDO`, while the production operator tool `debugForceResolveTransaction` has a `debug*` prefix.
+    `readonly fokos` is `public` on all three Durable Object classes, and `fokosGetColoInfo()` (which also reads undocumented `env.FOKOS_SHOULD_FETCH_COLO_INFO`) is `public` on `FokosDBPartitionDO`. Test methods `status` and `promotedKeyStatus` and `debugForcePromoteKey` are public RPCs on production `FokosDBPartitionDO`, while the production operator tool `debugForceResolveTransaction` has a `debug*` prefix.
+    **Resolution:**
+    - `fokos` is `protected` on the three classes. Tests read it through `fokosOf()` (`test/fokos-of.ts`).
+    - `fokosGetColoInfo()` is `protected` and stays overridable. `env.FOKOS_SHOULD_FETCH_COLO_INFO` stays.
+    - `status`, `promotedKeyStatus`, and `debugForcePromoteKey` refuse with `test_rpc_disabled` unless `env.FOKOS_ENABLE_TEST_RPCS` is true. Only the vitest config sets it.
+    - `debugForceResolveTransaction` is renamed to `adminForceResolveTransaction` (no alias).
+    - Note: TypeScript `protected` is compile-time only. A `protected` method is still callable over RPC by code that holds the binding.
+    - Open (FUTURE-TODO): `debugForcePromoteKey` becomes the admin tool `adminForcePromoteKey`. Before that, it must return `queued: false, reason: "split_in_progress"` instead of `partition_over_size`, return `owner` and `reason`, and get its own response type instead of the test-view `PromotedKeyStatus`.
 
 27. **Missing override option types and leaked wire types in `fokosdb/server`** (`server/index.ts`).
     `fokosdb/server` exports internal wire types (`PartitionOps`, `PartitionRpc`, `MaterializationOps`, `ApplyLatestImagesRequest`, `ApplyLatestImagesResponse`, `LatestImage`), and omits the return types for subclass overrides (`PartitionDOConfigOverrides`, `TransactionCoordinatorDOConfigOverrides`, `MaterializationDOConfigOverrides`, `FokosRuntimeConfigOverrides`, `FokosTopologyKeeperOptions`, `ColoInfo`).

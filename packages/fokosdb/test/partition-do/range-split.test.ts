@@ -15,6 +15,7 @@ import {
 	makeTriggeredRangeRoot,
 	rangeOf,
 } from "./partition-harness.js";
+import { fokosOf } from "../fokos-of.js";
 
 describe.concurrent("FokosDBPartitionDO — range split", () => {
 	// The read-only tests walk the same settled N=4 tree, so it is built once. A test that needs
@@ -84,7 +85,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 
 		// Read the child's stored policy WITHOUT a request, so the assertion observes what the router
 		// forwarded rather than writing the threshold itself.
-		const stored = await runInDurableObject(child.stub, (instance: FokosDBPartitionDO) => instance.fokos.policy());
+		const stored = await runInDurableObject(child.stub, (instance: FokosDBPartitionDO) => fokosOf(instance).policy());
 		expect(stored.rangeSplitConditions.maxSizeMb).toBe(raisedMaxSizeMb);
 	});
 

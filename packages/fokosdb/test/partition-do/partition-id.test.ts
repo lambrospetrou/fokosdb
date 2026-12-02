@@ -6,6 +6,7 @@ import { fokosDBRoutingHashSeedResolver } from "../../src/shared/partition-conte
 import { sliceIncludesHashKey } from "../../src/sharding/repartition-slice.js";
 import { kb, makeStub } from "./helpers.js";
 import { makePartition } from "./partition-harness.js";
+import { fokosOf } from "../fokos-of.js";
 
 describe("FokosDBPartitionDO - partitionId encoding", () => {
 	it("encodes root and child partition IDs with correct byte layout and text doNames", ({ expect }) => {
@@ -31,7 +32,7 @@ describe("FokosDBPartitionDO - partitionId encoding", () => {
 		const children = await partition.splitHash();
 		const hashKey = "routing-consistency-key";
 		const owner = await runInDurableObject(partition.stub, (instance: FokosDBPartitionDO) =>
-			instance.fokos.resolveOwner({ hashKey: kb(hashKey), sortKey: kb("sk") }),
+			fokosOf(instance).resolveOwner({ hashKey: kb(hashKey), sortKey: kb("sk") }),
 		);
 		expect(owner.kind).toBe("remote");
 		const ownerName = owner.kind === "remote" ? owner.target.doName : undefined;

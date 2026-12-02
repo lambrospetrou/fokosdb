@@ -575,7 +575,7 @@ const sqlMigrations: SQLSchemaMigration[] = [
 
 export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implements CoordinatorRpc {
 	/** The sharding runtime: identity, routing, splits, and the alarm. The pool grows by hash splits. */
-	readonly fokos: FokosShardingRuntime<FokosDBPolicy, CoordinatorOps>;
+	protected readonly fokos: FokosShardingRuntime<FokosDBPolicy, CoordinatorOps>;
 	#migrations: SQLSchemaMigrations;
 	/** True after the split floor was logged. Every refused transaction runs the decision, so it logs once. */
 	#splitFloorLogged = false;

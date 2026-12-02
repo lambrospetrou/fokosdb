@@ -158,12 +158,12 @@ export type CancelOutcome = { outcome: "cancelled" };
 
 export type CancelResponse = CancelOutcome & TransactionPartitionsAnswer;
 
-export type DebugForceResolveTransactionRequest = {
+export type AdminForceResolveTransactionRequest = {
 	transactionId: TransactionId;
 	outcome: "commit" | "cancel";
 };
 
-export type DebugForceResolveTransactionResponse = (CommitOutcome | CancelOutcome) & {
+export type AdminForceResolveTransactionResponse = (CommitOutcome | CancelOutcome) & {
 	/** Pending rows of this transaction that this partition owned and resolved in this call. */
 	resolvedLocally: number;
 	/** Keys of this transaction that this partition sent to their current owners. Not the rows those owners resolved. */

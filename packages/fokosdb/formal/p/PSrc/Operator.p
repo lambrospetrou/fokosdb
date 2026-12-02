@@ -2,7 +2,7 @@ type tOperatorSetup = (coordinator: machine, partitions: seq[machine], env: mach
 event eOperatorSetup: tOperatorSetup;
 
 // An operator who reads the lock-age guard error of a partition, finds the outcome of the
-// transaction in the completion log of the coordinator, and calls debugForceResolveTransaction with
+// transaction in the completion log of the coordinator, and calls adminForceResolveTransaction with
 // that outcome on every partition. A failed call is sent again, up to three times.
 machine Operator {
   var coordinator: machine;

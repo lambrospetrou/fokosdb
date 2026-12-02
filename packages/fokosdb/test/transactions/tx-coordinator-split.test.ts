@@ -38,6 +38,7 @@ import {
 	txCalls,
 	writeOutcome,
 } from "./tx-helpers.js";
+import { fokosOf } from "../fokos-of.js";
 
 const SPLIT_TIMEOUT_MS = 15_000;
 const FLOOR_MESSAGE = "fokos/tc: over the split threshold, but a split cannot make this coordinator smaller";
@@ -61,7 +62,7 @@ function insertCommittedToken(db: FokosDB, instance: FokosDBTransactionCoordinat
 	state.storage.sql.exec(
 		`INSERT INTO tc_state (routing_hash, transaction_id, idempotency_token, state, transaction_ts, created_at, completed_at, results_json, operations_hash, image_cap_bytes, participant_groups_json)
 		 VALUES (?, ?, ?, 'COMMITTED', 1, ?, ?, '[]', '0000000000000000', 0, ?)`,
-		instance.fokos.routingHashForKey(tokenKey(token).hashKey),
+		fokosOf(instance).routingHashForKey(tokenKey(token).hashKey),
 		`tx-${crypto.randomUUID()}`,
 		token,
 		Date.now(),
@@ -81,8 +82,8 @@ async function queueCoordinatorSplit(db: FokosDB, coordinator: FokosDBRouteConte
 			insertCommittedToken(db, instance, state, `tc-split-filler-${crypto.randomUUID()}`);
 			const size = vi.spyOn(state.storage.sql, "databaseSize", "get").mockReturnValue(Number.MAX_SAFE_INTEGER);
 			try {
-				instance.fokos.requestSplitEvaluation();
-				await vi.waitFor(() => expect(instance.fokos.lifecycle().activeRepartition).not.toBeNull(), { timeout: 5_000, interval: 10 });
+				fokosOf(instance).requestSplitEvaluation();
+				await vi.waitFor(() => expect(fokosOf(instance).lifecycle().activeRepartition).not.toBeNull(), { timeout: 5_000, interval: 10 });
 			} finally {
 				size.mockRestore();
 			}
@@ -102,7 +103,7 @@ function inInterval(routingHash: RoutingHash, interval: FokosStorageInterval): b
 async function roleOf(coordinator: FokosDBRouteContext): Promise<string> {
 	return await runInDurableObject(
 		coordinatorStub(coordinator.doName),
-		(instance: FokosDBTransactionCoordinatorDO) => instance.fokos.lifecycle().role,
+		(instance: FokosDBTransactionCoordinatorDO) => fokosOf(instance).lifecycle().role,
 	);
 }
 
@@ -116,13 +117,13 @@ async function awaitSplitSettled(coordinator: FokosDBRouteContext, token: string
 	await vi.waitFor(
 		async () => {
 			const { children, settled } = await runInDurableObject(stub, (instance: FokosDBTransactionCoordinatorDO) => {
-				const lifecycle = instance.fokos.lifecycle();
-				const resolved = instance.fokos.resolveOwner(tokenKey(token));
+				const lifecycle = fokosOf(instance).lifecycle();
+				const resolved = fokosOf(instance).resolveOwner(tokenKey(token));
 				if (resolved.kind === "remote") {
 					owner = resolved.target;
 				}
 				return {
-					children: instance.fokos.children(),
+					children: fokosOf(instance).children(),
 					settled: lifecycle.role === "router" && lifecycle.activeRepartition === null,
 				};
 			});
@@ -130,7 +131,7 @@ async function awaitSplitSettled(coordinator: FokosDBRouteContext, token: string
 			for (const child of children) {
 				const importState = await runInDurableObject(
 					coordinatorStub(child.ref.doName),
-					(instance: FokosDBTransactionCoordinatorDO) => instance.fokos.lifecycle().import?.state,
+					(instance: FokosDBTransactionCoordinatorDO) => fokosOf(instance).lifecycle().import?.state,
 				);
 				expect(importState).toBe("active");
 			}
@@ -191,7 +192,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 				read(
 					cursor,
 					(key) => {
-						reads.push(inInterval(instance.fokos.routingHashForKey(key.hashKey), interval));
+						reads.push(inInterval(fokosOf(instance).routingHashForKey(key.hashKey), interval));
 						return belongsToTarget(key);
 					},
 					budget,
@@ -203,7 +204,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 		await awaitSplitSettled(root, token);
 
 		const children = await runInDurableObject(coordinatorStub(root.doName), (instance: FokosDBTransactionCoordinatorDO) =>
-			instance.fokos.children(),
+			fokosOf(instance).children(),
 		);
 		const held: string[][] = [];
 		for (const child of children) {
@@ -211,10 +212,10 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 				await runInDurableObject(
 					coordinatorStub(child.ref.doName),
 					(instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) => {
-						const interval = instance.fokos.storageInterval();
+						const interval = fokosOf(instance).storageInterval();
 						const rows = state.storage.sql.exec<{ idempotency_token: string }>(`SELECT idempotency_token FROM tc_state`).toArray();
 						const outside = rows.filter(
-							(row) => !inInterval(instance.fokos.routingHashForKey(tokenKey(row.idempotency_token).hashKey), interval),
+							(row) => !inInterval(fokosOf(instance).routingHashForKey(tokenKey(row.idempotency_token).hashKey), interval),
 						);
 						expect(outside).toEqual([]);
 						return rows.map((row) => row.idempotency_token);
@@ -284,7 +285,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 			state.storage.sql.exec(
 				`INSERT INTO tc_state (routing_hash, transaction_id, idempotency_token, state, transaction_ts, created_at, next_recovery_at, results_json, operations_hash, image_cap_bytes, participant_groups_json)
 				 VALUES (?, ?, ?, 'CANCELLING', 1, ?, ?, '[]', '0000000000000000', 0, ?)`,
-				instance.fokos.routingHashForKey(tokenKey(token).hashKey),
+				fokosOf(instance).routingHashForKey(tokenKey(token).hashKey),
 				transactionId,
 				token,
 				Date.now() - 60_000,
@@ -333,7 +334,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 				),
 			);
 		await runInDurableObject(coordinatorStub(root.doName), (instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) => {
-			const routingHash = instance.fokos.routingHashForKey(tokenKey(token).hashKey);
+			const routingHash = fokosOf(instance).routingHashForKey(tokenKey(token).hashKey);
 			const now = Date.now();
 			// The next recovery is far away, so no drive changes the transaction during the test.
 			state.storage.sql.exec(
@@ -452,14 +453,14 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 			const size = vi.spyOn(state.storage.sql, "databaseSize", "get").mockReturnValue(Number.MAX_SAFE_INTEGER);
 			try {
 				await expect(
-					instance.initiateWrite(instance.fokos.routeContext(), {
+					instance.initiateWrite(fokosOf(instance).routeContext(), {
 						clientRequestToken: token,
 						table: createTableConfig(db.options()),
 						items: [],
 						executionMode: "standard",
 					}),
 				).rejects.toThrow(fokosErrorWith("coordinator_over_size"));
-				await vi.waitFor(() => expect(instance.fokos.lifecycle().activeRepartition).not.toBeNull(), { timeout: 5_000, interval: 10 });
+				await vi.waitFor(() => expect(fokosOf(instance).lifecycle().activeRepartition).not.toBeNull(), { timeout: 5_000, interval: 10 });
 			} finally {
 				size.mockRestore();
 			}
@@ -491,7 +492,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 						// Each refusal runs the decision before it throws.
 						for (const attempt of [1, 2]) {
 							await expect(
-								instance.initiateWrite(instance.fokos.routeContext(), {
+								instance.initiateWrite(fokosOf(instance).routeContext(), {
 									clientRequestToken: `${token}-refused-${attempt}`,
 									table: createTableConfig(db.options()),
 									items: [],
@@ -503,14 +504,14 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 
 						// A decision under the cap clears the flag, so the next decision at the floor logs again.
 						size.mockReturnValue(0);
-						instance.fokos.requestSplitEvaluation();
+						fokosOf(instance).requestSplitEvaluation();
 						size.mockReturnValue(Number.MAX_SAFE_INTEGER);
-						instance.fokos.requestSplitEvaluation();
+						fokosOf(instance).requestSplitEvaluation();
 						expect(floorLogs()).toHaveLength(2);
 					} finally {
 						size.mockRestore();
 					}
-					expect(instance.fokos.lifecycle()).toMatchObject({ role: "owner", activeRepartition: null });
+					expect(fokosOf(instance).lifecycle()).toMatchObject({ role: "owner", activeRepartition: null });
 				},
 			);
 		} finally {
@@ -538,7 +539,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 			// runInDurableObject keeps the caught rejection inside the DO's execution context, so it does not
 			// leak as an unhandled rejection at the worker level.
 			await runInDurableObject(child, async (instance: FokosDBTransactionCoordinatorDO) => {
-				const childCtx = instance.fokos.routeContext();
+				const childCtx = fokosOf(instance).routeContext();
 				await expect(
 					instance.initiateWrite(childCtx, {
 						clientRequestToken: token,

@@ -15,8 +15,8 @@ import type {
 	CancelResponse,
 	CommitRequest,
 	CommitResponse,
-	DebugForceResolveTransactionRequest,
-	DebugForceResolveTransactionResponse,
+	AdminForceResolveTransactionRequest,
+	AdminForceResolveTransactionResponse,
 	IndexedReadItemEncoded,
 	ParticipantOperationResultEncoded,
 	PrepareRequest,
@@ -117,8 +117,10 @@ import {
 	FokosInternalError,
 	FokosRoutingError,
 	FokosUnavailableError,
+	FokosValidationError,
 	newErrorId,
 	UNAVAILABLE_CODES,
+	VALIDATION_CODES,
 } from "../shared/errors.js";
 import { CONDITION_CHECK_CODES } from "../shared/errors-operations.js";
 import type { ConditionEvaluationResult } from "../shared/expression/runtime.js";
@@ -409,11 +411,12 @@ export type PartitionOps = {
 	txReadForTransaction: { req: ReadForTransactionRequest; res: ReadForTransactionResponse };
 	txReadSnapshot: { req: ReadSnapshotRequest; res: ReadSnapshotResponse };
 	txExecuteSingleShot: { req: SingleShotRequest; res: SingleShotResponse };
-	debugForceResolveTransaction: { req: DebugForceResolveTransactionRequest; res: DebugForceResolveTransactionResponse };
+	adminForceResolveTransaction: { req: AdminForceResolveTransactionRequest; res: AdminForceResolveTransactionResponse };
+	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
 	debugForcePromoteKey: { req: DebugForcePromoteKeyRequest; res: DebugForcePromoteKeyResponse };
-	/** INTERNAL ONLY FOR TESTING. */
+	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
 	status: { req: null; res: PartitionStatusView };
-	/** INTERNAL ONLY FOR TESTING. The promotion status this partition holds for one hash key. */
+	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. The promotion status this partition holds for one hash key. */
 	promotedKeyStatus: { req: { hashKey: KeyBytes }; res: PromotedKeyStatus | null };
 };
 
@@ -446,7 +449,7 @@ const rowKeyOf = (row: { hk: KeyBytes; sk: KeyBytes }) => ({ hashKey: row.hk, so
 
 export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	/** The sharding runtime: identity, routing, repartitions, and the alarm. Every public method is one `dispatch`. */
-	readonly fokos: FokosShardingRuntime<FokosDBPolicy, PartitionOps>;
+	protected readonly fokos: FokosShardingRuntime<FokosDBPolicy, PartitionOps>;
 	/** The id of this instance as a string. The id never changes, so it is made one time. */
 	readonly #actorId: string;
 	#store: PartitionStore;
@@ -643,10 +646,12 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	async txExecuteSingleShot(ctx: FokosDBRouteContext, req: SingleShotRequest) {
 		return await this.#api("txExecuteSingleShot", ctx, req);
 	}
-	async debugForceResolveTransaction(ctx: FokosDBRouteContext, req: DebugForceResolveTransactionRequest) {
-		return await this.#api("debugForceResolveTransaction", ctx, req);
+	async adminForceResolveTransaction(ctx: FokosDBRouteContext, req: AdminForceResolveTransactionRequest) {
+		return await this.#api("adminForceResolveTransaction", ctx, req);
 	}
 	/**
+	 * INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true.
+	 *
 	 * Promotes `hashKey` to its own range structure now, instead of waiting for the key to grow past
 	 * `hashSplitConditions.maxSizeMb * promotionFraction`. It only queues the work: the same
 	 * background pass performs the cutover, the migration and the acknowledgement. Idempotent: a key
@@ -655,11 +660,11 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	async debugForcePromoteKey(ctx: FokosDBRouteContext, req: DebugForcePromoteKeyRequest) {
 		return await this.#api("debugForcePromoteKey", ctx, req);
 	}
-	/** INTERNAL ONLY FOR TESTING. */
+	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
 	async status(ctx: FokosDBRouteContext) {
 		return await this.#api("status", ctx, null);
 	}
-	/** INTERNAL ONLY FOR TESTING. */
+	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
 	async promotedKeyStatus(ctx: FokosDBRouteContext, req: { hashKey: KeyBytes }) {
 		return await this.#api("promotedKeyStatus", ctx, req);
 	}
@@ -866,9 +871,22 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 
 	/**
+	 * Refuses a test-only RPC unless `env.FOKOS_ENABLE_TEST_RPCS` is true. The variable is for test
+	 * deploys only, so a production deploy never serves these RPCs.
+	 */
+	#requireTestRpcs(operation: string): void {
+		if ((this.env as { FOKOS_ENABLE_TEST_RPCS?: unknown }).FOKOS_ENABLE_TEST_RPCS !== true) {
+			throw new FokosValidationError(VALIDATION_CODES.test_rpc_disabled, {
+				message: `${operation} is a test-only RPC, and env.FOKOS_ENABLE_TEST_RPCS is not true`,
+				attributes: { operation },
+			});
+		}
+	}
+
+	/**
 	 * Overrideable method to get the location info.
 	 */
-	async fokosGetColoInfo(): Promise<ColoInfo> {
+	protected async fokosGetColoInfo(): Promise<ColoInfo> {
 		if (this.env.FOKOS_SHOULD_FETCH_COLO_INFO) {
 			return await getColoInfo();
 		}
@@ -1176,7 +1194,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			// Re-enters `dispatch`, so the commit or cancel of each key applies on its current owner. A
 			// row of a key that moved is a copy: its key sends the outcome to the new owner, and the
 			// routed operation writes here only for a key that this partition owns.
-			debugForceResolveTransaction: {
+			adminForceResolveTransaction: {
 				execution: { kind: "local" },
 				whileMigrating: "throw",
 				local: async (req) => {
@@ -1226,6 +1244,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: { kind: "local" },
 				whileMigrating: "throw",
 				local: async (req) => {
+					this.#requireTestRpcs("debugForcePromoteKey");
 					const result = await this.fokos.requestPromotion(req.hashKey);
 					if (result.queued) {
 						return { queued: true, status: promotedKeyStatusOf(result.state) };
@@ -1240,13 +1259,17 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			},
 			status: {
 				execution: { kind: "local" },
-				local: async () => await this.statusView(),
+				local: async () => {
+					this.#requireTestRpcs("status");
+					return await this.statusView();
+				},
 				// A read-only test view stays available behind the destroy fence.
 				whileDestroying: "allow",
 			},
 			promotedKeyStatus: {
 				execution: { kind: "local" },
 				local: async (req) => {
+					this.#requireTestRpcs("promotedKeyStatus");
 					const state = this.fokos.promotionState(req.hashKey);
 					return state === undefined ? null : promotedKeyStatusOf(state);
 				},

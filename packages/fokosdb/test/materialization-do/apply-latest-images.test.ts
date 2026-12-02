@@ -15,6 +15,7 @@ import { MaterializationStore } from "../../src/server/materialization/materiali
 import type { MaterializationDOConfig, MaterializationDOConfigOverrides } from "../../src/server/host-config.js";
 import { kb } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import { fokosOf } from "../fokos-of.js";
 
 type StoredImage = {
 	revision: number;
@@ -281,7 +282,7 @@ describe("FokosDBMaterializationDO — fokosConfig", () => {
 					fokosConfig: () => MaterializationDOConfigOverrides;
 					config: () => MaterializationDOConfig;
 				};
-				hooks.fokosConfig = () => ({ promotionFraction: instance.fokos?.initialized() ? 0.25 : 0.75 });
+				hooks.fokosConfig = () => ({ promotionFraction: fokosOf(instance)?.initialized() ? 0.25 : 0.75 });
 				return hooks.config().promotionFraction;
 			});
 

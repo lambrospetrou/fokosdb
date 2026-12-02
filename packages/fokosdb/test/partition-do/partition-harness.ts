@@ -36,6 +36,7 @@ import {
 	openedRpc,
 } from "./helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import { fokosOf } from "../fokos-of.js";
 
 type PartitionWriter = {
 	apiPutItem(ctx: FokosDBRouteContext, req: PutItemRpcRequest): Promise<{ meta: { partitions: [{ databaseSize: number }] } }>;
@@ -215,9 +216,9 @@ export class TestPartition {
 	async runDueWork(): Promise<DrivePass> {
 		return await runInDurableObject(this.stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
 			const snapshot = () =>
-				JSON.stringify({ lifecycle: instance.fokos.lifecycle(), jobs: state.storage.kv.get(FOKOS_KV_KEYS.JOBS) ?? null });
+				JSON.stringify({ lifecycle: fokosOf(instance).lifecycle(), jobs: state.storage.kv.get(FOKOS_KV_KEYS.JOBS) ?? null });
 			const before = snapshot();
-			await instance.fokos.runDueWork();
+			await fokosOf(instance).runDueWork();
 			const after = snapshot();
 			return { doName: this.doName, changed: after !== before, alarmAt: await state.storage.getAlarm(), snapshot: after };
 		});
@@ -616,7 +617,7 @@ async function migrationProbe(child: TestPartition): Promise<string> {
 		const migration = (await child.status()).migrationStatus ?? "none";
 		const inner = await runInDurableObject(child.stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
 			const alarmAt = await state.storage.getAlarm();
-			return { import: instance.fokos.lifecycle().import, alarmInMs: alarmAt === null ? null : alarmAt - Date.now() };
+			return { import: fokosOf(instance).lifecycle().import, alarmInMs: alarmAt === null ? null : alarmAt - Date.now() };
 		});
 		return `${child.doName}: migration=${migration} import=${JSON.stringify(inner.import)} alarmInMs=${inner.alarmInMs}`;
 	};

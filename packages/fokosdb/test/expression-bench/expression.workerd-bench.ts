@@ -31,6 +31,7 @@ import {
 	prepareCase,
 	treeBytes,
 } from "./expression-cases.js";
+import { fokosOf } from "../fokos-of.js";
 
 const MIN_BATCH_MS = 100;
 const SAMPLES = 5;
@@ -77,7 +78,7 @@ it("expression compile and SQLite statements in a FokosDBPartitionDO", async () 
 			expect(put.value.outcome).toBe("ok");
 		}
 		const sql = state.storage.sql;
-		const routingHash = instance.fokos.routingHashForKey(BENCH_HASH_KEY);
+		const routingHash = fokosOf(instance).routingHashForKey(BENCH_HASH_KEY);
 		return CASES.map((c) => {
 			const { sql: statement, params, bindingCount } = prepareCase(c, undefined, routingHash);
 			const resultRows = sql.exec(statement, ...params).toArray();
