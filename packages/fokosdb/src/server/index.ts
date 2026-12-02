@@ -5,7 +5,18 @@
  * find the classes its bindings name.
  */
 export { FokosDBPartitionDO } from "./do-partition.js";
-export type { PartitionOps, PartitionRpc } from "./do-partition.js";
+/** The return types of the `fokosConfig()` hook of each Durable Object class. */
+export type {
+	MaterializationDOConfigOverrides,
+	PartitionDOConfigOverrides,
+	TransactionCoordinatorDOConfigOverrides,
+} from "./host-config.js";
+/** The return type of the `fokosRuntimeConfig()` hook of each Durable Object class. */
+export type { FokosRuntimeConfigOverrides } from "../sharding/runtime-config.js";
+/** The options that the `keeperOptions()` hook of `FokosDBAutoAdminDO` returns a part of. */
+export type { FokosTopologyKeeperOptions } from "../sharding/topology-keeper.js";
+/** The return type of the `fokosGetColoInfo()` hook of `FokosDBPartitionDO`. */
+export type { ColoInfo } from "../shared/cf-utils.js";
 /** The clock, the timers, and the random values that a Durable Object class reads through `fokosPlatform`. */
 export { systemPlatform } from "../shared/platform.js";
 export type { FokosPlatform, FokosTimer } from "../shared/platform.js";
@@ -14,12 +25,8 @@ export { FokosDBTransactionCoordinatorDO } from "./do-transaction-coordinator.js
 
 export { FokosDBMaterializationDO } from "./materialization/do-materialization.js";
 export type {
-	ApplyLatestImagesRequest,
-	ApplyLatestImagesResponse,
 	FokosTargetDefinition,
 	GsiTargetDefinition,
-	LatestImage,
-	MaterializationOps,
 	PushSinkTargetDefinition,
 	PushTargetBatch,
 	PushTargetItem,
