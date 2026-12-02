@@ -160,7 +160,11 @@ describe("FokosDBPartitionDO - splitting", () => {
 		await callFokosRpc(childStub, "init", {
 			repartitionId: "r1",
 			source: refOf(parentCtx),
-			target: { ...childCtx, policy: { ...childCtx.policy, hashSplitConditions: { maxSizeMb: 25 } } },
+			target: {
+				...childCtx,
+				policyVersion: childCtx.policyVersion + 1,
+				policy: { ...childCtx.policy, hashSplitConditions: { maxSizeMb: 25 } },
+			},
 			slice,
 		});
 

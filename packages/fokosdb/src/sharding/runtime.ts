@@ -365,6 +365,8 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * a local run checks that the count did not change after its plan (`#assertEpoch`).
 	 */
 	#ownershipEpoch = 0;
+	/** The stored `policyVersion` of the last policy conflict warning, so the warning occurs once for each version. */
+	#policyConflictWarnedVersion?: number;
 
 	constructor(opts: FokosRuntimeConstructorOptions<TPolicy, Ops>) {
 		this.#ctx = opts.ctx;
@@ -2012,8 +2014,8 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	// ═══ identity ═══════════════════════════════════════════════════════════
 
 	/**
-	 * Validates the route context of a request against the stored identity, and stores a changed
-	 * policy with the same or a higher `policyVersion`. A root hash partition without an identity takes it from its first request. Every other
+	 * Validates the route context of a request against the stored identity, and stores the policy of a
+	 * request with a higher `policyVersion`. A root hash partition without an identity takes it from its first request. Every other
 	 * partition is created by the `init` action only. Synchronous: the `prepareDestroy` and `init` actions call
 	 * it inside the transaction that writes the fence, or the import record.
 	 *
@@ -2053,16 +2055,40 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (routeCtx.policyVersion < stored.policyVersion) {
 			return NO_COMMIT;
 		}
-		if (
-			routeCtx.policyVersion === stored.policyVersion &&
-			structurallyEqual(stored.rangeConfig, routeCtx.rangeConfig) &&
-			structurallyEqual(stored.policy, routeCtx.policy)
-		) {
+		// An equal version never replaces the stored values. Peers send their stored values with the
+		// same version, so a replacement here would let two senders change the values on each request.
+		if (routeCtx.policyVersion === stored.policyVersion) {
+			this.#warnPolicyConflict(routeCtx, stored);
 			return NO_COMMIT;
 		}
 		const next = storedPolicyOf(routeCtx);
 		this.#store.transactionSync(() => this.#store.putPolicy(next));
 		return () => this.#setIdentity(identity, next);
+	}
+
+	/**
+	 * Logs a warning once for each stored version when a request has the stored version and other values.
+	 * The request runs with the stored values, so a change of the options without a higher version has no effect.
+	 */
+	#warnPolicyConflict(routeCtx: FokosRouteContext<TPolicy>, stored: FokosStoredPolicy<TPolicy>): void {
+		if (this.#policyConflictWarnedVersion === stored.policyVersion) {
+			return;
+		}
+		// No allocation before the log: every request with the stored version runs these compares.
+		if (structurallyEqual(stored.rangeConfig, routeCtx.rangeConfig) && structurallyEqual(stored.policy, routeCtx.policy)) {
+			return;
+		}
+		this.#policyConflictWarnedVersion = stored.policyVersion;
+		console.warn({
+			...this.#logParams(),
+			message:
+				"fokos/runtime: a request has the stored policyVersion and other options. The partition keeps the stored options. Increase policyVersion to change them.",
+			policyVersion: stored.policyVersion,
+			storedRangeConfig: stored.rangeConfig,
+			requestRangeConfig: routeCtx.rangeConfig,
+			storedPolicy: stored.policy,
+			requestPolicy: routeCtx.policy,
+		});
 	}
 
 	/**

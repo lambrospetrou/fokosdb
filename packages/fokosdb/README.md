@@ -111,12 +111,12 @@ Each partition and coordinator stores `rangeSplitN`, `hashSplitConditions`, `ran
 (default `0`) orders these changes:
 
 - A request with a higher `policyVersion` replaces the stored options.
-- A request with a lower `policyVersion` does not change them.
-- A request with an equal `policyVersion` replaces them when they are different. The last request wins.
+- A request with an equal or a lower `policyVersion` does not change them. The request runs with the
+  stored options.
 
-During a gradual deploy, two Worker versions can send requests at the same time. If they send
-different options with the same version, each partition replaces its options each time the version
-changes. To prevent this, increase `policyVersion` each time you change these options:
+Thus you must increase `policyVersion` each time you change these options. If you change them and
+keep the same version, the partitions and coordinators that have stored options keep them, and log
+the warning `a request has the stored policyVersion and other options`:
 
 ```ts
 const db = new FokosDB({

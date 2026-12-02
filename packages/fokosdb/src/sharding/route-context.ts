@@ -76,9 +76,9 @@ export type FokosRouteContext<TPolicy> = {
 	policy: TPolicy;
 	/**
 	 * The version of `rangeConfig` and `policy`, a non-negative integer. A partition stores the request
-	 * values when this version is higher than the stored one, and ignores them when it is lower. With an
-	 * equal version, the last writer wins. So two Worker versions that send different values during a
-	 * deploy do not replace the stored values on each request, if the newer one sends a higher version.
+	 * values when this version is higher than the stored one, and ignores them when it is equal or lower.
+	 * So two senders with the same version and different values do not replace the stored values on each
+	 * request. A change of the values needs a higher version.
 	 */
 	policyVersion: number;
 };

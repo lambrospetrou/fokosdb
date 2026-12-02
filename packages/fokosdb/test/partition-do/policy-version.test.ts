@@ -1,5 +1,5 @@
 import { runInDurableObject } from "cloudflare:test";
-import { describe, it } from "vitest";
+import { describe, it, vi } from "vitest";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
 import { FOKOS_KV_KEYS } from "../../src/sharding/sharding-store.js";
@@ -12,7 +12,7 @@ function withPolicy(ctx: FokosDBRouteContext, policyVersion: number, maxSizeMb: 
 }
 
 describe("FokosDBPartitionDO - policy version", () => {
-	it("stores a higher version, ignores a lower one, and lets the last writer win at an equal version", async ({ expect }) => {
+	it("stores a higher version, and ignores an equal or a lower one", async ({ expect }) => {
 		const { ctx, stub, rpc } = makeStub({ policyVersion: 1, hashSplitConditions: { maxSizeMb: 100 } });
 		const put = async (c: FokosDBRouteContext) =>
 			await rpc.apiPutItem(c, { hashKey: kb("hk"), sortKey: kb("sk"), data: "v", kind: "text" });
@@ -31,11 +31,55 @@ describe("FokosDBPartitionDO - policy version", () => {
 		await put(withPolicy(ctx, 0, 50));
 		expect(await stored()).toEqual({ maxSizeMb: 100, policyVersion: 1, kv: 1 });
 
+		// The same version with other values. A peer forwards its stored values with this version.
 		await put(withPolicy(ctx, 1, 70));
-		expect(await stored()).toEqual({ maxSizeMb: 70, policyVersion: 1, kv: 1 });
+		expect(await stored()).toEqual({ maxSizeMb: 100, policyVersion: 1, kv: 1 });
 
 		await put(withPolicy(ctx, 2, 30));
 		expect(await stored()).toEqual({ maxSizeMb: 30, policyVersion: 2, kv: 2 });
+	});
+
+	it("logs a warning once for each stored version when an equal version has other values", async ({ expect }) => {
+		const { ctx, rpc } = makeStub({ policyVersion: 1, hashSplitConditions: { maxSizeMb: 100 } });
+		const put = async (c: FokosDBRouteContext) =>
+			await rpc.apiPutItem(c, { hashKey: kb("hk"), sortKey: kb("sk"), data: "v", kind: "text" });
+		await put(ctx);
+
+		const lines: Record<string, unknown>[] = [];
+		const warn = vi.spyOn(console, "warn").mockImplementation((line: unknown) => void lines.push(line as Record<string, unknown>));
+		try {
+			const conflicts = () => lines.filter((l) => String(l.message).includes("has the stored policyVersion and other options"));
+			// Equal values: no warning.
+			await put(ctx);
+			expect(conflicts()).toHaveLength(0);
+
+			const conflicting = withPolicy(ctx, 1, 70);
+			await put(conflicting);
+			await put(withPolicy(ctx, 1, 50));
+			expect(conflicts()).toEqual([
+				expect.objectContaining({
+					policyVersion: 1,
+					storedRangeConfig: ctx.rangeConfig,
+					requestRangeConfig: conflicting.rangeConfig,
+					storedPolicy: ctx.policy,
+					requestPolicy: conflicting.policy,
+				}),
+			]);
+
+			// A higher version replaces the values, and a conflict at that version logs again.
+			await put(withPolicy(ctx, 2, 30));
+			await put(withPolicy(ctx, 2, 40));
+			expect(conflicts()).toEqual([
+				expect.objectContaining({ policyVersion: 1 }),
+				expect.objectContaining({
+					policyVersion: 2,
+					storedPolicy: expect.objectContaining({ hashSplitConditions: { maxSizeMb: 30 } }),
+					requestPolicy: expect.objectContaining({ hashSplitConditions: { maxSizeMb: 40 } }),
+				}),
+			]);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it("rejects a request with a policy version that is not a non-negative integer", async ({ expect }) => {

@@ -71,9 +71,10 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 		const splitTimeMaxSizeMb = child.ctx.policy.rangeSplitConditions.maxSizeMb!;
 		const raisedMaxSizeMb = splitTimeMaxSizeMb * 4;
 
-		// An operator raises the range split threshold; the new value travels with every request.
+		// An operator raises the range split threshold with a higher policy version; the new value travels with every request.
 		const updatedCtx: FokosDBRouteContext = {
 			...root.ctx,
+			policyVersion: root.ctx.policyVersion + 1,
 			policy: { ...root.ctx.policy, rangeSplitConditions: { ...root.ctx.policy.rangeSplitConditions, maxSizeMb: raisedMaxSizeMb } },
 		};
 		const ownedSk = [...sks].sort()[0];
