@@ -15,6 +15,7 @@ import { collidingHashKeys } from "../hash-digits.js";
 import { kb, makeStub } from "./helpers.js";
 import { drainUntil, makePartition, TestPartition } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import { fokosOf } from "../fokos-of.js";
 
 /** A query of every row of `hashKey`, with every budget wide open. */
 const queryAll = (hashKey: KeyBytes): QueryItemsRpcRequest => ({
@@ -35,8 +36,8 @@ type Intervals = { scope: FokosStorageInterval; owned: FokosStorageInterval | nu
 
 async function intervalsOf(partition: TestPartition): Promise<Intervals> {
 	return await runInDurableObject(partition.stub, (instance: FokosDBPartitionDO) => ({
-		scope: instance.fokos.storageInterval(),
-		owned: instance.fokos.ownedStorageInterval(),
+		scope: fokosOf(instance).storageInterval(),
+		owned: fokosOf(instance).ownedStorageInterval(),
 	}));
 }
 

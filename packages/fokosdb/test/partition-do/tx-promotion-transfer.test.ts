@@ -28,6 +28,7 @@ import {
 	type TestPartition,
 } from "./partition-harness.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
+import { fokosOf } from "../fokos-of.js";
 
 const LOCK_AGE_GUARD_LOG = "fokos/partition: lock-age guard: over-age lock with not_found";
 const REPAIR_FAILED_LOG = "fokos/partition: forced resolution failed";
@@ -220,7 +221,7 @@ describe("FokosDBPartitionDO — emergency repair on a promotion source", () => 
 
 		// The range root of the moved key is not initialized, so the forwarded key fails the call. The
 		// local part ran first: the operator repeats the call once the target is ready.
-		await expect(rpc.debugForceResolveTransaction(ctx, { transactionId, outcome: "commit" })).rejects.toThrow(/partition_fanout_failed/);
+		await expect(rpc.adminForceResolveTransaction(ctx, { transactionId, outcome: "commit" })).rejects.toThrow(/partition_fanout_failed/);
 
 		expect(await lockKeys(stub, transactionId)).toEqual(["alice/sk"]);
 		await runInDurableObject(stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
@@ -244,13 +245,13 @@ describe("FokosDBPartitionDO — emergency repair on a promotion source", () => 
 		});
 		const logged = vi.spyOn(console, "info").mockImplementation(() => {});
 
-		await expect(rpc.debugForceResolveTransaction(ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
+		await expect(rpc.adminForceResolveTransaction(ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
 			outcome: "cancelled",
 			resolvedLocally: 1,
 			forwarded: 0,
 		});
 		// A repeat of the call finds nothing of the transaction and writes no row.
-		await expect(rpc.debugForceResolveTransaction(ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
+		await expect(rpc.adminForceResolveTransaction(ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
 			outcome: "cancelled",
 			resolvedLocally: 0,
 			forwarded: 0,
@@ -291,7 +292,7 @@ describe("FokosDBPartitionDO — stale recovery on a promotion source", () => {
 		await runInDurableObject(stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
 			vi.spyOn(instance as ControlledPartitionDO, "testNow").mockReturnValue(now);
 			const store = insertLock(state, transactionId, { hashKey: "alice", createdAt: now - IDEMPOTENCY_WINDOW_MS - 1, coordinatorDoName });
-			const dispatch = vi.spyOn(instance.fokos, "dispatch");
+			const dispatch = vi.spyOn(fokosOf(instance), "dispatch");
 
 			// The promotion of the key cuts over while the coordinator holds its answer.
 			const pass = instance.alarm({ isRetry: false, retryCount: 0, scheduledTime: now });
@@ -386,7 +387,7 @@ async function guardsOf(partition: TestPartition, transactionId: string): Promis
 }
 
 async function forceCommit(partition: TestPartition, transactionId: string) {
-	return await partition.rpc.debugForceResolveTransaction(partition.ctx, { transactionId, outcome: "commit" });
+	return await partition.rpc.adminForceResolveTransaction(partition.ctx, { transactionId, outcome: "commit" });
 }
 
 describe("FokosDBPartitionDO — the locks of a key that a real promotion moves", () => {
@@ -547,7 +548,7 @@ describe("FokosDBPartitionDO — the locks on a hash split router", () => {
 
 			// The router sends each row to its child and changes no row of its own. The second child
 			// imports, so the call fails.
-			await expect(partition.rpc.debugForceResolveTransaction(partition.ctx, { transactionId, outcome: "cancel" })).rejects.toThrow(
+			await expect(partition.rpc.adminForceResolveTransaction(partition.ctx, { transactionId, outcome: "cancel" })).rejects.toThrow(
 				/partition_fanout_failed/,
 			);
 			expect(consoleError.withMessage(REPAIR_FAILED_LOG)).toEqual([
@@ -563,12 +564,12 @@ describe("FokosDBPartitionDO — the locks on a hash split router", () => {
 		// The cleanup deletes the copies of the router. The second child keeps its lock.
 		await awaitNoCopies(partition, transactionId);
 		expect(await lockKeys(secondChild.stub, transactionId)).toEqual([`${second}/sk`]);
-		await expect(partition.rpc.debugForceResolveTransaction(partition.ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
+		await expect(partition.rpc.adminForceResolveTransaction(partition.ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
 			outcome: "cancelled",
 			resolvedLocally: 0,
 			forwarded: 0,
 		});
-		await expect(secondChild.rpc.debugForceResolveTransaction(secondChild.ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
+		await expect(secondChild.rpc.adminForceResolveTransaction(secondChild.ctx, { transactionId, outcome: "cancel" })).resolves.toEqual({
 			outcome: "cancelled",
 			resolvedLocally: 1,
 			forwarded: 0,

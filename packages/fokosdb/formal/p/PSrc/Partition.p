@@ -395,7 +395,7 @@ machine Partition {
       PartSettled(resp.reqId, resp.partition, false);
     }
 
-    // debugForceResolveTransaction: sends every row of the transaction through dispatch. This
+    // adminForceResolveTransaction: sends every row of the transaction through dispatch. This
     // partition owns each row, so the commit or the cancel applies here. No test case repairs a
     // lock after a split, so the model has no repair on a router.
     on eForceResolve do (req: tForceResolveReq) {
@@ -403,7 +403,7 @@ machine Partition {
       if (Migrating(req.caller)) {
         return;
       }
-      assert !IsRouter(), "the model has no debugForceResolveTransaction on a router";
+      assert !IsRouter(), "the model has no adminForceResolveTransaction on a router";
       rows = RowsOf(req.tx);
       if (req.commit) {
         CommitLocal(req.tx, rows);

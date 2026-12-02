@@ -42,7 +42,7 @@ import {
  * outlive the code that wrote it, so this refuses a version it does not know and a reference without
  * a field that a call to the coordinator uses. A reference it cannot read throws
  * `unexpected_transaction_state`: nothing can reach the coordinator of that lock, so the lock stays
- * until an operator resolves it with `debugForceResolveTransaction`.
+ * until an operator resolves it with `adminForceResolveTransaction`.
  */
 export function parseCoordinatorRef(json: string, transactionId: string): CoordinatorRef {
 	const invalid = (detail: string, attributes: Record<string, unknown> = {}) =>

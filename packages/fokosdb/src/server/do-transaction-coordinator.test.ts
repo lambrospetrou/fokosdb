@@ -51,6 +51,7 @@ import {
 	type FokosDBRouteContext,
 	type FokosDBTableConfig,
 } from "../shared/partition-context.js";
+import { fokosOf } from "../../test/fokos-of.js";
 
 const kb = (s: string) => KeyCodec.encode(s);
 const ABSENT_SK = KeyCodec.encodeOptional(undefined);
@@ -2272,7 +2273,7 @@ describe("FokosDBTransactionCoordinatorDO - recoverTransactionForParticipant", (
 			state: "not_found",
 		});
 		await runInDurableObject(stub, (instance: FokosDBTransactionCoordinatorDO) => {
-			expect(instance.fokos.initialized()).toBe(false);
+			expect(fokosOf(instance).initialized()).toBe(false);
 		});
 	});
 });

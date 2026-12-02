@@ -6,6 +6,7 @@ import { FokosScheduler, type FokosSchedulerDeps } from "./scheduler.js";
 import { FokosShardingStore } from "./sharding-store.js";
 import { systemPlatform } from "../shared/platform.js";
 import type { FokosJob, FokosLifecycle } from "./runtime-types.js";
+import { fokosOf } from "../../test/fokos-of.js";
 
 const FALLBACK_MS = 60_000;
 
@@ -361,13 +362,13 @@ describe("FokosScheduler - lifecycle reads", () => {
 	it("keeps each lifecycle field of one result at its first read, and a new result reads again", async () => {
 		const stub = testPartitionStub(`scheduler-test.${crypto.randomUUID()}`);
 		await runInDurableObject(stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
-			const before = instance.fokos.lifecycle();
+			const before = fokosOf(instance).lifecycle();
 			expect(before.destroying).toBe(false);
 
 			new FokosShardingStore(state.storage).setDestroying();
 
 			expect(before.destroying).toBe(false);
-			expect(instance.fokos.lifecycle().destroying).toBe(true);
+			expect(fokosOf(instance).lifecycle().destroying).toBe(true);
 		});
 	});
 });

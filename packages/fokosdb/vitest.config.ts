@@ -44,6 +44,7 @@ export default defineConfig({
 			miniflare: {
 				bindings: {
 					FOKOS_SHOULD_FETCH_COLO_INFO: false,
+					FOKOS_ENABLE_TEST_RPCS: true,
 				},
 			},
 		}),

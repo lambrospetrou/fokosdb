@@ -18,6 +18,7 @@ import type { FokosImportRecord } from "../../src/sharding/repartition-types.js"
 import { captureConsoleError, insertLock, kb, makeStub } from "./helpers.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
+import { fokosOf } from "../fokos-of.js";
 
 const LOCK_AGE_GUARD_LOG = "fokos/partition: lock-age guard: over-age lock with not_found";
 
@@ -406,7 +407,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 			const store = insertLock(state, transactionId, { createdAt: now - 10_000 });
 			await instance.alarm({ isRetry: false, retryCount: 0, scheduledTime: now });
 			// The next pass, as the fast path of the scheduler runs it after a pass that ends with a due job.
-			await instance.fokos.runDueWork();
+			await fokosOf(instance).runDueWork();
 
 			expect(recoverTransaction).toHaveBeenCalledTimes(1);
 			expect(store.listPendingTxItems(transactionId)[0].next_recovery_at).toBe(now + DEFAULT_STALE_TRANSACTION_MS);
@@ -498,7 +499,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 			const store = insertLock(state, transactionId, { createdAt: now - IDEMPOTENCY_WINDOW_MS - 1 });
 			// Every key of the lock now belongs to another partition, which holds the true lock. The
 			// rows here are copies, and the cleanup of the migration deletes them.
-			const ownerCheck = vi.spyOn(instance.fokos, "ownerCheck").mockReturnValue(() => false);
+			const ownerCheck = vi.spyOn(fokosOf(instance), "ownerCheck").mockReturnValue(() => false);
 			const cancel = vi.spyOn(instance, "txCancel");
 			await instance.alarm({ isRetry: false, retryCount: 0, scheduledTime: now });
 			expect(ownerCheck).toHaveBeenCalled();
@@ -544,7 +545,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 		).toHaveLength(10);
 	});
 
-	it.each(["commit", "cancel"] as const)("debugForceResolveTransaction resolves a quarantined transaction with %s", async (outcome) => {
+	it.each(["commit", "cancel"] as const)("adminForceResolveTransaction resolves a quarantined transaction with %s", async (outcome) => {
 		const now = Date.now();
 		const { ctx, stub, rpc } = makeStub();
 		await rpc.status(ctx);
@@ -561,7 +562,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 			expect(store.listPendingTxItems(transactionId)[0].guarded_at).toBe(now);
 		});
 
-		await expect(rpc.debugForceResolveTransaction(ctx, { transactionId, outcome })).resolves.toEqual({
+		await expect(rpc.adminForceResolveTransaction(ctx, { transactionId, outcome })).resolves.toEqual({
 			outcome: outcome === "commit" ? "committed" : "cancelled",
 			resolvedLocally: 1,
 			forwarded: 0,
@@ -591,7 +592,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 			state.storage.sql.exec(
 				`INSERT INTO tc_state (routing_hash, idempotency_token, transaction_id, state, transaction_ts, created_at, completed_at, operations_hash, image_cap_bytes, participant_groups_json)
 				 VALUES (?, ?, ?, 'COMMITTED', ?, ?, ?, ?, 0, '{"v":1,"g":[{"rootTreesN":1,"hashSplitN":2}]}')`,
-				instance.fokos.routingHashForKey(KeyCodec.encode(`stale-${transactionId}`)),
+				fokosOf(instance).routingHashForKey(KeyCodec.encode(`stale-${transactionId}`)),
 				`stale-${transactionId}`,
 				transactionId,
 				transactionTimestamp,

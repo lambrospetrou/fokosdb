@@ -106,7 +106,7 @@ type MaterializationRpc = FokosShardingRpc & {
  */
 export class FokosDBMaterializationDO extends DurableObject<Env> implements MaterializationRpc {
 	/** The sharding runtime: identity, routing, and the alarm. */
-	readonly fokos: FokosShardingRuntime<FokosDBPolicy, MaterializationOps>;
+	protected readonly fokos: FokosShardingRuntime<FokosDBPolicy, MaterializationOps>;
 	#store: MaterializationStore;
 	#runner: TargetRunner;
 	#cleanup: MaterializationCleanup;

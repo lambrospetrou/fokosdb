@@ -21,6 +21,7 @@ import {
 	withMigrationHeld,
 } from "./partition-harness.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
+import { fokosOf } from "../fokos-of.js";
 
 // The tests in this file operate one after the other. Some tests hold a migration open on a
 // partition of `ControlledPartitionDO`. The hold is a field of that one instance, thus a test that
@@ -170,7 +171,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 
 		// Read the stored policy WITHOUT a request, so the assertion observes what the init action stored rather
 		// than writing the threshold itself.
-		const stored = await runInDurableObject(childStub, (instance: FokosDBPartitionDO) => instance.fokos.policy());
+		const stored = await runInDurableObject(childStub, (instance: FokosDBPartitionDO) => fokosOf(instance).policy());
 		expect(stored.hashSplitConditions.maxSizeMb).toBe(25);
 	});
 

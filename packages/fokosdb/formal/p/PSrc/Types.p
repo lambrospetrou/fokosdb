@@ -205,7 +205,7 @@ type tRecoverResp = (reqId: int, ledgerState: tRecoverState);
 event eRecover: tRecoverReq;
 event eRecoverResp: tRecoverResp;
 
-// debugForceResolveTransaction and its answer.
+// adminForceResolveTransaction and its answer.
 type tForceResolveReq = (caller: machine, reqId: int, tx: int, commit: bool);
 type tForceResolveResp = (reqId: int, partition: machine);
 
