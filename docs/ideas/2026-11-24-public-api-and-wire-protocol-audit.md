@@ -139,7 +139,7 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
 
 ### 2.5 Public `fokosdb/server` Surface and Lifecycle Issues
 
-26. **Public `fokos` property, public override hooks, and test/debug RPCs on Durable Object classes** (`server/do-partition.ts`, `server/do-transaction-coordinator.ts`, `server/materialization/do-materialization.ts`).
+26. (DONE) **Public `fokos` property, public override hooks, and test/debug RPCs on Durable Object classes** (`server/do-partition.ts`, `server/do-transaction-coordinator.ts`, `server/materialization/do-materialization.ts`).
     `readonly fokos` is `public` on all three Durable Object classes, and `fokosGetColoInfo()` (which also reads undocumented `env.FOKOS_SHOULD_FETCH_COLO_INFO`) is `public` on `FokosDBPartitionDO`. Test methods `status` and `promotedKeyStatus` and `debugForcePromoteKey` are public RPCs on production `FokosDBPartitionDO`, while the production operator tool `debugForceResolveTransaction` has a `debug*` prefix.
     **Resolution:**
     - `fokos` is `protected` on the three classes. Tests read it through `fokosOf()` (`test/fokos-of.ts`).
