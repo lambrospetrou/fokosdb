@@ -149,8 +149,11 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
     - Note: TypeScript `protected` is compile-time only. A `protected` method is still callable over RPC by code that holds the binding.
     - Open (FUTURE-TODO): `debugForcePromoteKey` becomes the admin tool `adminForcePromoteKey`. Before that, it must return `queued: false, reason: "split_in_progress"` instead of `partition_over_size`, return `owner` and `reason`, and get its own response type instead of the test-view `PromotedKeyStatus`.
 
-27. **Missing override option types and leaked wire types in `fokosdb/server`** (`server/index.ts`).
+27. (DONE) **Missing override option types and leaked wire types in `fokosdb/server`** (`server/index.ts`).
     `fokosdb/server` exports internal wire types (`PartitionOps`, `PartitionRpc`, `MaterializationOps`, `ApplyLatestImagesRequest`, `ApplyLatestImagesResponse`, `LatestImage`), and omits the return types for subclass overrides (`PartitionDOConfigOverrides`, `TransactionCoordinatorDOConfigOverrides`, `MaterializationDOConfigOverrides`, `FokosRuntimeConfigOverrides`, `FokosTopologyKeeperOptions`, `ColoInfo`).
+    **Resolution:**
+    - `fokosdb/server` exports `PartitionDOConfigOverrides`, `TransactionCoordinatorDOConfigOverrides`, `MaterializationDOConfigOverrides`, and `ColoInfo`. It also re-exports `FokosRuntimeConfigOverrides` and `FokosTopologyKeeperOptions`, which `fokosdb/sharding/server` already exported.
+    - `fokosdb/server` does not export `PartitionOps`, `PartitionRpc`, `MaterializationOps`, `ApplyLatestImagesRequest`, `ApplyLatestImagesResponse`, and `LatestImage`. Internal code imports them from their source modules.
 
 28. (FUTURE-TODO) **`fokosTargets()` freezes the target list on the first request** (`server/materialization/do-materialization.ts`).
     `#targets()` stores `this.fokosTargets()` on the first request to a materialization partition and ignores all later code changes. An existing table cannot add, change, or remove a GSI or push target, and roots initialized before and after a deploy can store different target lists.
