@@ -95,8 +95,10 @@ async function overSize(partition: TestPartition): Promise<TestPartition> {
 		partition.stub,
 		(_instance: FokosDBPartitionDO, state: DurableObjectState) => state.storage.sql.databaseSize,
 	);
+	// A policy change needs a higher version, or the partition keeps its stored policy.
 	const ctx: FokosDBRouteContext = {
 		...partition.ctx,
+		policyVersion: partition.ctx.policyVersion + 1,
 		policy: { ...partition.ctx.policy, hashSplitConditions: { ...partition.ctx.policy.hashSplitConditions, maxSizeMb: size / 1.3 / MB } },
 	};
 	return TestPartition.at(ctx, partition.stub);
@@ -222,7 +224,7 @@ describe.concurrent("FokosDBPartitionDO — apiBatchWriteItems", () => {
 		await small.splitHash();
 		// A larger cap, so that the children hold the images without a refusal or a new split.
 		const policy = { ...small.ctx.policy, hashSplitConditions: { ...small.ctx.policy.hashSplitConditions, maxSizeMb: 100 } };
-		const partition = TestPartition.at({ ...small.ctx, policy }, small.stub);
+		const partition = TestPartition.at({ ...small.ctx, policyVersion: small.ctx.policyVersion + 1, policy }, small.stub);
 		const count = FITTING_IMAGES + 2;
 		const owners = new Map<string, number>();
 		for (let i = 0; i < count; i++) {

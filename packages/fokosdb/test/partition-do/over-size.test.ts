@@ -30,8 +30,10 @@ const FLOOR_LOG = "fokos/partition: over the split threshold, but no repartition
 /** The same partition, with a request context that carries `caps` in MB. */
 function withCaps(partition: TestPartition, caps: { hash?: number; range?: number }): TestPartition {
 	const { policy } = partition.ctx;
+	// A policy change needs a higher version, or the partition keeps its stored policy.
 	const ctx: FokosDBRouteContext = {
 		...partition.ctx,
+		policyVersion: partition.ctx.policyVersion + 1,
 		policy: {
 			...policy,
 			hashSplitConditions: caps.hash === undefined ? policy.hashSplitConditions : { ...policy.hashSplitConditions, maxSizeMb: caps.hash },

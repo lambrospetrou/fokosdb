@@ -49,15 +49,15 @@ export type AdminNamespaceKey = {
 }[keyof Env];
 
 /**
- * What FokosDB needs on every partition and coordinator, beside the topology. A request with a
- * higher `policyVersion` replaces it, and with an equal version the last writer wins. The exception is
- * `ns` and `nsTx`: a change to those selects another Durable Object namespace, which a
- * partition inside the old namespace cannot detect, so a shard group must keep them for life.
+ * What FokosDB needs on every partition and coordinator, beside the topology. Only a request with a
+ * higher `policyVersion` replaces it. The exception is `ns`, `nsTx` and `nsMat`: a change to those
+ * selects another Durable Object namespace, which an object inside the old namespace cannot detect,
+ * so a shard group must keep them for life.
  */
 export type FokosDBPolicy = {
 	ns: PartitionNamespaceKey;
 	nsTx: TransactionCoordinatorNamespaceKey;
-	/** The binding of the `FokosDBMaterializationDO` namespace. Present when the table has one. */
+	/** The binding of the `FokosDBMaterializationDO` namespace. Present when the table has one. Never change it. */
 	nsMat?: MaterializationNamespaceKey;
 	/**
 	 * The location hint for the Durable Objects of this table. It is best-effort placement advice for
@@ -457,9 +457,9 @@ export type FokosTableOptions = {
 	 * The version of the options above, a non-negative integer. Default: 0.
 	 *
 	 * Each partition and coordinator stores the options of the requests it receives. It stores them
-	 * when the version is higher than the stored version, and ignores them when it is lower. With an
-	 * equal version, the last request wins. Increase the version each time you change these options,
-	 * so that requests from an older deploy do not replace them. To go back to earlier options, deploy
+	 * when the version is higher than the stored version, and ignores them when it is equal or lower.
+	 * Increase the version each time you change these options, or the stored options stay. A partition
+	 * logs a warning when a request has the stored version and other options. To go back to earlier options, deploy
 	 * them with a higher version: a lower version has no effect on partitions that saw the higher one.
 	 */
 	policyVersion?: number;

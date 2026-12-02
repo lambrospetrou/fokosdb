@@ -352,7 +352,8 @@ The audit is closed. The next step is to build F5 from `docs/agent-plans/2026-10
     `rangeConfig` and `policy`. `FokosTableOptions.policyVersion` sets it, and the default is 0.
   - `#ensureIdentity` ignores a request with a lower version, and the request runs with the stored values. A
     higher version replaces the stored values. An equal version keeps "last writer wins", so a user who never sets
-    the version, or forgets to increase it, gets the earlier behavior.
+    the version, or forgets to increase it, gets the earlier behavior. (Changed later: an equal version is ignored
+    and logs a warning. See item 19 of `2026-11-24-public-api-and-wire-protocol-audit.md`.)
   - The coordinator stores the route context of each participant, with its version. A late commit or recovery
     that sends an old context therefore does not replace a newer stored policy.
 - **Trap:** A rollback to a Worker version with a lower version has no effect on partitions that saw the higher
@@ -447,7 +448,7 @@ size of a value does not change the bill. The limit for a key and its value toge
 | `__fokosdb/partition/schema_version` | `PartitionDO` | a number | once per schema version | each start |
 | `__fokosdb/tc/schema_version` | coordinator | a number | once per schema version | each start |
 | `__fokos/identity` | runtime | ~200 B; KBs for a range partition with large keys | once | each start |
-| `__fokos/policy` | runtime | ~225 B | when a request carries a higher `policyVersion`, or the same version and other values (R11) | each start |
+| `__fokos/policy` | runtime | ~225 B | when a request carries a higher `policyVersion` (R11) | each start |
 | `__fokos/destroying` | runtime | `true` | once, at the destroy fence | 2 times per `PartitionDO` request (`#api`, `#guard`), 1 time per coordinator request, and several times per pass |
 | `__fokos/import` | runtime | a few hundred B; up to ~3 KB with a cursor of large keys | each migration page, retry, start and acknowledgement | 1 time per request (`#dispatch`), 2 times per pass (two job deadlines), `lifecycle()`, and each log line (`#logParams`) |
 | `__fokos/jobs` | runtime | a small record | after a job step that changes it; `scheduleJob` when the new time is earlier | 2 times per pass, and in each `scheduleJob`: each accepted `txPrepare`, each coordinator `initiateWrite`, and each completed coordinator transaction |
