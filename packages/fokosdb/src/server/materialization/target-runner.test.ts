@@ -113,7 +113,8 @@ async function withRunner(
 			canRun: () => true,
 			ownerCheck: () => (row) => opts.owns?.(KeyCodec.decode(row.hk) as string) ?? true,
 			tableName: () => "orders",
-			tablePlacement: () => opts.placement ?? {},
+			jurisdiction: () => opts.placement?.jurisdiction,
+			locationHint: () => opts.placement?.locationHint,
 			producerId: () => "aa".repeat(32),
 			checkPushTarget: (target) => opts.checkPushTarget?.(target.targetId),
 			push: async (target, batch) => {

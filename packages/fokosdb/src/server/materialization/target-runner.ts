@@ -96,8 +96,10 @@ export type TargetRunnerDeps = {
 	ownerCheck: () => (row: { hk: KeyBytes; sk: KeyBytes }) => boolean;
 	/** The name of the base table. */
 	tableName: () => string;
-	/** The jurisdiction and the location hint of the base table. Each key is absent when the table has no value. */
-	tablePlacement: () => { jurisdiction?: DurableObjectJurisdiction; locationHint?: DurableObjectLocationHint };
+	/** The jurisdiction of the base table, or undefined when the table selects none. */
+	jurisdiction: () => DurableObjectJurisdiction | undefined;
+	/** The location hint of the base table, or undefined when the table has none. */
+	locationHint: () => DurableObjectLocationHint | undefined;
 	/** The `DurableObjectId` of this partition, in hex. */
 	producerId: () => string;
 	/**
@@ -728,17 +730,23 @@ export class TargetRunner {
 	 * item of it can apply later. The call then fails as a whole, and the epoch stays.
 	 */
 	async #send(target: PushSinkTargetDefinition, batch: ClaimedBatch): Promise<PushTargetResult[] | null> {
-		const { jurisdiction, locationHint } = this.#deps.tablePlacement();
 		const request: PushTargetBatch = {
 			tableName: this.#deps.tableName(),
-			...(jurisdiction === undefined ? {} : { jurisdiction }),
-			...(locationHint === undefined ? {} : { locationHint }),
 			targetId: target.targetId,
 			producerId: this.#deps.producerId(),
 			epoch: batch.epoch,
 			ancestorFences: batch.ancestorFences,
 			items: batch.items.map((item) => item.record),
 		};
+		// A table with no value sends no key, so its batch does not change.
+		const jurisdiction = this.#deps.jurisdiction();
+		if (jurisdiction !== undefined) {
+			request.jurisdiction = jurisdiction;
+		}
+		const locationHint = this.#deps.locationHint();
+		if (locationHint !== undefined) {
+			request.locationHint = locationHint;
+		}
 		try {
 			const answer = await this.#withTimeout(this.#deps.push(target, request));
 			if (!Array.isArray(answer) || answer.length !== batch.items.length || !answer.every(isPushTargetResult)) {
