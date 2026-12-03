@@ -861,6 +861,13 @@ export type PushTargetItem = {
 export type PushTargetBatch = {
 	/** The name of the base table, with no `fokos.` shard group prefix. */
 	tableName: string;
+	/** The Durable Object jurisdiction of the base table. Absent when the table selects none. */
+	jurisdiction?: DurableObjectJurisdiction;
+	/**
+	 * The location hint of the base table. Absent when the table has none. It is best-effort placement
+	 * advice, and a new policy of the table can change it.
+	 */
+	locationHint?: DurableObjectLocationHint;
 	/** The target that sends the batch. Each target has its own epoch and its own ancestor fences. */
 	targetId: string;
 	/** The `DurableObjectId` of the sending `MaterializationDO`, as `DurableObjectId.toString()` gives it (hex). */
@@ -888,13 +895,15 @@ The push target contract:
 - `revision` strictly increases for each `(baseHashKey, baseSortKey)` across creates, updates, and deletes.
 - Two pushes for one key can arrive out of order when an earlier call stays in flight after a lost response. Thus the
   push target must keep the highest applied `revision` of each key and ignore each push with
-  `revision <= appliedRevision`. The key is `(tableName, baseHashKey, baseSortKey)`, because one push target can
-  receive the batches of more than one table.
+  `revision <= appliedRevision`. The key is `(jurisdiction, tableName, baseHashKey, baseSortKey)`, because one push
+  target can receive the batches of more than one table, and two tables in different jurisdictions can have the same
+  name. Do not put `locationHint` in the key: a new policy of the table can change it.
 - A push target that checks the producer epoch uses the receiver rules of Section 4.2.9 with the producer
   `(producerId, targetId)` and the ancestor `(ancestorId, targetId)`. Each target of one `MaterializationDO` has its
   own epoch, and two targets of one table can send to the same push target.
-- The batch carries no other part of the table configuration. The policy holds the bindings and the split settings
-  of the producer, and a push target has no use for them.
+- The batch carries the jurisdiction and the location hint of the table, so that a push target can keep the data in
+  the same place. The batch carries no other part of the table configuration. The policy holds the bindings and the
+  split settings of the producer, and a push target has no use for them.
 - A push target that checks the producer epoch with the receiver rules of Section 4.2.9 can delete the revision of a
   deleted key after it applies the delete. A push target that does not check the epoch must keep that revision. Its
   retention is the choice of the push target.

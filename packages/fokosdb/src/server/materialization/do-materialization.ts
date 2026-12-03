@@ -177,6 +177,14 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 				return (row) => owns({ hashKey: row.hk, sortKey: row.sk });
 			},
 			tableName: () => baseTableName(this.fokos.identity().topology),
+			tablePlacement: () => {
+				const { jurisdiction } = this.fokos.identity().topology;
+				const { locationHint } = this.fokos.policy();
+				return {
+					...(jurisdiction === undefined ? {} : { jurisdiction }),
+					...(locationHint === undefined ? {} : { locationHint }),
+				};
+			},
 			producerId: () => this.ctx.id.toString(),
 			checkPushTarget: (target) => {
 				pushTargetStub(this.env, target);

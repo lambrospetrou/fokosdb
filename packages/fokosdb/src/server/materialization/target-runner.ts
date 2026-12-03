@@ -96,6 +96,8 @@ export type TargetRunnerDeps = {
 	ownerCheck: () => (row: { hk: KeyBytes; sk: KeyBytes }) => boolean;
 	/** The name of the base table. */
 	tableName: () => string;
+	/** The jurisdiction and the location hint of the base table. Each key is absent when the table has no value. */
+	tablePlacement: () => { jurisdiction?: DurableObjectJurisdiction; locationHint?: DurableObjectLocationHint };
 	/** The `DurableObjectId` of this partition, in hex. */
 	producerId: () => string;
 	/**
@@ -726,8 +728,11 @@ export class TargetRunner {
 	 * item of it can apply later. The call then fails as a whole, and the epoch stays.
 	 */
 	async #send(target: PushSinkTargetDefinition, batch: ClaimedBatch): Promise<PushTargetResult[] | null> {
+		const { jurisdiction, locationHint } = this.#deps.tablePlacement();
 		const request: PushTargetBatch = {
 			tableName: this.#deps.tableName(),
+			...(jurisdiction === undefined ? {} : { jurisdiction }),
+			...(locationHint === undefined ? {} : { locationHint }),
 			targetId: target.targetId,
 			producerId: this.#deps.producerId(),
 			epoch: batch.epoch,

@@ -43,6 +43,13 @@ export type PushTargetItem = {
 export type PushTargetBatch = {
 	/** The name of the base table, with no `fokos.` shard group prefix. */
 	tableName: string;
+	/** The Durable Object jurisdiction of the base table. Absent when the table selects none. */
+	jurisdiction?: DurableObjectJurisdiction;
+	/**
+	 * The location hint of the base table. Absent when the table has none. It is best-effort placement
+	 * advice, and a new policy of the table can change it.
+	 */
+	locationHint?: DurableObjectLocationHint;
 	/** The target that sends the batch. Each target has its own epoch and its own ancestor fences. */
 	targetId: string;
 	/** The `DurableObjectId` of the sending `FokosDBMaterializationDO`, as `DurableObjectId.toString()` gives it (hex). */
