@@ -73,6 +73,8 @@ async function withRunner(
 		owns?: (hk: string) => boolean;
 		/** Runs when a step checks a push target, and throws when this instance cannot call the target. */
 		checkPushTarget?: (targetId: string) => void;
+		/** The jurisdiction and the location hint of the base table. Default: neither. */
+		placement?: { jurisdiction?: DurableObjectJurisdiction; locationHint?: DurableObjectLocationHint };
 		/**
 		 * Makes each target a GSI target. `answer` gives the outcomes of each GSI call, or throws. `plans`
 		 * runs when a step gets the evaluator of a target, and throws when the target cannot evaluate.
@@ -111,6 +113,7 @@ async function withRunner(
 			canRun: () => true,
 			ownerCheck: () => (row) => opts.owns?.(KeyCodec.decode(row.hk) as string) ?? true,
 			tableName: () => "orders",
+			tablePlacement: () => opts.placement ?? {},
 			producerId: () => "aa".repeat(32),
 			checkPushTarget: (target) => opts.checkPushTarget?.(target.targetId),
 			push: async (target, batch) => {
@@ -210,6 +213,27 @@ describe("TargetRunner — batches and cursors", () => {
 				],
 			});
 			expect(h.target("t1")).toMatchObject({ cursorSeq: 2, epoch: 1, isBatchOpen: false });
+		});
+	});
+
+	it("sends the jurisdiction and the location hint of the table when the table has them", async () => {
+		await withRunner({ placement: { jurisdiction: "eu", locationHint: "weur" } }, async (h) => {
+			h.ingest("a", 1);
+			await h.drain();
+
+			expect(h.calls).toHaveLength(1);
+			expect(h.calls[0].batch).toMatchObject({ tableName: "orders", jurisdiction: "eu", locationHint: "weur" });
+		});
+	});
+
+	it("sends a jurisdiction with no location hint key when the table has no location hint", async () => {
+		await withRunner({ placement: { jurisdiction: "fedramp" } }, async (h) => {
+			h.ingest("a", 1);
+			await h.drain();
+
+			expect(h.calls).toHaveLength(1);
+			expect(h.calls[0].batch.jurisdiction).toBe("fedramp");
+			expect("locationHint" in h.calls[0].batch).toBe(false);
 		});
 	});
 
