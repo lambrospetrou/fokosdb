@@ -529,6 +529,14 @@ function transactionCancelledError(fields: {
 }
 
 function decodeOperationResult(res: CoordinatorOperationResultEncoded): TransactWriteOperationResult {
+	if (res.outcome === "failed") {
+		return {
+			outcome: "failed",
+			code: res.code,
+			error_id: res.error_id,
+			...(res.partitionIndex === undefined ? {} : { partitionIndex: res.partitionIndex }),
+		};
+	}
 	if (res.outcome !== "rejected") {
 		return { outcome: res.outcome };
 	}
@@ -1293,9 +1301,10 @@ export class FokosDB implements FokosDBAPI {
 				dropCallCost(routed);
 				throw transactionCancelledError({
 					transactionId,
-					results: items.map((item) => ({
-						outcome: "rejected",
-						reason: { code: routed.code as ExecutionFailureCode, ...decodeItemKeys(item.hashKey, item.sortKey), error_id: routed.error_id },
+					results: items.map(() => ({
+						outcome: "failed",
+						code: routed.code as ExecutionFailureCode,
+						error_id: routed.error_id,
 						partitionIndex: 0,
 					})),
 					meta: withRaiser(NO_META, routed.routing),

@@ -72,8 +72,8 @@ export class FokosConditionCheckError<C extends string = string> extends FokosEr
 export class FokosTransactionCancelledError<C extends string = string> extends FokosError<"FokosTransactionCancelledError", C> {
 	static readonly tag = "FokosTransactionCancelledError";
 	/**
-	 * One entry for each operation, in request order. A rejected entry carries the reason of that
-	 * operation: a premise that did not hold, or the error of the partition that owns it.
+	 * One entry for each operation, in request order. A rejected entry carries the premise of that
+	 * operation that did not hold. A failed entry carries the error of the partition that owns it.
 	 */
 	readonly results: TransactWriteOperationResult[];
 	/** The partitions that the operations of `results` name by `partitionIndex`. */
@@ -83,15 +83,15 @@ export class FokosTransactionCancelledError<C extends string = string> extends F
 		code: FokosCodeDef<"FokosTransactionCancelledError", C>,
 		options: FokosErrorOptions & { results: TransactWriteOperationResult[]; meta: FokosMeta },
 	) {
-		// The first rejected entry of each origin, in request order. A caller entry wins, so the loop stops at the first one.
+		// The first rejected or failed entry of each origin, in request order. A caller entry wins, so the loop stops at the first one.
 		let caller: FokosCodeDef | undefined;
 		let internal: FokosCodeDef | undefined;
 		let service: FokosCodeDef | undefined;
 		for (const r of options.results) {
-			if (r.outcome !== "rejected") {
+			if (r.outcome !== "rejected" && r.outcome !== "failed") {
 				continue;
 			}
-			const def = FOKOS_LIBRARY_CODES.get(r.reason.code);
+			const def = FOKOS_LIBRARY_CODES.get(r.outcome === "rejected" ? r.reason.code : r.code);
 			if (def?.origin === "caller") {
 				caller = def;
 				break;

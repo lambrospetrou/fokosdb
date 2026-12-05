@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { FokosError, FOKOS_ERROR_CATEGORIES } from "./errors.js";
 import {
 	CONDITION_CHECK_CODES,
@@ -8,7 +8,8 @@ import {
 	TRANSACTION_CANCELLED_CODES,
 	isFokosAnyError,
 } from "./errors-operations.js";
-import type { RejectionReason, TransactWriteOperationResult } from "./transaction-api-types.js";
+import type { ConditionCheckImage } from "./types.js";
+import type { ExecutionFailureCode, RejectionReason, TransactWriteOperationResult } from "./transaction-api-types.js";
 
 const DEFS = FOKOS_LIBRARY_CODE_TABLES.flatMap((table) => Object.values(table));
 
@@ -26,7 +27,7 @@ function rejected(reason: RejectionReason): TransactWriteOperationResult {
 }
 
 const conditionFailed = rejected({ code: "condition_failed", hashKey: "hk" });
-const migrating = rejected({ code: "partition_migrating", hashKey: "hk", error_id: "e_4rpgyu_1" });
+const migrating: TransactWriteOperationResult = { outcome: "failed", code: "partition_migrating", error_id: "e_4rpgyu_1" };
 
 describe("the code tables of the library", () => {
 	it("give every code a unique name and a unique segment, across every category", () => {
@@ -76,13 +77,13 @@ describe("the categories of errors-operations", () => {
 });
 
 describe("FokosTransactionCancelledError", () => {
-	it("is a service condition only when every rejected entry has a service code", () => {
+	it("is a service condition only when every rejected and failed entry has a service code", () => {
 		const clockSkew = rejected({ code: "clock_skew", hashKey: "hk", serverTimestampMicros: 1, transactionTimestampMicros: 2 });
 		expect(cancelled([migrating, clockSkew, { outcome: "passed" }])).toMatchObject({ origin: "service", httpStatusHint: 503 });
 	});
 
 	it("puts a premise that must change first, then a defect, then a service condition", () => {
-		const foreign = rejected({ code: "foreign_error", hashKey: "hk", error_id: "e_jvufz5_1" });
+		const foreign: TransactWriteOperationResult = { outcome: "failed", code: "foreign_error", error_id: "e_jvufz5_1" };
 		expect(cancelled([migrating, conditionFailed])).toMatchObject({ origin: "caller", httpStatusHint: 409 });
 		expect(cancelled([migrating, foreign])).toMatchObject({ origin: "internal", httpStatusHint: 500 });
 		expect(cancelled([foreign, conditionFailed])).toMatchObject({ origin: "caller", httpStatusHint: 409 });
@@ -111,5 +112,26 @@ describe("FokosTransactionCancelledError", () => {
 			throw new Error("unreachable");
 		}
 		expect([back.error_id, back.results, back.meta]).toEqual([e.error_id, e.results, e.meta]);
+	});
+});
+
+describe("TransactWriteOperationResult", () => {
+	it("narrows a rejected reason by its code, and puts the error of a partition in a failed entry", () => {
+		const read = (r: TransactWriteOperationResult) => {
+			if (r.outcome === "rejected" && r.reason.code === "condition_failed") {
+				expectTypeOf(r.reason.item).toEqualTypeOf<ConditionCheckImage | undefined>();
+			}
+			if (r.outcome === "rejected" && r.reason.code === "pending_conflict") {
+				expectTypeOf(r.reason.conflictingTransactionId).toEqualTypeOf<string>();
+			}
+			if (r.outcome === "failed") {
+				expectTypeOf(r.code).toEqualTypeOf<ExecutionFailureCode>();
+				expectTypeOf(r.error_id).toEqualTypeOf<string>();
+				// @ts-expect-error a failed entry holds no keys
+				void r.hashKey;
+			}
+		};
+		read(conditionFailed);
+		read(migrating);
 	});
 });

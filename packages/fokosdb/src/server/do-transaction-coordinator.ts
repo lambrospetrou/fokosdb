@@ -1431,13 +1431,10 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 					// The participant could not run its operations, so each of them reports why.
 					const failure = this.participantFailure(p);
 					answered = owned.map((item) => ({
-						outcome: "rejected",
+						outcome: "failed",
 						opIndex: item.op_index,
-						reason: {
-							code: failure.code as ExecutionFailureCode,
-							...decodeItemKeys(keyFromBlob(item.hk), keyFromBlob(item.sk)),
-							error_id: failure.error_id,
-						},
+						code: failure.code as ExecutionFailureCode,
+						error_id: failure.error_id,
 					}));
 				}
 				for (const r of answered) {
@@ -1457,15 +1454,20 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 
 			// results_json holds outcome codes, reasons (keys only), and itemOmitted. opIndex is implied
 			// by the position, imageBytes was only ever for the cap, and the images live in tc_results.
-			const finalResults: TransactWriteOperationResultEncoded[] = merged.map((r) =>
-				r.outcome === "rejected"
-					? {
-							outcome: "rejected" as const,
+			const finalResults: TransactWriteOperationResultEncoded[] = merged.map((r) => {
+				switch (r.outcome) {
+					case "rejected":
+						return {
+							outcome: "rejected",
 							reason: reasonWithoutImage(r.reason),
 							...(r.itemOmitted ? { itemOmitted: r.itemOmitted } : {}),
-						}
-					: { outcome: r.outcome },
-			);
+						};
+					case "failed":
+						return { outcome: "failed", code: r.code, error_id: r.error_id };
+					default:
+						return { outcome: r.outcome };
+				}
+			});
 
 			const chunks = chunkResults(finalResults);
 			const transition = this.ctx.storage.sql.exec(

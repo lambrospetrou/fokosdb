@@ -66,13 +66,7 @@ export type RejectionReasonOf<I = ConditionCheckImage> =
 	 * this item. A missing value is `update_not_applicable`.
 	 */
 	| { code: "update_ttl_invalid"; hashKey: HashKey; sortKey?: SortKey }
-	| { code: "item_too_large"; hashKey: HashKey; sortKey?: SortKey }
-	/**
-	 * The partition that owns the operation could not run it: the error it raised, or no answer at all.
-	 * Every operation of that partition carries the same code and the same `error_id`, which names the
-	 * error in the logs.
-	 */
-	| { code: ExecutionFailureCode; hashKey: HashKey; sortKey?: SortKey; error_id: string };
+	| { code: "item_too_large"; hashKey: HashKey; sortKey?: SortKey };
 
 /** The codes of the rejections that say a premise of an operation did not hold. */
 export type PremiseRejectionCode =
@@ -85,7 +79,7 @@ export type PremiseRejectionCode =
 	| "update_ttl_invalid"
 	| "item_too_large";
 
-/** The codes of the errors that stop the partition of an operation from running it. */
+/** The codes of the errors that stop the partition of an operation from running it. A `failed` result carries one. */
 export type ExecutionFailureCode = Exclude<FokosErrorCode, PremiseRejectionCode>;
 
 export type RejectionReason = RejectionReasonOf<ConditionCheckImage>;
@@ -98,8 +92,11 @@ export type ConditionFailedReason = Extract<RejectionReason, { code: "condition_
  * `results[i]` answers the operation sent at index `i`.
  *
  * `passed` means the operation was acceptable, `not_evaluated` that no participant judged it or that an
- * earlier operation of the same item failed, and `rejected` that one failed it — the reason says why,
- * and carries the old item image when the operation asked for one and the item exists. In
+ * earlier operation of the same item failed, and `rejected` that a premise of the operation did not
+ * hold — the reason says why, and carries the old item image when the operation asked for one and the
+ * item exists. `failed` means that the partition that owns the operation could not run it: the error
+ * it raised, or no answer at all. Every operation of that partition carries the same `code` and the
+ * same `error_id`, which names the error in the logs. In
  * "ordered_per_item" mode, the image can show the state that the earlier operations of the same
  * transaction left. The transaction cancelled, so that state never committed.
  *
@@ -109,8 +106,8 @@ export type ConditionFailedReason = Extract<RejectionReason, { code: "condition_
  * set can return a different image set when the operations spread differently over partitions. The
  * outcome codes never depend on that spread.
  *
- * `partitionIndex` is the index of the partition that rejected the operation in `meta.partitions` of the
- * error. It is absent when the request that answers did not get that answer: a replay of the token, or
+ * `partitionIndex` is the index of the partition that rejected the operation, or that raised the error
+ * of a `failed` entry, in `meta.partitions` of the error. It is absent when the request that answers did not get that answer: a replay of the token, or
  * a participant that did not answer.
  */
 export type TransactWriteOperationResult =
@@ -121,7 +118,8 @@ export type TransactWriteOperationResult =
 			reason: RejectionReason;
 			partitionIndex?: number;
 			itemOmitted?: "response_too_large";
-	  };
+	  }
+	| { outcome: "failed"; code: ExecutionFailureCode; error_id: string; partitionIndex?: number };
 
 // ─── transactWriteItems ───────────────────────────────────────────────────────
 

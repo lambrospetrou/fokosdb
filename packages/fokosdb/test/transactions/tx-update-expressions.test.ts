@@ -102,7 +102,7 @@ describe("transactions - an update plan at the SQL limit", () => {
 				db.transactWriteItems({ items: [{ ...key, operation: "update", update: counters(largest + 1) }] }),
 			).catch((error: unknown) => error);
 			// The compile of the partition refuses the update, and the transaction writes nothing.
-			expect(refused).toMatchObject({ outcome: "cancelled", results: [{ outcome: "rejected", reason: { code: "expression_invalid" } }] });
+			expect(refused).toMatchObject({ outcome: "cancelled", results: [{ outcome: "failed", code: "expression_invalid" }] });
 			expect((await db.getItem(key)).item).toMatchObject({ version: 2 });
 		},
 	);

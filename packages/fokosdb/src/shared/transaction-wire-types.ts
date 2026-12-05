@@ -7,7 +7,13 @@ import type { ConditionExpression, ProjectionExpression, UpdateExpression } from
 import type { ProjectedWireRow } from "./expression/projection.js";
 import type { KeyBytes } from "../sharding/key-codec.js";
 import type { FokosDBTableConfig } from "./partition-context.js";
-import type { IdempotencyToken, RejectionReasonOf, TransactionId, TransactWriteExecutionMode } from "./transaction-api-types.js";
+import type {
+	ExecutionFailureCode,
+	IdempotencyToken,
+	RejectionReasonOf,
+	TransactionId,
+	TransactWriteExecutionMode,
+} from "./transaction-api-types.js";
 import type { ConditionCheckImageEncoded, DataKind, FokosMeta, ReturnValuesOnConditionCheckFailure, WirePartitionMeta } from "./types.js";
 
 // ─── Shared primitives ────────────────────────────────────────────────────────
@@ -100,7 +106,8 @@ export type TransactWriteOperationResultEncoded =
 			reason: RejectionReasonEncoded;
 			imageBytes?: number;
 			itemOmitted?: "response_too_large";
-	  };
+	  }
+	| { outcome: "failed"; code: ExecutionFailureCode; error_id: string };
 
 /**
  * What a participant answers: the same result, labelled with the index the request gave it. In a
