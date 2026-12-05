@@ -125,6 +125,7 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
 21. (WONTFIX) **Client-supplied server budgets and client-only key limits** (`server/do-partition.ts`, `shared/transaction-limits.ts`, `server/host-config.ts`).
     `FokosDBPartitionDO` trusts client-computed query, scan, and batch budgets without clamping `remainingEvaluatedItems` on the server, and does not check `maxHashKeyBytes` or `maxSortKeyBytes` on writes. Coupled timeout pairs (`partitionMigratingRetryDeadlineMs` vs `fallbackAlarmMs`, and `staleTransactionMs` vs `fanoutRequestBudgetMs`) have no protocol check across nodes.
     Only trusted code holds the Durable Object bindings, so the server does not check again the limits that the `FokosDB` client applies.
+    The operator keeps each timeout pair in agreement. The default values agree, and a pair that does not agree causes extra work or `partition_migrating` errors, but no incorrect data.
 
 22. **Asymmetric client retry policies** (`client/db.ts`).
     `getItem`, `queryItems`, and `scanItems` do 0 retries on transient faults (aborting up to 99 completed visits in `scanItems`). `#readSnapshotFastPath` does not retry `partition_migrating`. `#readTransaction` uses `() => true` and retries deterministic errors (`sql_limit`, `partition_context_mismatch`) 5 times. `initiateWrite` does not retry transient runtime faults on the hop to the coordinator even though every call carries `idempotencyToken`.
