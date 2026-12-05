@@ -194,7 +194,7 @@ value without `from` refers to the current element.
 The graph is data, so it travels over RPC. The Worker plans it:
 
 1. The Worker validates the graph and finds the dependencies.
-2. The Worker finds the ready set, and groups the reads by partition with `resolveAll`.
+2. The Worker finds the ready set, and groups the reads by partition with `FokosShardingClient.plan`.
 3. The Worker sends one step RPC to each partition. Each step carries the reads, and the expressions of their direct
    dependents.
 4. The partition runs the reads in one synchronous handler call. In the same SQL statement, it computes the derived
@@ -307,7 +307,7 @@ results.related; //         { outcome: "ok", count: 3, elements: [GraphGetResult
 results.relatedComments; // { outcome: "ok", count: 5, elements: [GraphQueryResult, ...] }, element i of related
 results.moreFromTags; //    { outcome: "ok", count: 6, elements: [GraphQueryResult, ...] }, element i of $.tags
 results.nextInSeries; //    { outcome: "skipped", reason: "skip_if" } when the post is in no series
-stats; //                   { waves: 3, stepRpcs: 9, itemsRead: 39, bytesRead: 44100 }
+stats; //                   { waves: 4, stepRpcs: 9, itemsRead: 39, bytesRead: 44100 }
 ```
 
 The operation types:
@@ -353,7 +353,6 @@ type GetOp = {
 	each?: Each;
 	hashKey: HashKey | DerivedValue;
 	sortKey?: SortKey | DerivedValue;
-	index?: string; // a GSI. Without it, the base table.
 	projection?: readonly ProjectionExpression[];
 	onNotFound?: "skip" | "fail"; // the default is "skip": the dependents are skipped with "from_not_found"
 };
@@ -364,10 +363,12 @@ type QueryOp = {
 	hashKey: HashKey | DerivedValue;
 	sortKeyCondition?: GraphSortKeyCondition;
 	scanIndexForward?: boolean;
-	index?: string;
+	index?: string; // a GSI. Without it, the base table.
 	filter?: ConditionExpression;
 	projection?: readonly ProjectionExpression[];
-	limit?: number; // the most items that the caller wants, for each element in an `each` operation
+	// The most items that the query evaluates, for each element in an `each` operation. The default is
+	// `DEFAULT_EVALUATED_ITEMS_PER_PAGE`. A larger value is clamped to `MAX_EVALUATED_ITEMS_PER_PAGE`.
+	limit?: number;
 };
 
 type TransactGetOp = {
@@ -482,8 +483,21 @@ A source can have literal text around it:
 A derived value can be a key or a sort-key operand. The dependencies of the graph are the `from` of its derived
 values, of `skipIf`, and of `each`.
 
-The partition that reads the item of `from` computes the derived value. It computes it as an extra projection column
-of the same statement, and returns it. The Worker binds the value as a literal in the step of the dependent.
+The partition that reads the item of `from` computes each source. It computes it as an extra projection column of a
+statement in the same handler call, and returns it as a projected cell. The Worker joins the cells with the literal
+text of `prefix`, `suffix`, and `concat`, and binds the value as a literal in the step of the dependent. The join is
+not an evaluation: it only adds literal text, and writes a number as its decimal text.
+
+The binding rules:
+
+- A source without text around it must give text or bytes. A source with text around it must give text or a finite
+  number.
+- A source that is absent gives `missing_path` (section 4.2.5). In an `each` operation, it gives `null_key` for the
+  element.
+- A source that is NULL gives `null_key`. Text around it does not change it into text.
+- Any other type fails the graph with `graph_invalid_key`. A key that `validateItemKeys` or the encoding refuses, for
+  example an empty sort key or a key above the size limit, also fails with `graph_invalid_key`. The code of the key
+  error is in `attributes.keyCode`.
 
 This rule gives three properties:
 
@@ -545,8 +559,8 @@ values of the operation one time for each element.
 2. The partition computes the values. When a key is NULL, the element is `skipped` with the reason `null_key`. An
    absent path gives NULL in SQLite, so an element without `$.id` gives `null_key`. A `prefix` or a `suffix` does not
    change a NULL into text.
-3. When a key is not text or bytes, or is above the key size limit, the read fails with `invalid_key`. The error
-   names the element.
+3. When a key is not text or bytes, or is above the key size limit, the graph fails with `graph_invalid_key`. The
+   error names the element.
 4. Otherwise, the read runs.
 
 **The other rules:**
@@ -561,23 +575,24 @@ values of the operation one time for each element.
   elements are in one partition, that partition reads them in one handler call. Then they are one snapshot.
 - When `each.path` is absent in the item, the operation is `skipped` with `missing_path`. With `onMissing: "fail"`,
   it fails.
-- When the value at `each.path` is not an array, the operation fails with `for_each_not_array`.
+- When the value at `each.path` is not an array, the graph fails with `graph_each_not_array`.
 - An `each` operation with `each.path` over an `each` operation (nested `each`) is not in scope (Appendix A.2).
 
 With `each.path`, the partition computes the elements with one statement over `json_each` of the array. The
-statement runs in the same handler call as the read of the item of `from`:
+statement runs in the same handler call as the read of the item of `from`. Each element becomes a row with the columns
+of an item, so the compiled sources and the compiled `skipIf` read an element as they read an item:
 
 ```sql
-SELECT e.key AS position, <skipIf> AS skip, <hashKey value> AS hk, <sortKey value> AS sk
-FROM items i, json_each(i.data, ?path) e
-WHERE i.routing_hash = ? AND i.hk = ? AND i.sk = ?
-ORDER BY e.key
+SELECT i.pos, CASE WHEN (<skipIf>) THEN 1 ELSE 0 END AS skip, <source 0> AS p0, <type 0> AS t0, ...
+FROM (SELECT e.key AS pos, <the element as a JSON document> AS data, <json> AS data_kind, ...
+      FROM items AS p, json_each(p.data, ?path) AS e
+      WHERE p.routing_hash = ? AND p.hk = ? AND p.sk = ?) AS i
+ORDER BY i.pos
 ```
 
-The compiler gives a source without `from` as `json_extract(e.value, ?path)`, and the path `"$"` as `e.value`. It
-gives a source with `from: <each.from>` as the columns of `i`. It gives `prefix`, `suffix`, and `concat` with the
-`||` operator: `?prefix || <source> || ?suffix`. The `||` operator gives NULL when one part is NULL, so a missing
-part gives `null_key`. The `concat()` function of SQLite must not be used, because it changes NULL into empty text.
+A scalar element is the JSON document of its value, so the path `"$"` gives the element itself. The key columns of an
+element row hold constants, because the validation refuses a key reference over the elements of an array. A first
+statement reads `json_type` at the path, which gives `missing_path` and `graph_each_not_array`.
 
 Without `each.path`, the elements are items. The partition that reads each item computes the values of the dependent
 as extra projection columns of the read of that item, as for any derived value (section 4.2.2).
@@ -603,10 +618,10 @@ the partition. An item that only gives keys costs only those keys on the network
 - When the item of `from` is absent, the dependent is `skipped` with `from_not_found`. When `from` was skipped, the
   dependent is `skipped` with `from_skipped`.
 - When a `path` of a derived value is absent, the operation is `skipped` with `missing_path`. With
-  `onMissing: "fail"`, the operation fails with `read_graph_missing_path`.
-- With `onNotFound: "fail"` on a `get`, an absent item fails the graph with `read_graph_item_not_found`.
+  `onMissing: "fail"`, the graph fails with `graph_missing_path`.
+- With `onNotFound: "fail"` on a `get`, an absent item fails the graph with `graph_item_not_found`.
 - `skipped` is a decision of the graph, not a failure. The graph continues.
-- `index` names a GSI (section 4.2.9). A `transactGet` reads only the base table.
+- `index` names a GSI (section 4.2.9). A `get` and a `transactGet` read only the base table.
 
 The client checks these rules before any I/O:
 
@@ -621,7 +636,11 @@ The client checks these rules before any I/O:
 - A source without `from` is only in an `each` operation. `key`, and the item references of `expr`, need elements
   that are items.
 - A `transactGet` has no `each`.
+- A `get` has no `index`.
 - Any other `from` fails the validation.
+
+Each validation error is `graph_invalid`, and names the operation in `attributes.graphGet`. An expression that is not
+valid fails with the code of the expression validation, for example `expression_invalid`.
 
 #### 4.2.6 Consistency
 
@@ -644,13 +663,17 @@ its dependents run.
 
 - The partition reads a query in the same synchronous handler call as the other reads of the step. Every operation
   of a step is local and synchronous in its partition.
-- A query routes by its hash key. When the hash key is promoted, the step item reaches the partition that holds the
-  route override (the partition or an ancestor). That partition first finishes all its local reads of the step in
-  its synchronous handler call. Then it dispatches the query as an ordinary `apiQueryItems` range request, which walks
-  the range tree for the sort-key interval. It adds the result to its part of the step answer. No partition reads
-  keys that it does not own.
+- A query routes by the start of its sort-key interval. The partition that gets it runs it only when it owns the
+  whole interval (`call.ownedSliceEnd`). This is always true for a hash key that is not promoted. Else the
+  partition answers `deferred`, and the Worker reads the query with `apiQueryItems`, which walks the range tree of
+  the hash key. The request carries the computes of the dependents (`graphComputes`), and each leaf computes them
+  over its matched items. The Worker reads page after page, until `limit` or the end of the interval. No partition
+  reads keys that it does not own, and no handler waits for an RPC.
 - When the items of a query do not fit in the step answer, the query is `unprocessed` with `response_too_large`
-  (section 4.2.15). A query never returns a part of its items.
+  (section 4.2.15). A query never returns a part of its items. A deferred query has the same limit for the sum of
+  its pages.
+- With `includeInResult: false`, the partition counts the items (`select: "count"`), and still computes the values
+  of the dependents over each matched item.
 
 #### 4.2.8 `transactGet`
 
@@ -694,7 +717,8 @@ await db.graphGetItems({
 
 #### 4.2.9 GSIs
 
-An operation with `index: "byAuthor"` reads the GSI `byAuthor`. A GSI is a shard group of its own, and the
+A `query` with `index: "byAuthor"` reads the GSI `byAuthor`. A `get` does not take `index`: the key of a GSI item holds
+the keys of its base item, so a GSI key is not known before a read. A GSI is a shard group of its own, and the
 `FokosDBPartitionDO` class serves its partitions. Thus a GSI partition runs `apiGraphGetStep`. From milestone 2, it
 continues the graph as a base partition does.
 
@@ -716,6 +740,7 @@ await db.graphGetItems({
 
 - **Base keys are attributes.** The graph has no special reference to `baseHashKey` and `baseSortKey`. When a caller
   needs the base item, the projection of the GSI must keep the key of the base item as an attribute.
+- **`{ key: "sortKey" }` of a GSI item is the GSI sort key,** as `{ ref: "sortKey" }` is in a filter of a GSI query.
 - **A partition continues only the reads of its own shard group.** A GSI partition owns no key of the base table. A
   base partition owns no key of a GSI. Such a read always goes to the frontier.
 - **A GSI is eventually consistent.** A GSI item can name a base item that a later write deleted. Then the base read
@@ -727,7 +752,7 @@ await db.graphGetItems({
 The graph logic is one pure, synchronous module in `shared/`. It does the validation, the dependencies, the ready
 set, and the binding of derived values. It does no I/O.
 
-- The Worker uses the module with `resolveAll`.
+- The Worker uses the module to bind the cells that the partitions computed.
 - From milestone 2, the partition uses the module with `ownerCheck`.
 
 #### 4.2.11 Milestone 1: `apiGraphGetStep` and waves
@@ -740,17 +765,22 @@ set, and the binding of derived values. It does no I/O.
 | `readOnly` | `true` |
 | `whileMigrating` | `"read_source"` |
 | `admissionTag` | `"read"` |
-| `failurePolicy` | `"fail_fast"` |
+| `failurePolicy` | `"collect"` |
 
-The items of a step are its reads. A query routes by its hash key. When the hash key is promoted, the partition that
-holds the route override dispatches the query as an `apiQueryItems` range request after its local reads (section
+The items of a step are its reads. Each read has the `item` footprint of its key: a get by its key, and a query by its
+hash key and the start of its interval. A query that the partition does not own as a whole is `deferred` (section
 4.2.7).
+
+The step answer has one entry for each read that ran, and a `failed` list. An entry of `failed` names its reads, and
+carries the error of the read as a `FokosErrorWire`. A part of the fan-out that failed as a whole gives one entry for
+all its reads. Thus the Worker throws the error of the read with its own class and code (section 4.2.13).
 
 The Worker runs the graph in waves:
 
 1. The Worker finds the ready set. The first wave holds each operation with literal values, also when the operation
    is on a later level.
-2. The Worker groups all the ready reads by the partition that `resolveAll` gives. Each partition gets one step with
+2. The Worker groups all the ready reads by the partition that `FokosShardingClient.plan` gives, with one fan-out for
+   each shard group: the base table, and each GSI. Each partition gets one step with
    all its ready reads of the wave: gets, the elements of `each` operations, and queries. Each ready `transactGet` runs on its own
    path in parallel (section 4.2.8).
 3. Each step carries the derived values and the `skipIf` conditions of the direct dependents of its reads. The
@@ -794,7 +824,7 @@ property test of section 4.2.18 uses it.
 The first read that fails makes the whole graph fail. The method throws, and returns no partial result.
 
 - **The error is the error of the read.** It keeps the class and the code that the partition or the client raised.
-  Examples: `partition_migrating`, `read_conflict`, `read_graph_item_not_found`, a projection error. The caller
+  Examples: `partition_migrating`, `read_conflict`, `graph_item_not_found`, a projection error. The caller
   handles the same codes as for the other methods.
 - **The error names the operation.** It gets the attribute `graphGet: { op, index? }`. `op` is the name of the
   operation. `index` is the position of the element in an `each` operation.
@@ -803,7 +833,8 @@ The first read that fails makes the whole graph fail. The method throws, and ret
 - **One error.** When more than one read fails, the Worker throws the first failure that it sees. Then it sends no
   new step, and it ignores the answers of the steps in flight.
 - **No retry of a step.** The Worker sends each step one time. A transport error fails the graph.
-- **`failurePolicy: "fail_fast"`** is a policy that the runtime already has. The step answer has no failure parts.
+- **The step collects its failures** (`failurePolicy: "collect"`). Each failure carries its error, and the Worker
+  throws the first. Milestone 3 uses the same answer to give each operation its own outcome.
 - **A retry is the whole graph again.** It is always safe, because the graph is read-only. The caller decides from
   the code if a retry can succeed.
 
@@ -891,7 +922,7 @@ examples. TODO: measure both.
 | The Worker evaluates no expression. | The partition of `from` computes each derived value (section 4.2.2). |
 | A partition continues only the reads that it owns. | `ownerCheck`, for the keys of its own shard group only. |
 | A partition continues during an import only with keys that it owns. | `read_source` runs the step on the source, and `ownerCheck` decides there. |
-| A wave sends at most one step to each partition. | The Worker groups the ready set of the wave with `resolveAll`. |
+| A wave sends at most one step to each partition. | The Worker groups the ready set of the wave with `FokosShardingClient.plan`. |
 | One step answer stays under the RPC limit. | A read that does not fit is `unprocessed` (section 4.2.15). |
 | A query in a result is complete. | A query that does not fit is `unprocessed` as a whole (section 4.2.7). |
 | The graph is read-only. | `apiGraphGetStep` is `readOnly: true` with the `read` admission tag. |
@@ -967,8 +998,8 @@ Two steps run at different times, so a write between them is visible to the seco
 
 ### Why does milestone 1 fail the whole graph on one failure?
 
-It keeps milestone 1 small. The step uses `fail_fast`, which the runtime already has. Milestone 3 adds the outcomes
-and the resume, and keeps `"throw"` as the default.
+It keeps milestone 1 small. The step already collects its failures, but the Worker throws the first. Milestone 3 adds
+the outcomes and the resume, and keeps `"throw"` as the default.
 
 ## Appendix A. Future designs
 

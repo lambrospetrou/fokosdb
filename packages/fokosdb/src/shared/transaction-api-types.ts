@@ -246,6 +246,8 @@ export type TransactGetItemsResult<Ts extends readonly unknown[] = never[]> = {
 
 // ─── The FokosDB contract ─────────────────────────────────────────────────────
 
+import type { ItemGraphReader } from "./graph/types.js";
+
 export interface ItemTransactor {
 	transactWriteItems(opts: TransactWriteItemsOptions): Promise<TransactWriteItemsResult>;
 	transactGetItems<Ts extends readonly unknown[] = never[]>(
@@ -256,4 +258,5 @@ export interface ItemTransactor {
 // The whole contract composes the single-item halves in `types.ts`, the transaction half above, and the
 // batch half in `batch-api-types.ts`, so it lives here: `types.ts` holds the item primitives that this
 // module builds on and must not import back from it.
-export interface FokosDBAPI extends ItemPutter, ItemGetter, ItemDeleter, ItemQuerier, ItemScanner, GsiReader, ItemTransactor, ItemBatcher {}
+export interface FokosDBAPI
+	extends ItemPutter, ItemGetter, ItemDeleter, ItemQuerier, ItemScanner, GsiReader, ItemTransactor, ItemBatcher, ItemGraphReader {}

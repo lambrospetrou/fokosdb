@@ -51,7 +51,7 @@ export type UpdateProbeResult = {
  */
 const SQLITE_EVALUATION_FAILURE = /: SQLITE_(ERROR|TOOBIG)$/;
 
-function asEvaluationFailure(error: unknown): never {
+export function asEvaluationFailure(error: unknown): never {
 	if (error instanceof ExpressionError) {
 		throw error;
 	}

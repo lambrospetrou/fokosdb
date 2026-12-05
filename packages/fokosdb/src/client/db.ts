@@ -27,6 +27,7 @@ import {
 	GsiQueryItemsResult,
 	GsiScanItemsOptions,
 	QuerySelect,
+	ReadResultItem,
 	ScanItemsOptions,
 	ScanItemsProjectedOptions,
 	ScanItemsResult,
@@ -83,6 +84,8 @@ import type {
 import { classifyBatchFailure, isRpcTooLarge, type BatchFailureOutcome } from "../shared/batch-failure.js";
 import { fitBatchResponse } from "../shared/batch-response.js";
 import type { FokosErrorCode } from "../shared/errors-operations.js";
+import type { GraphGetItemsOptions, GraphGetItemsResult, GraphOp } from "../shared/graph/types.js";
+import { runGraph, type GraphExecutorContext } from "./graph-executor.js";
 import type {
 	ExecutionFailureCode,
 	FokosDBAPI,
@@ -1039,6 +1042,41 @@ export class FokosDB implements FokosDBAPI {
 	 */
 	async batchGetItems<Ts extends readonly unknown[] = never[]>(opts: NoInfer<BatchGetItemsOptions<Ts>>): Promise<BatchGetItemsResult<Ts>> {
 		return (await withFokosErrors(async () => await this.#batchGetItems(opts))) as BatchGetItemsResult<Ts>;
+	}
+
+	/**
+	 * Reads a graph of named `get`, `query`, and `transactGet` operations, where an operation takes its
+	 * keys from the items of other operations. The partition that reads an item computes the values
+	 * that its dependents need. The first failed read fails the graph: the error keeps its own code, and
+	 * `attributes.graphGet` names the operation.
+	 */
+	async graphGetItems<Ops extends Record<string, GraphOp>>(opts: GraphGetItemsOptions & { ops: Ops }): Promise<GraphGetItemsResult<Ops>> {
+		return (await withFokosErrors(async () => await runGraph(this.#graphContext(), opts))) as GraphGetItemsResult<Ops>;
+	}
+
+	#graphContext(): GraphExecutorContext {
+		return {
+			partitions: this.#partitions,
+			gsi: (indexName) => {
+				validateGsiIndexName(indexName);
+				return this.#gsiClient(indexName);
+			},
+			limits: this.#limits,
+			transactGet: async (items) => await this.#transactGetItems({ items }),
+			decodeItem: (item, names, keys) => {
+				if ("projected" in item) {
+					invariant(names, "fokos/graphGetItems: projected result without a projection");
+					return { kind: "projected", data: projectedItemFromWireRow(names, item.projected) };
+				}
+				return { ...keys, ...item, ...decodeItemData(item.kind, item.data) } as ReadResultItem;
+			},
+			decodeQueryItems: (rpcItems, names, gsi) => {
+				const items: Array<QueryItemsResult["items"][number] | ProjectedReadItem> = [];
+				appendPageItems(items, rpcItems, names, gsi);
+				return items as ReadResultItem[];
+			},
+			withMetaSoFar,
+		};
 	}
 
 	/**

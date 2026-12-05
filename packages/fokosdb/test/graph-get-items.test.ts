@@ -1,0 +1,477 @@
+/**
+ * `graphGetItems`: the validation of the graph, the waves of `apiGraphGetStep`, the derived values that
+ * the partitions compute, `each`, the skip rules, and the errors.
+ */
+import { describe, expect, it, vi } from "vitest";
+import { FokosDB } from "../src/client/db.js";
+import { FokosError, FokosUnavailableError } from "../src/shared/errors.js";
+import { SHARDING_UNAVAILABLE_CODES } from "../src/sharding/errors.js";
+import type { GraphGetItemsResult, GraphOp } from "../src/shared/graph/types.js";
+import { kb, TARGET_WAIT } from "./partition-do/helpers.js";
+import { TestPartition } from "./partition-do/partition-harness.js";
+import { fokosErrorWith } from "./errors-matchers.js";
+import { controlledPartition, keysAcrossPartitions, makeDB, partitionNameOf, partitionRouter } from "./transactions/tx-helpers.js";
+
+const data = (path: string) => ({ ref: "data" as const, path });
+
+async function errorOf(fn: () => Promise<unknown>): Promise<FokosError> {
+	try {
+		await fn();
+	} catch (e) {
+		expect(FokosError.is(e), String(e)).toBe(true);
+		return e as FokosError;
+	}
+	throw new Error("expected an error");
+}
+
+/** The `data` of each item of a result, for a short check. */
+function dataOf(result: unknown): unknown {
+	const r = result as { item?: { data?: unknown }; items?: Array<{ data?: unknown }>; elements?: unknown[] };
+	if (r.elements) {
+		return r.elements.map(dataOf);
+	}
+	if (r.items) {
+		return r.items.map((item) => item.data);
+	}
+	return r.item?.data;
+}
+
+async function seedBlog(db: FokosDB): Promise<void> {
+	await Promise.all([
+		db.putItem({ hashKey: "slug#hello-world", data: { postKey: "post#42" } }),
+		db.putItem({
+			hashKey: "post#42",
+			sortKey: "meta",
+			data: {
+				title: "Hello",
+				authorId: "user#ada",
+				related: [{ id: "17" }, { id: "33", draft: true }, { id: "99" }, { other: 1 }],
+				tags: ["cloudflare", "databases"],
+			},
+		}),
+		...[1, 2, 3].map((i) => db.putItem({ hashKey: "post#42", sortKey: `comment#${i}`, data: { text: `c${i}` } })),
+		db.putItem({ hashKey: "user#ada", sortKey: "profile", data: { name: "Ada" } }),
+		db.putItem({ hashKey: "post#17", sortKey: "meta", data: { title: "Seventeen", commentCount: 2 } }),
+		db.putItem({ hashKey: "post#17", sortKey: "comment#1", data: { text: "a" } }),
+		db.putItem({ hashKey: "post#17", sortKey: "comment#2", data: { text: "b" } }),
+		db.putItem({ hashKey: "post#17", sortKey: "comment#3", data: { text: "c" } }),
+		db.putItem({ hashKey: "post#33", sortKey: "meta", data: { title: "Draft" } }),
+		db.putItem({ hashKey: "tag#cloudflare", sortKey: "p1", data: { t: "cf1" } }),
+		db.putItem({ hashKey: "tag#cloudflare", sortKey: "p2", data: { t: "cf2" } }),
+		db.putItem({ hashKey: "tag#databases", sortKey: "p1", data: { t: "db1" } }),
+	]);
+}
+
+const BLOG = {
+	slug: { op: "get", hashKey: "slug#hello-world", onNotFound: "fail", includeInResult: false },
+	post: { op: "get", hashKey: { from: "slug", path: "$.postKey" }, sortKey: "meta" },
+	comments: {
+		op: "query",
+		hashKey: { from: "post", key: "hashKey" },
+		sortKeyCondition: { op: "begins_with", prefix: "comment#" },
+		scanIndexForward: false,
+		limit: 2,
+	},
+	author: { op: "get", hashKey: { from: "post", path: "$.authorId" }, sortKey: "profile" },
+	related: {
+		op: "get",
+		each: { from: "post", path: "$.related" },
+		skipIf: { condition: { op: "eq", args: [data("$.draft"), { val: true }] } },
+		hashKey: { path: "$.id", prefix: "post#" },
+		sortKey: "meta",
+		projection: [{ expr: data("$.title"), as: "title" }],
+	},
+	relatedComments: {
+		op: "query",
+		each: { from: "related" },
+		skipIf: { condition: { op: "eq", args: [data("$.commentCount"), { val: 0 }] } },
+		hashKey: { key: "hashKey" },
+		sortKeyCondition: { op: "begins_with", prefix: "comment#" },
+		scanIndexForward: false,
+		limit: 2,
+	},
+	moreFromTags: {
+		op: "query",
+		each: { from: "post", path: "$.tags" },
+		hashKey: { path: "$", prefix: "tag#" },
+		scanIndexForward: false,
+		limit: 3,
+	},
+	nextInSeries: {
+		op: "query",
+		hashKey: { from: "post", path: "$.seriesId" },
+		sortKeyCondition: { op: "gt", value: { from: "post", path: "$.seriesPart", prefix: "part#" } },
+		limit: 1,
+		skipIf: { from: "post", condition: { op: "not_exists", args: [data("$.seriesId")] } },
+	},
+} satisfies Record<string, GraphOp>;
+
+describe.concurrent("FokosDB.graphGetItems", () => {
+	it("reads the page of a blog post in one call, one wave for each level", async () => {
+		const db = makeDB();
+		await seedBlog(db);
+
+		const { results, stats, meta } = await db.graphGetItems({ ops: BLOG });
+
+		expect(results.slug).toEqual({ outcome: "ok", count: 1 });
+		expect(results.post).toMatchObject({
+			outcome: "ok",
+			count: 1,
+			item: { hashKey: "post#42", sortKey: "meta", data: { title: "Hello" } },
+		});
+		expect(dataOf(results.comments)).toEqual([{ text: "c3" }, { text: "c2" }]);
+		expect(results.comments).toMatchObject({ outcome: "ok", count: 2, scannedCount: 2 });
+		expect(dataOf(results.author)).toEqual({ name: "Ada" });
+		// The draft is skipped, post#99 is absent, and the element without an id has no key.
+		expect(results.related).toEqual({
+			outcome: "ok",
+			count: 1,
+			elements: [
+				{ outcome: "ok", count: 1, partitionIndex: expect.any(Number), item: { kind: "projected", data: { title: "Seventeen" } } },
+				{ outcome: "skipped", reason: "skip_if" },
+				{ outcome: "ok", count: 0, partitionIndex: expect.any(Number) },
+				{ outcome: "skipped", reason: "null_key" },
+			],
+		});
+		expect(results.relatedComments).toMatchObject({
+			outcome: "ok",
+			count: 2,
+			elements: [
+				{ outcome: "ok", count: 2 },
+				{ outcome: "skipped", reason: "from_skipped" },
+				{ outcome: "skipped", reason: "from_not_found" },
+				{ outcome: "skipped", reason: "from_skipped" },
+			],
+		});
+		expect(dataOf(results.relatedComments)).toEqual([[{ text: "c" }, { text: "b" }], undefined, undefined, undefined]);
+		expect(dataOf(results.moreFromTags)).toEqual([[{ t: "cf2" }, { t: "cf1" }], [{ t: "db1" }]]);
+		expect(results.nextInSeries).toEqual({ outcome: "skipped", reason: "skip_if" });
+		// slug, then post, then comments, author, related, and moreFromTags, then relatedComments.
+		expect(stats).toMatchObject({ waves: 4, itemsRead: 1 + 1 + 2 + 1 + 1 + 2 + 3 });
+		expect(stats.stepRpcs).toBeGreaterThanOrEqual(4);
+		expect(stats.bytesRead).toBeGreaterThan(0);
+		const post = results.post as { partitionIndex: number };
+		expect(meta.partitions[post.partitionIndex]).toMatchObject({ servedByActorId: expect.any(String) });
+	});
+
+	it("types each result from its operation", async () => {
+		const db = makeDB();
+		await db.putItem({ hashKey: "t", data: { list: ["a"] } });
+		const {
+			results,
+		}: GraphGetItemsResult<{
+			one: { op: "get"; hashKey: string };
+			many: { op: "query"; each: { from: "one"; path: "$.list" }; hashKey: { path: "$" } };
+		}> = await db.graphGetItems({
+			ops: { one: { op: "get", hashKey: "t" }, many: { op: "query", each: { from: "one", path: "$.list" }, hashKey: { path: "$" } } },
+		});
+		if (results.one.outcome === "ok") {
+			expect(results.one.count).toBe(1);
+		}
+		if (results.many.outcome === "ok" && "elements" in results.many && results.many.elements) {
+			expect(results.many.elements).toHaveLength(1);
+		}
+	});
+
+	it("refuses a graph that is not valid, before any I/O", async () => {
+		const db = makeDB();
+		const cases: Array<[Record<string, GraphOp>, Record<string, unknown>?]> = [
+			[
+				{ a: { op: "get", hashKey: { from: "b", path: "$.k" } }, b: { op: "get", hashKey: { from: "a", path: "$.k" } } },
+				{ ops: ["a", "b"] },
+			],
+			[{ a: { op: "get", hashKey: { from: "nope", path: "$.k" } } }, { graphGet: { op: "a" } }],
+			[{ a: { op: "get", hashKey: { from: "a", path: "$.k" } } }],
+			[{ a: { op: "query", hashKey: "x" }, b: { op: "get", hashKey: { from: "a", path: "$.k" } } }, { graphGet: { op: "b" } }],
+			[{ a: { op: "get", hashKey: { path: "$.k" } } }],
+			[
+				{
+					a: { op: "get", hashKey: "a" },
+					b: { op: "get", hashKey: "b" },
+					c: {
+						op: "get",
+						hashKey: {
+							concat: [
+								{ from: "a", path: "$.x" },
+								{ from: "b", path: "$.y" },
+							],
+						},
+					},
+				},
+			],
+			[
+				{
+					a: { op: "query", hashKey: "a" },
+					s: { op: "get", hashKey: "s" },
+					c: { op: "get", each: { from: "a" }, hashKey: { from: "s", path: "$.u" } },
+				},
+			],
+			[{ a: { op: "query", hashKey: "a" }, c: { op: "get", each: { from: "a" }, hashKey: { from: "a", path: "$.u" } } }],
+			[{ a: { op: "get", hashKey: "a" }, c: { op: "get", each: { from: "a", path: "$.l" }, hashKey: { key: "hashKey" } } }],
+			[{ a: { op: "get", hashKey: "a", index: "byX" } as unknown as GraphOp }],
+			[
+				{
+					a: { op: "get", hashKey: "a" },
+					t: { op: "transactGet", each: { from: "a", path: "$.l" }, items: [{ hashKey: "x" }] } as unknown as GraphOp,
+				},
+			],
+			[{ a: { op: "query", hashKey: "a", limit: 0 } }],
+			[{ a: { op: "nope", hashKey: "a" } as unknown as GraphOp }],
+			[
+				{
+					a: { op: "query", hashKey: "a" },
+					b: { op: "query", each: { from: "a" }, hashKey: { key: "hashKey" } },
+					c: { op: "get", each: { from: "b" }, hashKey: "x" },
+				},
+			],
+		];
+		for (const [ops, attributes] of cases) {
+			await expect(db.graphGetItems({ ops }), JSON.stringify(ops)).rejects.toThrow(fokosErrorWith("graph_invalid", attributes));
+		}
+		await expect(db.graphGetItems({ ops: { a: { op: "get", hashKey: "a", projection: [] } } })).rejects.toThrow(
+			fokosErrorWith("expression_invalid"),
+		);
+	});
+
+	it("skips a dependent of an absent item, and fails the graph with onNotFound: fail", async () => {
+		const db = makeDB();
+		const ops = {
+			a: { op: "get", hashKey: "absent" },
+			b: { op: "get", hashKey: { from: "a", path: "$.k" } },
+			c: { op: "get", hashKey: { from: "b", path: "$.k" } },
+		} satisfies Record<string, GraphOp>;
+		const { results } = await db.graphGetItems({ ops });
+		expect(results).toEqual({
+			a: { outcome: "ok", count: 0, partitionIndex: 0 },
+			b: { outcome: "skipped", reason: "from_not_found" },
+			c: { outcome: "skipped", reason: "from_skipped" },
+		});
+
+		const err = await errorOf(() => db.graphGetItems({ ops: { ...ops, a: { ...ops.a, onNotFound: "fail" } } }));
+		expect(err.code).toBe("graph_item_not_found");
+		expect(err.attributes.graphGet).toEqual({ op: "a" });
+		expect((err as FokosError & { meta?: unknown }).meta).toMatchObject({ partitions: [expect.anything()] });
+	});
+
+	it("skips with missing_path and null_key, and fails with onMissing: fail and a key that cannot be a key", async () => {
+		const db = makeDB();
+		await db.putItem({ hashKey: "src", data: { nul: null, num: 7, obj: { a: 1 }, list: "not a list" } });
+		await db.putItem({ hashKey: "user#7", data: { ok: true } });
+		const read = async (ops: Record<string, GraphOp>): Promise<Record<string, unknown>> =>
+			(await db.graphGetItems({ ops: { src: { op: "get", hashKey: "src" } as GraphOp, ...ops } })).results;
+
+		expect((await read({ d: { op: "get", hashKey: { from: "src", path: "$.absent" } } })).d).toEqual({
+			outcome: "skipped",
+			reason: "missing_path",
+		});
+		expect((await read({ d: { op: "get", hashKey: { from: "src", path: "$.nul" } } })).d).toEqual({
+			outcome: "skipped",
+			reason: "null_key",
+		});
+		expect((await read({ d: { op: "get", hashKey: { from: "src", path: "$.absent", prefix: "x#" } } })).d).toEqual({
+			outcome: "skipped",
+			reason: "missing_path",
+		});
+		// A number joins the text around it as its decimal text.
+		expect(dataOf((await read({ d: { op: "get", hashKey: { from: "src", path: "$.num", prefix: "user#" } } })).d)).toEqual({ ok: true });
+
+		const missing = await errorOf(() => read({ d: { op: "get", hashKey: { from: "src", path: "$.absent" }, onMissing: "fail" } }));
+		expect(missing.code).toBe("graph_missing_path");
+		expect(missing.attributes.graphGet).toEqual({ op: "d" });
+		for (const path of ["$.num", "$.obj"]) {
+			const invalid = await errorOf(() => read({ d: { op: "get", hashKey: { from: "src", path } } }));
+			expect(invalid.code, path).toBe("graph_invalid_key");
+		}
+		const empty = await errorOf(() => read({ d: { op: "get", hashKey: { from: "src", path: "$.list", suffix: "" }, sortKey: "" } }));
+		expect(empty.code).toBe("graph_invalid_key");
+		expect(empty.attributes.keyCode).toBe("sort_key_empty");
+
+		const notArray = await errorOf(() => read({ d: { op: "get", each: { from: "src", path: "$.list" }, hashKey: { path: "$" } } }));
+		expect(notArray.code).toBe("graph_each_not_array");
+		expect((await read({ d: { op: "get", each: { from: "src", path: "$.absent" }, hashKey: { path: "$" } } })).d).toEqual({
+			outcome: "skipped",
+			reason: "missing_path",
+		});
+	});
+
+	it("runs each over a query, a transactGet with derived keys, and includeInResult: false", async () => {
+		const db = makeDB();
+		await Promise.all([
+			db.putItem({ hashKey: "user#7", sortKey: "order#123", data: { paymentId: "pay#9" } }),
+			...[1, 2, 3].map((i) => db.putItem({ hashKey: "user#7", sortKey: `order#123#line#${i}`, data: { productId: String(i * 10) } })),
+			db.putItem({ hashKey: "product#10", sortKey: "meta", data: { name: "ten" } }),
+			db.putItem({ hashKey: "product#30", sortKey: "meta", data: { name: "thirty" } }),
+			db.putItem({ hashKey: "pay#9", sortKey: "payment", data: { amount: 5 } }),
+		]);
+		const { results, stats } = await db.graphGetItems({
+			ops: {
+				order: { op: "get", hashKey: "user#7", sortKey: "order#123", onNotFound: "fail" },
+				lines: {
+					op: "query",
+					hashKey: { from: "order", key: "hashKey" },
+					sortKeyCondition: { op: "begins_with", prefix: { from: "order", key: "sortKey", suffix: "#line#" } },
+					includeInResult: false,
+				},
+				products: { op: "get", each: { from: "lines" }, hashKey: { path: "$.productId", prefix: "product#" }, sortKey: "meta" },
+				payment: {
+					op: "transactGet",
+					items: [
+						{ hashKey: { from: "order", path: "$.paymentId" }, sortKey: "payment" },
+						{ hashKey: { from: "order", path: "$.paymentId" }, sortKey: "refunds" },
+					],
+				},
+			},
+		});
+		expect(results.lines).toEqual({ outcome: "ok", count: 3 });
+		expect(dataOf(results.products)).toEqual([{ name: "ten" }, undefined, { name: "thirty" }]);
+		expect(results.products).toMatchObject({ count: 2 });
+		expect(results.payment).toMatchObject({
+			outcome: "ok",
+			count: 1,
+			items: [{ item: { data: { amount: 5 } }, partitionIndex: expect.any(Number) }, { partitionIndex: expect.any(Number) }],
+		});
+		expect(stats.waves).toBe(3);
+	});
+
+	it("fails the graph with the error of a step, and names the operation", async () => {
+		const db = makeDB({ controlled: true });
+		const [first, second] = keysAcrossPartitions(db, 2, "graph-fail");
+		await db.putItem({ ...first, data: { next: second.hashKey } });
+		const ops = {
+			a: { op: "get", ...first },
+			b: { op: "get", hashKey: { from: "a", path: "$.next" }, sortKey: second.sortKey },
+		} satisfies Record<string, GraphOp>;
+		await controlledPartition(db, second).testTxResponse("apiGraphGetStep", { error: "Network connection lost.", times: 1 });
+		const transport = await errorOf(() => db.graphGetItems({ ops }));
+		expect(transport.attributes.graphGet).toEqual({ op: "b" });
+		expect((transport as FokosError & { meta?: { partitions: unknown[] } }).meta?.partitions).toHaveLength(1);
+
+		// A failure in the answer keeps the class and the code of its error.
+		const migrating = new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, { message: "split" });
+		await controlledPartition(db, second).testTxResponse("apiGraphGetStep", {
+			value: {
+				value: {
+					answers: [],
+					failed: [{ opIndexes: [0], code: "partition_migrating", partitionIndex: 0, error: FokosError.toWire(migrating) }],
+					partitions: [{ actorId: "stand-in", hashDepth: 0 }],
+				},
+				routing: {
+					servedBy: [
+						{ ref: { partitionId: "00", doName: "stand-in" }, actorId: "stand-in", hashDepth: 0, rangeDepth: 0, role: "executed" },
+					],
+					forwardCount: 0,
+					servedByTruncated: false,
+				},
+			},
+			times: 1,
+		});
+		const failed = await errorOf(() => db.graphGetItems({ ops }));
+		expect(failed).toBeInstanceOf(FokosUnavailableError);
+		expect(failed.code).toBe("partition_migrating");
+		expect(failed.error_id).toBe(migrating.error_id);
+		expect(failed.attributes.graphGet).toEqual({ op: "b" });
+
+		const { results } = await db.graphGetItems({ ops });
+		expect(results.b).toEqual({ outcome: "ok", count: 0, partitionIndex: 1 });
+	});
+
+	it("reads the same key for two elements, and answers an each over an empty array", async () => {
+		const db = makeDB();
+		await db.putItem({ hashKey: "src", data: { same: ["k", "k"], none: [] } });
+		await db.putItem({ hashKey: "k", data: { n: 1 } });
+		const { results } = await db.graphGetItems({
+			ops: {
+				src: { op: "get", hashKey: "src" },
+				same: { op: "get", each: { from: "src", path: "$.same" }, hashKey: { path: "$" } },
+				sameQuery: { op: "query", each: { from: "src", path: "$.same" }, hashKey: { path: "$" } },
+				none: { op: "get", each: { from: "src", path: "$.none" }, hashKey: { path: "$" } },
+				noneAfter: { op: "query", each: { from: "none" }, hashKey: { key: "hashKey" } },
+			},
+		});
+		expect(dataOf(results.same)).toEqual([{ n: 1 }, { n: 1 }]);
+		expect(dataOf(results.sameQuery)).toEqual([[{ n: 1 }], [{ n: 1 }]]);
+		expect(results.none).toEqual({ outcome: "ok", count: 0, elements: [] });
+		expect(results.noneAfter).toEqual({ outcome: "ok", count: 0, elements: [] });
+	});
+
+	it("reads many partitions in one wave, with one step for each partition", async () => {
+		const db = makeDB();
+		const keys = keysAcrossPartitions(db, 4, "graph-fan");
+		await db.putItem({ hashKey: "list", data: { keys: keys.map((k) => k.hashKey) } });
+		await Promise.all(keys.map((k, i) => db.putItem({ hashKey: k.hashKey, data: { i } })));
+		const { results, stats } = await db.graphGetItems({
+			ops: { list: { op: "get", hashKey: "list" }, each: { op: "get", each: { from: "list", path: "$.keys" }, hashKey: { path: "$" } } },
+		});
+		expect(dataOf(results.each)).toEqual([{ i: 0 }, { i: 1 }, { i: 2 }, { i: 3 }]);
+		expect(stats.waves).toBe(2);
+		const names = new Set(keys.map((k) => partitionNameOf(db, { hashKey: k.hashKey })));
+		expect(stats.stepRpcs).toBeLessThanOrEqual(1 + names.size);
+	});
+
+	it("reads a query of a promoted hash key over its range tree, and computes the values of its items", async () => {
+		const db = new FokosDB({
+			table: { name: `graph.${crypto.randomUUID()}`, ns: "PARTITION_DO", nsTx: "TRANSACTION_COORDINATOR_DO", rootTreesN: 1, hashSplitN: 2 },
+			rangeSplitN: 2,
+			rangeSplitConditions: { maxSizeMb: 1 },
+		});
+		await Promise.all([
+			...[1, 2, 3, 4].map((i) => db.putItem({ hashKey: "feed", sortKey: `e${i}`, data: { target: `t${i}` } })),
+			...[1, 2, 3, 4].map((i) => db.putItem({ hashKey: `t${i}`, data: { n: i } })),
+		]);
+		const ops = {
+			feed: { op: "query", hashKey: "feed", sortKeyCondition: { op: "begins_with", prefix: "e" }, limit: 3, includeInResult: false },
+			targets: { op: "get", each: { from: "feed" }, hashKey: { path: "$.target" } },
+		} satisfies Record<string, GraphOp>;
+		const before = await db.graphGetItems({ ops });
+		expect(dataOf(before.results.targets)).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+
+		const root = TestPartition.at(partitionRouter(db).rootContext(kb("feed")));
+		await root.rpc.debugForcePromoteKey(root.ctx, { hashKey: kb("feed") });
+		const rangeRoot = await root.awaitPromoted("feed");
+		await rangeRoot.triggerRangeSplit((i) => `f${String(i).padStart(4, "0")}`);
+		await rangeRoot.awaitSplitCompleted();
+
+		const after = await db.graphGetItems({ ops });
+		expect(after.results.feed).toEqual({ outcome: "ok", count: 3 });
+		expect(dataOf(after.results.targets)).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+	});
+
+	it("queries a GSI, and gets the base items from its entries", async () => {
+		const db = new FokosDB({
+			table: {
+				name: `graphgsi.${crypto.randomUUID()}`,
+				ns: "PARTITION_DO",
+				nsTx: "TRANSACTION_COORDINATOR_DO",
+				nsMat: "GSI_MATERIALIZATION_DO",
+				rootTreesN: 2,
+				hashSplitN: 2,
+			},
+			captureChanges: true,
+		});
+		await db.putItem({ hashKey: "o1", sortKey: "s", data: { status: "OPEN", at: "t1", owner: "u", id: "o1" } });
+		await db.putItem({ hashKey: "o2", sortKey: "s", data: { status: "OPEN", at: "t2", owner: "u", id: "o2" } });
+		await vi.waitFor(
+			async () => expect((await db.gsi("byStatus").queryItems({ queries: [{ hashKey: "OPEN" }] })).items).toHaveLength(2),
+			TARGET_WAIT,
+		);
+		const { results } = await db.graphGetItems({
+			ops: {
+				open: { op: "query", index: "byStatus", hashKey: "OPEN", sortKeyCondition: { op: "gte", value: "t1" } },
+				// The GSI keeps the attributes of the base item, so `$.id` gives the key of the base item.
+				orders: { op: "get", each: { from: "open" }, hashKey: { path: "$.id" }, sortKey: "s" },
+				// `{ key: "sortKey" }` of a GSI entry is the GSI sort key.
+				byAt: { op: "get", each: { from: "open" }, hashKey: { key: "sortKey", prefix: "at#" } },
+			},
+		});
+		expect(results.open).toMatchObject({
+			outcome: "ok",
+			count: 2,
+			items: [
+				{ sortKey: "t1", baseHashKey: "o1" },
+				{ sortKey: "t2", baseHashKey: "o2" },
+			],
+		});
+		expect(dataOf(results.orders)).toMatchObject([{ at: "t1" }, { at: "t2" }]);
+		expect(results.byAt).toMatchObject({ outcome: "ok", count: 0 });
+	});
+});

@@ -51,6 +51,7 @@ import {
 	type StoredItem,
 	type ScanCursor,
 	type PromotedKeyStatus,
+	type QueryCandidateConsumer,
 } from "../shared/partition/partition-store.js";
 import type { RepartitionState } from "../sharding/sharding-store.js";
 import {
@@ -126,8 +127,23 @@ import { CONDITION_CHECK_CODES } from "../shared/errors-operations.js";
 import type { ConditionEvaluationResult } from "../shared/expression/runtime.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES } from "../sharding/errors.js";
 import { classifyBatchFailure } from "../shared/batch-failure.js";
-import { mergeBatchParts, withOffset, type BatchFailure } from "../shared/batch-merge.js";
+import { mergeBatchParts, raiserPartition, withOffset, type BatchFailure } from "../shared/batch-merge.js";
 import { fitBatchResponse } from "../shared/batch-response.js";
+import { compareStorageKeys } from "../sharding/storage-position.js";
+import { MAX_EVALUATED_BYTES_PER_PAGE } from "../shared/query/page-budget.js";
+import { computeOnElements, computeOnItem, type ComputeMetrics } from "../shared/partition/graph-compute.js";
+import { withExpressionErrors } from "../shared/errors-operations.js";
+import type {
+	GraphCompute,
+	GraphComputed,
+	GraphComputedRow,
+	GraphStepAnswer,
+	GraphStepGet,
+	GraphStepQuery,
+	GraphStepRequest,
+	GraphStepResponse,
+} from "../shared/graph/wire.js";
+import { stepQueryScan } from "../shared/graph/wire.js";
 
 // ─── item RPC types ───────────────────────────────────────────────────────────
 
@@ -287,6 +303,8 @@ export type QueryItemsRpcRequest = {
 	select: QuerySelect;
 	/** The filter and the projection, as expression trees, or null for a request with neither. */
 	plan: QueryExpressions | null;
+	/** The values that `graphGetItems` computes over each matched item, for the operations that depend on the query. */
+	graphComputes?: readonly GraphCompute[];
 };
 
 /** The entry of one leaf scan, with its counts. `itemCount` is the number of items of the response that the leaf gave. */
@@ -313,6 +331,8 @@ export type QueryItemsRpcResponse = {
 	 * a leaf are one contiguous block of `items`. Routers appear in the envelope only.
 	 */
 	partitions: LeafMetrics[];
+	/** With `graphComputes`: for each compute, one row for each matched item, in item order. */
+	graphComputed?: GraphComputedRow[][];
 };
 
 /** A scan of the storage interval `[start, end)`, which crosses routingHashes. */
@@ -403,6 +423,7 @@ export type PartitionOps = {
 	apiQueryItems: { req: QueryItemsRpcRequest; res: QueryItemsRpcResponse; span: QueryItemsSpan };
 	apiScanItems: { req: ScanItemsRpcRequest; res: ScanItemsRpcResponse };
 	apiBatchGetItems: { req: BatchGetItemsRpcRequest; res: BatchGetItemsRpcResponse };
+	apiGraphGetStep: { req: GraphStepRequest; res: GraphStepResponse };
 	apiBatchWriteItems: { req: BatchWriteItemsRpcRequest; res: BatchWriteItemsRpcResponse };
 	gsiWriteEntries: { req: GsiWriteEntriesRequest; res: GsiWriteEntriesResponse };
 	txPrepare: { req: PrepareRequest; res: PrepareResponse };
@@ -445,6 +466,19 @@ const NO_SORT_KEY = KeyCodec.encodeOptional(undefined);
 type ItemRead = { found?: { item: GetItemRpcItem; bytes: number }; rowsRead: number; rowsWritten: number };
 
 const keyOf = (item: TransactionItemKey) => ({ hashKey: item.hashKey, sortKey: item.sortKey });
+
+/** The estimated bytes of the computed cells of one answer of `graphGetItems`. */
+function computedBytes(computed: readonly GraphComputed[] | undefined): number {
+	let bytes = 0;
+	for (const c of computed ?? []) {
+		if ("rows" in c) {
+			for (const row of c.rows) {
+				bytes += 1 + estimateProjectedRowBytes(row.cells);
+			}
+		}
+	}
+	return bytes;
+}
 const rowKeyOf = (row: { hk: KeyBytes; sk: KeyBytes }) => ({ hashKey: row.hk, sortKey: row.sk });
 
 export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
@@ -614,6 +648,9 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 	async apiBatchGetItems(ctx: FokosDBRouteContext, req: BatchGetItemsRpcRequest) {
 		return await this.#api("apiBatchGetItems", ctx, req);
+	}
+	async apiGraphGetStep(ctx: FokosDBRouteContext, req: GraphStepRequest) {
+		return await this.#api("apiGraphGetStep", ctx, req);
 	}
 	async apiBatchWriteItems(ctx: FokosDBRouteContext, req: BatchWriteItemsRpcRequest) {
 		return await this.#api("apiBatchWriteItems", ctx, req);
@@ -1030,6 +1067,25 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				readOnly: true,
 				admissionTag: "read",
 				local: (req) => this.batchGetLocal(req),
+			},
+			// One step of `graphGetItems`: gets and queries of many operations. A query routes by the start of
+			// its interval, and runs here only when this partition owns the whole interval.
+			apiGraphGetStep: {
+				footprint: (req) =>
+					req.items.map((read) => ({
+						kind: "item",
+						key: { hashKey: read.hashKey, sortKey: read.kind === "get" ? read.sortKey : (read.interval.lower?.value ?? NO_SORT_KEY) },
+					})),
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "collect",
+					split: (req, _spans, footprintIndexes) => ({ ...req, items: footprintIndexes.map((i) => req.items[i]) }),
+					merge: (parts) => this.mergeGraphStep(parts),
+				},
+				whileMigrating: "read_source",
+				readOnly: true,
+				admissionTag: "read",
+				local: (req, call) => this.graphStepLocal(req, call),
 			},
 			// The handler checks the size of the partition itself, so a partition above its cap still
 			// applies the deletes of a batch: the admission tag is one that `admit` allows.
@@ -1786,6 +1842,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			budget: req,
 			estimateResponseBytes: (item) => (Array.isArray(item) ? estimateProjectedRowBytes(item) : estimateItemBytes(item)),
 		});
+		const matchedKeys = req.graphComputes === undefined ? undefined : this.collectMatchedKeys(collector);
 		const { rowsRead, rowsWritten } = this.#store.scanQueryPage(
 			{
 				routingHash: this.fokos.routingHashForKey(hk),
@@ -1801,13 +1858,17 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				select: req.select,
 				plan: req.plan,
 			},
-			collector.consume,
+			matchedKeys?.consume ?? collector.consume,
 		);
 		const page = collector.state;
+		const metrics = { rowsRead, rowsWritten };
+		const graphComputed =
+			matchedKeys === undefined ? undefined : this.computeOverKeys(req.graphComputes!, req.hashKey, matchedKeys.keys, metrics);
 
 		// A leaf (hash leaf or non-split range partition) is the only kind of DO that scans rows, so it
 		// is the only kind that contributes a `partitions` entry. Routers appear in the envelope only.
 		return {
+			...(graphComputed === undefined ? {} : { graphComputed }),
 			items: page.items,
 			count: page.count,
 			scannedCount: page.scannedCount,
@@ -1816,8 +1877,239 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			rowsReturned: page.rowsReturned,
 			lastEvaluatedCursor: page.lastEvaluatedCursor,
 			nextCursor: page.nextCursor,
-			partitions: [{ ...this.answered({ rowsRead, rowsWritten })[0], itemCount: page.items.length }],
+			partitions: [{ ...this.answered(metrics)[0], itemCount: page.items.length }],
 		};
+	}
+
+	/**
+	 * A consumer that passes each candidate to `collector`, and keeps the sort key of each matched
+	 * candidate that entered the page. The page takes a candidate when its evaluated count grows.
+	 */
+	private collectMatchedKeys(collector: ReturnType<typeof createQueryPageCollector>): {
+		consume: QueryCandidateConsumer;
+		keys: KeyBytes[];
+	} {
+		const keys: KeyBytes[] = [];
+		const consume: QueryCandidateConsumer = (hk, sk, itemBytes, matched, decodePayload) => {
+			const before = collector.state.scannedCount;
+			const more = collector.consume(hk, sk, itemBytes, matched, decodePayload);
+			if (matched && collector.state.scannedCount > before) {
+				keys.push(sk);
+			}
+			return more;
+		};
+		return { consume, keys };
+	}
+
+	/** For each compute, one row for each item of `hashKey` with a sort key in `sortKeys`, in order. */
+	private computeOverKeys(
+		computes: readonly GraphCompute[],
+		hashKey: KeyBytes,
+		sortKeys: readonly KeyBytes[],
+		metrics: ComputeMetrics,
+	): GraphComputedRow[][] {
+		const routingHash = this.fokos.routingHashForKey(hashKey);
+		const gsi = isGsiShardGroup(this.fokos.routeContext().topology.shardGroup);
+		return computes.map((compute) =>
+			sortKeys.map((sk) => {
+				const row = withExpressionErrors(() => computeOnItem(this.ctx.storage, compute, { routingHash, hk: hashKey, sk }, gsi, metrics));
+				invariant(row !== undefined, "fokos/partition.graph: a matched item of a query is absent in the same handler call");
+				return row;
+			}),
+		);
+	}
+
+	/**
+	 * Runs the reads of one step of `graphGetItems`, in request order, as one snapshot of this
+	 * partition. Each read adds its computes. A read that does not fit in the answer, and each read after
+	 * it, is \`unprocessed\` with \`response_too_large\`. A read that throws fails alone.
+	 */
+	private graphStepLocal(req: GraphStepRequest, call: FokosLocalCall): GraphStepResponse {
+		const out: GraphStepResponse = { answers: [], failed: [], partitions: [] };
+		const metrics: ComputeMetrics = { rowsRead: 0, rowsWritten: 0 };
+		let remaining = Math.min(req.maxResponseBytes, MAX_PAYLOAD_BYTES_PER_BATCH);
+		const tooLarge: number[] = [];
+		for (const read of req.items) {
+			if (tooLarge.length > 0) {
+				tooLarge.push(read.opIndex);
+				continue;
+			}
+			let answer: GraphStepAnswer | "too_large";
+			try {
+				answer = read.kind === "get" ? this.graphGetLocal(read, metrics) : this.graphQueryLocal(read, call, metrics, remaining);
+			} catch (e) {
+				const error = FokosError.wrap(e);
+				out.failed.push({ opIndexes: [read.opIndex], code: error.code, partitionIndex: 0, error: FokosError.toWire(error) });
+				continue;
+			}
+			if (answer === "too_large" || (answer.bytes > remaining && out.answers.length > 0)) {
+				tooLarge.push(read.opIndex);
+				continue;
+			}
+			remaining -= answer.bytes;
+			out.answers.push(answer);
+		}
+		if (tooLarge.length > 0) {
+			out.failed.push({ opIndexes: tooLarge, code: "response_too_large", partitionIndex: 0 });
+		}
+		out.partitions = this.answered(metrics);
+		return out;
+	}
+
+	private graphGetLocal(read: GraphStepGet, metrics: ComputeMetrics): GraphStepAnswer {
+		const routingHash = this.fokos.routingHashForKey(read.hashKey);
+		let found: boolean;
+		let item: GetItemRpcItem | undefined;
+		let bytes = 0;
+		if (read.omitItem) {
+			const stamp = this.#store.getItemStamp(routingHash, read.hashKey, read.sortKey);
+			metrics.rowsRead += stamp.rowsRead;
+			found = stamp.row !== undefined;
+		} else {
+			const r = this.readItem(read.hashKey, read.sortKey, read.projection);
+			metrics.rowsRead += r.rowsRead;
+			metrics.rowsWritten += r.rowsWritten;
+			found = r.found !== undefined;
+			item = r.found?.item;
+			bytes = r.found?.bytes ?? 0;
+		}
+		const computed = this.graphComputesOf(read.computes, found, { routingHash, hk: read.hashKey, sk: read.sortKey }, metrics);
+		return {
+			opIndex: read.opIndex,
+			partitionIndex: 0,
+			kind: "get",
+			found,
+			...(item === undefined ? {} : { item }),
+			...(computed === undefined ? {} : { computed }),
+			bytes: bytes + computedBytes(computed),
+		};
+	}
+
+	/** The computes of a get: none for an absent item, else one answer for each. */
+	private graphComputesOf(
+		computes: readonly GraphCompute[] | undefined,
+		found: boolean,
+		key: { routingHash: RoutingHash; hk: KeyBytes; sk: KeyBytes },
+		metrics: ComputeMetrics,
+	): GraphComputed[] | undefined {
+		if (computes === undefined || computes.length === 0) {
+			return undefined;
+		}
+		const gsi = isGsiShardGroup(this.fokos.routeContext().topology.shardGroup);
+		return computes.map((compute): GraphComputed => {
+			if (!found) {
+				return { rows: [] };
+			}
+			if (compute.scope === "elements") {
+				return withExpressionErrors(() => computeOnElements(this.ctx.storage, compute, key, gsi, metrics));
+			}
+			const row = withExpressionErrors(() => computeOnItem(this.ctx.storage, compute, key, gsi, metrics));
+			invariant(row !== undefined, "fokos/partition.graph: a found item is absent in the same handler call");
+			return { rows: [row] };
+		});
+	}
+
+	/**
+	 * A query of a step. It runs only when this partition owns its whole interval, so the query is
+	 * complete here. Else the answer is \`deferred\`. A query that a byte budget stops before its limit
+	 * or the end of its interval does not fit.
+	 */
+	private graphQueryLocal(
+		read: GraphStepQuery,
+		call: FokosLocalCall,
+		metrics: ComputeMetrics,
+		remaining: number,
+	): GraphStepAnswer | "too_large" {
+		const routingHash = this.fokos.routingHashForKey(read.hashKey);
+		const interval = sortKeyStorageInterval(routingHash, read.hashKey, read.interval);
+		const sliceEnd = call.ownedSliceEnd(interval.start);
+		const owned = sliceEnd === null || (interval.end !== null && compareStorageKeys(interval.end, sliceEnd) <= 0);
+		if (!owned) {
+			return { opIndex: read.opIndex, partitionIndex: 0, kind: "deferred", bytes: 0 };
+		}
+		const { select, plan } = stepQueryScan(read);
+		const collector = createQueryPageCollector({
+			select,
+			budget: {
+				remainingEvaluatedItems: read.limit,
+				remainingEvaluatedBytes: MAX_EVALUATED_BYTES_PER_PAGE,
+				remainingResponseBytes: remaining,
+				allowOversizedFirstItem: false,
+			},
+			estimateResponseBytes: (item) => (Array.isArray(item) ? estimateProjectedRowBytes(item) : estimateItemBytes(item)),
+		});
+		const matched = read.computes === undefined || read.computes.length === 0 ? undefined : this.collectMatchedKeys(collector);
+		const scan = this.#store.scanQueryPage(
+			{
+				routingHash,
+				hk: read.hashKey,
+				lower: read.interval.lower?.value ?? NO_SORT_KEY,
+				lowerInclusive: read.interval.lower?.inclusive ?? true,
+				upper: read.interval.upper?.value ?? null,
+				upperInclusive: read.interval.upper?.inclusive ?? false,
+				cursor: null,
+				direction: read.direction,
+				limit: read.limit + 1,
+				select,
+				plan,
+			},
+			matched?.consume ?? collector.consume,
+		);
+		metrics.rowsRead += scan.rowsRead;
+		metrics.rowsWritten += scan.rowsWritten;
+		const page = collector.state;
+		if (page.nextCursor !== null && page.scannedCount < read.limit) {
+			return "too_large";
+		}
+		const rows = matched === undefined ? undefined : this.computeOverKeys(read.computes!, read.hashKey, matched.keys, metrics);
+		const computed = rows?.map((r): GraphComputed => ({ rows: r }));
+		return {
+			opIndex: read.opIndex,
+			partitionIndex: 0,
+			kind: "query",
+			items: page.items,
+			count: page.count,
+			scannedCount: page.scannedCount,
+			...(computed === undefined ? {} : { computed }),
+			bytes: page.responseBytes + computedBytes(computed),
+		};
+	}
+
+	/**
+	 * Joins the parts of a step, as \`mergeBatchParts\` does. A failed part gives all its reads one failure
+	 * with its error. Each part fits in the limit, but the parts together can go above it, so the merge
+	 * applies the limit again.
+	 */
+	private mergeGraphStep(
+		parts: Array<FokosPart<GraphStepRequest, GraphStepResponse> | FokosPartFailure<GraphStepRequest>>,
+	): GraphStepResponse {
+		const out: GraphStepResponse = { answers: [], failed: [], partitions: [] };
+		for (const part of parts) {
+			const offset = out.partitions.length;
+			if ("result" in part) {
+				out.answers.push(...part.result.answers.map((entry) => withOffset(entry, offset)));
+				out.failed.push(...part.result.failed.map((entry) => withOffset(entry, offset)));
+				out.partitions.push(...part.result.partitions);
+				continue;
+			}
+			const entry = part.target === "local" ? this.selfPartition() : raiserPartition(part.error);
+			if (entry) {
+				out.partitions.push(entry);
+			}
+			const error = FokosError.wrap(part.error);
+			out.failed.push({
+				opIndexes: part.request.items.map((item) => item.opIndex),
+				code: error.code,
+				error: FokosError.toWire(error),
+				...(entry ? { partitionIndex: offset } : {}),
+			});
+		}
+		const { kept, dropped } = fitBatchResponse(out.answers, Math.min(...parts.map((part) => part.request.maxResponseBytes)));
+		out.answers = kept;
+		for (const { opIndex, partitionIndex } of dropped) {
+			out.failed.push({ opIndexes: [opIndex], code: "response_too_large", partitionIndex });
+		}
+		return out;
 	}
 
 	/**
@@ -2213,6 +2505,7 @@ async function walkRangeVisits(
 		lastEvaluatedCursor: null,
 		nextCursor: null,
 		partitions: [],
+		...(req.graphComputes === undefined ? {} : { graphComputed: req.graphComputes.map(() => []) }),
 	};
 
 	// The visits that can contribute to this page: they intersect the query interval, and they are not
@@ -2247,6 +2540,7 @@ async function walkRangeVisits(
 			out.items.push(...part.items);
 		}
 		out.partitions.push(...part.partitions);
+		part.graphComputed?.forEach((rows, k) => out.graphComputed![k].push(...rows));
 		out.count += part.count;
 		out.scannedCount += part.scannedCount;
 		out.evaluatedBytes += part.evaluatedBytes;

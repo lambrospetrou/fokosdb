@@ -520,6 +520,11 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	batch_payload_too_large: "v3pw8k",
 	gsi_index_name_invalid: "dnzhwt",
 	test_rpc_disabled: "d49sed",
+	graph_invalid: "9dftux",
+	graph_item_not_found: "jhrsy7",
+	graph_missing_path: "gm8bub",
+	graph_each_not_array: "ybhjq8",
+	graph_invalid_key: "w8gwgs",
 });
 
 export const EXPRESSION_CODES = defineCodes("FokosExpressionError", "caller", 400, {

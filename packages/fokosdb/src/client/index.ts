@@ -103,6 +103,39 @@ export type {
 	ItemBatcher,
 } from "../shared/batch-api-types.js";
 
+// ─── Graph reads ──────────────────────────────────────────────────────────────
+
+export type {
+	GraphCondition,
+	GraphDerivedValue,
+	GraphEach,
+	GraphEachOk,
+	GraphGetItemsOptions,
+	GraphGetItemsResult,
+	GraphGetItemsStats,
+	GraphGetOk,
+	GraphGetOp,
+	GraphGetResult,
+	GraphNotRun,
+	GraphOk,
+	GraphOmittedOk,
+	GraphOp,
+	GraphOpCommon,
+	GraphQueryOk,
+	GraphQueryOp,
+	GraphQueryResult,
+	GraphResult,
+	GraphResultOf,
+	GraphSkipped,
+	GraphSkipReason,
+	GraphSortKeyCondition,
+	GraphTransactGetOk,
+	GraphTransactGetOp,
+	GraphUnprocessed,
+	GraphValueSource,
+	ItemGraphReader,
+} from "../shared/graph/types.js";
+
 // ─── Expressions ──────────────────────────────────────────────────────────────
 
 export type { JsonComposite, JsonPrimitive, JsonValue } from "../shared/json-types.js";
