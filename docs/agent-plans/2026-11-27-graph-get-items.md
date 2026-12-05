@@ -177,7 +177,7 @@ it can before the graph makes another hop.
    scheduling in the Worker. `stats.localReads`. The `localContinuation` option and its property test. This milestone
    removes the `L_w` of each level inside one partition.
 3. **Failure handling and resume (section 4.2.14).** `onFailure: "collect"`, the outcomes and their propagation,
-   `complete` and `failures`, `retry` and `given`, and `FokosStd.graphGetItemsWithRetry`. This milestone keeps the
+   `complete` and `failures`, `retry` and `given`, and `FokosDBStd.graphGetItemsWithRetry`. This milestone keeps the
    results of the branches that did not fail.
 4. **Limits (section 4.2.15).** Uniform limits for all steps, from the accumulated item count and the accumulated
    size of the graph.
@@ -391,6 +391,8 @@ type GraphOp = (GetOp | QueryOp | TransactGetOp) & GraphOpCommon;
 
 type GraphGetItemsOptions = {
 	ops: Record<string, GraphOp>;
+	onFailure?: "throw" | "collect"; // milestone 3 (section 4.2.14)
+	given?: Record<string, GraphGiven>; // milestone 3: from `retry.given` of an earlier result
 };
 ```
 
@@ -423,7 +425,12 @@ type GraphUnprocessed = GraphNotRunFields & {
 	error_id?: string;
 };
 /** Milestone 3 (section 4.2.14). */
-type GraphRejected = GraphNotRunFields & { outcome: "rejected"; code: FokosErrorCode; error_id: string };
+type GraphRejected = GraphNotRunFields & {
+	outcome: "rejected";
+	code: FokosErrorCode | "dependency_rejected";
+	error_id?: string;
+	attributes?: Record<string, unknown>;
+};
 type GraphNotRun = GraphSkipped | GraphUnprocessed | GraphRejected;
 
 type GraphGetResult<T> = GraphGetOk<T> | GraphNotRun;
@@ -439,6 +446,9 @@ type ResultOf<Op> = (Op extends { includeInResult: false } ? GraphOmittedOk : Ok
 
 type GraphGetItemsResult<Ops> = {
 	results: { [K in keyof Ops]: ResultOf<Ops[K]> };
+	complete: boolean; // milestone 3 (section 4.2.14)
+	failures: GraphFailure[];
+	retry?: GraphGetItemsOptions & { ops: Ops };
 	stats: {
 		waves: number; // the longest chain of RPCs (section 4.2.12)
 		stepRpcs: number;
@@ -907,31 +917,51 @@ operation has one outcome:
 | `ok`, with `count` | The operation ran. | — |
 | `skipped`, with a reason | The graph decided not to run it. It is a success. | — |
 | `unprocessed`, with a `code` | It did not run, or a transient error stopped it: a transport error, `partition_migrating`, `read_conflict`, `response_too_large`, `dependency_unprocessed`. | Yes |
-| `rejected`, with `code`, `error_id`, `attributes` | The same request fails the same way again: a projection that is not valid, `dependency_rejected`. | No |
+| `rejected`, with `code`, `error_id`, `attributes` | The same request fails the same way again: a projection that is not valid, an error of the graph, `dependency_rejected`. | No |
 
 The result gets three fields:
 
 ```ts
 complete: boolean; // no operation, and no element of an `each` operation, is unprocessed or rejected
 failures: { op: string; index?: number; outcome: "unprocessed" | "rejected"; code: string }[];
-retry?: GraphGetItemsOptions; // the same ops, with `given` set to the results that completed
+retry?: GraphGetItemsOptions; // the same ops, with `given` set to the operations that completed
 ```
 
 The rules:
 
 - **A dependent takes the class of the failure of its parent.** A dependent of an `unprocessed` operation is
   `unprocessed` with `dependency_unprocessed`. A dependent of a `rejected` operation is `rejected` with
-  `dependency_rejected`. Thus `skipped` always means a decision of the graph, and `complete` is one check.
-- **A partial input never feeds a dependent.** When one element of an `each` operation is `unprocessed` or
-  `rejected`, an operation with that operation as its `from` fails in the same class.
-- **`given`.** `given: { slug: <a result> }` gives the result of an operation that the caller already has. The
-  graph does not read it again. `given` also lets a caller inject a cached item, for example a cached slug. A
-  result in `given` can be older than the items that the retry reads (section 4.2.6). The operations in `given` join
-  the ready set at the start.
-- **`retry`** is the same `ops`, with `given` set to each result that completed. A retry reads only what is missing.
-- **`FokosStd.graphGetItemsWithRetry`** sends `retry` again with backoff. It stops when the graph is complete, when
-  only `rejected` failures stay, or when the attempts run out.
-- **`apiGraphGetStep` changes to `failurePolicy: "collect"`**, with failure parts, as `apiBatchGetItems` has.
+  `dependency_rejected`. Thus `skipped` always means a decision of the graph, and `complete` is one check. When the
+  parents of an operation have different outcomes, `rejected` comes first, then `unprocessed`, then `skipped`.
+- **A partial input never feeds a dependent.** A dependent of an element of an `each` operation is an element of an
+  `each` operation, so the failure of one element fails only the element below it. The other elements run.
+- **The class of an error.** The Worker classifies the error of a read with `classifyBatchFailure`, as
+  `batchGetItems` does. A validation error and an expression error are `rejected`. Any other error of a read is
+  `unprocessed`. The errors of the graph are `rejected`: `graph_invalid_key`, `graph_missing_path`,
+  `graph_each_not_array`, and `graph_item_not_found`. A `rejected` outcome keeps the `error_id` and the `attributes`
+  of its error.
+- **The partition does not collect.** An error of the graph stops the continuation in the partition, as in
+  milestone 2. The Worker applies the answers, records the `rejected` instance, and sends the other ready reads.
+- **`complete` and `failures`.** `failures` has one entry for each operation, and for each element of an `each`
+  operation, that is `unprocessed` or `rejected`. `complete` is true when `failures` is empty. Both modes have the
+  two fields: with `"throw"`, `response_too_large` and `dependency_unprocessed` can make a graph not complete.
+- **`retry`** is present when the graph is not complete. It is the same `ops` and `onFailure`, with `given` set to
+  the state of each operation that completed: the operation and each of its elements is `ok` or `skipped`. A retry
+  reads only what is missing.
+- **`given` is opaque.** The Worker evaluates no expression, so it cannot compute the derived values of an item that
+  the caller gives. Thus a value of `given` comes only from `retry.given`. It holds the answers of the operation and
+  the derived values of its dependents. It holds the operation as JSON, and a call refuses a value whose operation
+  is not the same, with `graph_invalid`. A result in `given` can be older than the items that the retry reads (section
+  4.2.6).
+- **A given operation reads nothing.** It adds nothing to `stats`. Its partition indexes name entries of the `meta`
+  of the retry. Those entries have no counts. A partition never continues the graph into a given operation.
+- **`FokosDBStd.graphGetItemsWithRetry`** calls `graphGetItems` with `onFailure: "collect"`, and then calls it again
+  with `retry`, with backoff. It stops when the graph is complete, when only `rejected` failures stay, or when the
+  calls with an error reach `maxAttempts`. A call whose only failures are `response_too_large` is a page: it has no
+  wait, and it does not count as an attempt while each page completes more of the graph. The result is the result of
+  the last call. `stats` adds up the stats of all calls, and `meta` joins their `meta`.
+- **`apiGraphGetStep` has `failurePolicy: "collect"`** from milestone 1, with failure parts, as `apiBatchGetItems`
+  has.
 
 #### 4.2.15 Limits
 
@@ -989,6 +1019,11 @@ examples. TODO: measure both.
   (`test/property-based/graph-get-items.test.ts`).
 - The tests of `apiGraphGetStep` cover the continuation in one partition, a read that the partition does not own,
   the byte limit, and the join of a router (`test/partition-do/graph-get-step.test.ts`).
+- The same property test runs each graph with `onFailure: "collect"`, with and without the continuation. The
+  results and the failures must be the same. A graph that fails with `"throw"` must have only `rejected` failures,
+  and a retry with `given` must give the same results.
+- `FokosDBStd.graphGetItemsWithRetry` has unit tests for the pages, the attempts, and the joined `meta`
+  (`src/client/fokos-std.test.ts`).
 - Each milestone writes its own tests with its implementation. The tests cover the graph during a split, a
   promotion, and an import.
 

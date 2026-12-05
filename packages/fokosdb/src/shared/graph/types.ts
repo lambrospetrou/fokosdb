@@ -5,6 +5,7 @@
  * Nothing here describes the wire: `graph/wire.ts` holds the partition RPC types.
  */
 import type { BatchUnprocessedCode } from "../batch-api-types.js";
+import type { FokosErrorCode } from "../errors-operations.js";
 import type { ConditionExpression, ExpressionValue, ProjectionExpression } from "../expression/types.js";
 import type { TransactGetItemResult } from "../transaction-api-types.js";
 import type { FokosMeta, HashKey, ReadResultItem, SortKey } from "../types.js";
@@ -96,8 +97,25 @@ export type GraphOpCommon = {
 
 export type GraphOp = (GraphGetOp | GraphQueryOp | GraphTransactGetOp) & GraphOpCommon;
 
+/**
+ * The result of an operation that an earlier call of the same graph completed, from `retry.given`.
+ * It is opaque: it holds the values that the dependents of the operation need, and only the graph
+ * makes it.
+ */
+export type GraphGiven = { readonly graphGiven: "opaque" };
+
 export type GraphGetItemsOptions = {
 	ops: Record<string, GraphOp>;
+	/**
+	 * "throw" (the default): the first failure of a read fails the whole graph. "collect": a failure
+	 * fails only its own branch, and the method does not throw after I/O starts.
+	 */
+	onFailure?: "throw" | "collect";
+	/**
+	 * The results of operations that an earlier call completed. The graph does not read them again.
+	 * Each value comes from `retry.given` of an earlier result of the same operation.
+	 */
+	given?: Record<string, GraphGiven>;
 };
 
 // ─── results ─────────────────────────────────────────────────────────────────
@@ -133,7 +151,22 @@ export type GraphUnprocessed = GraphNoItems & {
 	error_id?: string;
 };
 
-export type GraphNotRun = GraphSkipped | GraphUnprocessed;
+/**
+ * The same request fails the same way again: for example a projection that is not valid, a derived
+ * key that is not valid, or `graph_item_not_found`. Only `onFailure: "collect"` gives it.
+ * `dependency_rejected`: an operation that it depends on is `rejected`.
+ */
+export type GraphRejected = GraphNoItems & {
+	outcome: "rejected";
+	code: FokosErrorCode | "dependency_rejected";
+	error_id?: string;
+	attributes?: Record<string, unknown>;
+};
+
+export type GraphNotRun = GraphSkipped | GraphUnprocessed | GraphRejected;
+
+/** One operation, or one element of an `each` operation, that is `unprocessed` or `rejected`. */
+export type GraphFailure = { op: string; index?: number; outcome: "unprocessed" | "rejected"; code: string };
 
 export type GraphGetResult<T = never> = GraphGetOk<T> | GraphNotRun;
 export type GraphQueryResult<T = never> = GraphQueryOk<T> | GraphNotRun;
@@ -174,9 +207,9 @@ export type GraphGetItemsStats = {
 	waves: number;
 	/** The number of step RPCs that the Worker sent. */
 	stepRpcs: number;
-	/** The number of items that the graph found. */
+	/** The number of items that the graph found. An operation in \`given\` does not count. */
 	itemsRead: number;
-	/** The estimated bytes of the items and the derived values that the partitions returned. */
+	/** The estimated bytes of the items and the derived values that the partitions returned. An operation in \`given\` does not count. */
 	bytesRead: number;
 	/** The reads that a partition ran to continue the graph, with no return to the Worker. */
 	localReads: number;
@@ -184,6 +217,15 @@ export type GraphGetItemsStats = {
 
 export type GraphGetItemsResult<Ops extends Record<string, GraphOp> = Record<string, GraphOp>> = {
 	results: { [K in keyof Ops]: GraphResultOf<Ops[K]> };
+	/** True when no operation, and no element of an `each` operation, is `unprocessed` or `rejected`. */
+	complete: boolean;
+	/** Each operation, and each element of an `each` operation, that is `unprocessed` or `rejected`. */
+	failures: GraphFailure[];
+	/**
+	 * Present when the graph is not complete: the same options, with `given` set to each operation that
+	 * completed. A retry reads only what is missing.
+	 */
+	retry?: GraphGetItemsOptions & { ops: Ops };
 	stats: GraphGetItemsStats;
 	meta: FokosMeta;
 };

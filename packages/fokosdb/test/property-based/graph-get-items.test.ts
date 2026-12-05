@@ -2,7 +2,8 @@
 // step with the reads that it owns, in the same snapshot. The property draws a random set of linked
 // items and a random graph over them, and runs the graph two times: with the continuation, and with
 // every read sent from the Worker. The two runs must give the same results, or both fail, and the
-// continuation must not add a wave. A graph with two errors can fail with either of them, because the
+// continuation must not add a wave. With \`onFailure: "collect"\`, the graph never throws: a graph that
+// fails with "throw" has a \`rejected\` instance, and a retry with \`given\` gives the same results. A graph with two errors can fail with either of them, because the
 // reads of a wave answer in any order, so the property does not compare the errors.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
@@ -101,7 +102,10 @@ function opsOf(prefix: string, g: Graph, items: readonly Item[]): Record<string,
 	} as Record<string, GraphOp>;
 }
 
-/** A result without its partition indexes, which depend on the order of the answers. */
+/**
+ * A result without its partition indexes, which depend on the order of the answers, and without the
+ * \`error_id\` of each failure, which is new in each call.
+ */
 function withoutPartitions(value: unknown): unknown {
 	if (Array.isArray(value)) {
 		return value.map(withoutPartitions);
@@ -109,7 +113,7 @@ function withoutPartitions(value: unknown): unknown {
 	if (value === null || typeof value !== "object" || value instanceof Uint8Array) {
 		return value;
 	}
-	return Object.fromEntries(Object.entries(value).filter(([k]) => k !== "partitionIndex").map(([k, v]) => [k, withoutPartitions(v)]));
+	return Object.fromEntries(Object.entries(value).filter(([k]) => k !== "partitionIndex" && k !== "error_id").map(([k, v]) => [k, withoutPartitions(v)]));
 }
 
 type Outcome = { ok: GraphGetItemsResult } | { error: string };
@@ -154,9 +158,22 @@ describe("FokosDB.graphGetItems — properties", () => {
 					const on = await outcomeOf(() => db.graphGetItems(opts));
 					const off = await outcomeOf(() => db.graphGetItems({ ...opts, localContinuation: false } as GraphInternalOptions & GraphGetItemsOptions));
 					expect("error" in on, JSON.stringify(on)).toBe("error" in off);
+					// With collect, the graph never throws, and the continuation changes nothing.
+					const collect = await db.graphGetItems({ ...opts, onFailure: "collect" });
+					const collectOff = await db.graphGetItems({ ...opts, onFailure: "collect", localContinuation: false } as GraphInternalOptions &
+						GraphGetItemsOptions);
+					expect(withoutPartitions(collect.results)).toEqual(withoutPartitions(collectOff.results));
+					expect(collect.failures).toEqual(collectOff.failures);
+					// A graph error is rejected, so a retry with the same items cannot complete it.
+					expect(collect.complete).toBe(!("error" in off));
+					expect(collect.failures.every((f) => f.outcome === "rejected")).toBe(true);
 					if ("error" in off) {
+						expect(collect.failures.map((f) => f.code)).toContain(off.error);
+						const retried = await db.graphGetItems(collect.retry!);
+						expect(withoutPartitions(retried.results)).toEqual(withoutPartitions(collect.results));
 						return;
 					}
+					expect(withoutPartitions(collect.results)).toEqual(withoutPartitions(off.ok.results));
 					const a = (on as { ok: GraphGetItemsResult }).ok;
 					const b = off.ok;
 					expect(withoutPartitions(a.results)).toEqual(withoutPartitions(b.results));

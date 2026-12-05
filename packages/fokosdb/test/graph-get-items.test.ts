@@ -4,6 +4,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { FokosDB } from "../src/client/db.js";
+import { FokosDBStd } from "../src/client/fokos-std.js";
 import { FokosError, FokosUnavailableError } from "../src/shared/errors.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../src/sharding/errors.js";
 import type { GraphInternalOptions } from "../src/client/graph-executor.js";
@@ -516,6 +517,123 @@ describe.concurrent("FokosDB.graphGetItems", () => {
 		});
 		expect(dataOf(results.next)).toEqual({ n: 1 });
 		expect(stats).toMatchObject({ waves: 2, stepRpcs: 2, localReads: 1 });
+	});
+
+	it("collects a failed step: its branch is unprocessed, and retry reads only what is missing", async () => {
+		const db = makeDB({ controlled: true });
+		const [first, second] = keysAcrossPartitions(db, 2, "graph-collect");
+		await db.putItem({ ...first, data: { next: second.hashKey } });
+		await db.putItem({ ...second, data: { n: 2 } });
+		const ops = {
+			a: { op: "get", ...first },
+			b: { op: "get", hashKey: { from: "a", path: "$.next" }, sortKey: second.sortKey },
+			c: { op: "query", hashKey: { from: "b", key: "hashKey" } },
+			other: { op: "query", hashKey: first.hashKey },
+		} satisfies Record<string, GraphOp>;
+		await controlledPartition(db, second).testTxResponse("apiGraphGetStep", { error: "Network connection lost.", times: 1 });
+		const failed = await db.graphGetItems({ ops, onFailure: "collect" });
+		expect(failed.complete).toBe(false);
+		expect(failed.results.b).toMatchObject({ outcome: "unprocessed", code: expect.any(String), error_id: expect.any(String) });
+		expect(failed.results.c).toEqual({ outcome: "unprocessed", code: "dependency_unprocessed" });
+		expect(dataOf(failed.results.other)).toEqual([{ next: second.hashKey }]);
+		expect(failed.failures).toEqual([
+			{ op: "b", outcome: "unprocessed", code: (failed.results.b as { code: string }).code },
+			{ op: "c", outcome: "unprocessed", code: "dependency_unprocessed" },
+		]);
+		expect(Object.keys(failed.retry!.given!).sort()).toEqual(["a", "other"]);
+
+		const retried = await db.graphGetItems(failed.retry!);
+		expect(retried.complete).toBe(true);
+		expect(retried.failures).toEqual([]);
+		expect(retried.retry).toBeUndefined();
+		expect(dataOf(retried.results.b)).toEqual({ n: 2 });
+		expect(dataOf(retried.results.c)).toEqual([{ n: 2 }]);
+		// The given results keep their items, and their partitions are in the meta of the retry.
+		expect(withoutPartitions(retried.results.a)).toEqual(withoutPartitions(failed.results.a));
+		expect(retried.meta.partitions[(retried.results.a as { partitionIndex: number }).partitionIndex]).toMatchObject({
+			servedByActorId: failed.meta.partitions[(failed.results.a as { partitionIndex: number }).partitionIndex].servedByActorId,
+		});
+		// Only b and c are read again.
+		expect(retried.stats.itemsRead).toBe(2);
+	});
+
+	it("collects rejected instances, with dependency_rejected below them, and keeps the other elements", async () => {
+		const db = makeDB();
+		await db.putItem({ hashKey: "src", data: { keys: ["x", 7, "y"], absent: "nope" } });
+		await db.putItem({ hashKey: "x", data: { n: 1 } });
+		await db.putItem({ hashKey: "y", data: { n: 2 } });
+		const ops = {
+			src: { op: "get", hashKey: "src" },
+			each: { op: "get", each: { from: "src", path: "$.keys" }, hashKey: { path: "$" } },
+			after: { op: "query", each: { from: "each" }, hashKey: { key: "hashKey" } },
+			missing: { op: "get", hashKey: { from: "src", path: "$.absent" }, onNotFound: "fail" },
+			belowMissing: { op: "get", hashKey: { from: "missing", key: "hashKey" } },
+		} satisfies Record<string, GraphOp>;
+		const thrown = await errorOf(() => db.graphGetItems({ ops }));
+		expect(["graph_invalid_key", "graph_item_not_found"]).toContain(thrown.code);
+
+		const { results, complete, failures, retry } = await db.graphGetItems({ ops, onFailure: "collect" });
+		expect(complete).toBe(false);
+		expect(results.each).toMatchObject({
+			outcome: "ok",
+			count: 2,
+			elements: [{ outcome: "ok" }, { outcome: "rejected", code: "graph_invalid_key", error_id: expect.any(String) }, { outcome: "ok" }],
+		});
+		expect(results.after).toMatchObject({
+			count: 2,
+			elements: [{ outcome: "ok" }, { outcome: "rejected", code: "dependency_rejected" }, { outcome: "ok" }],
+		});
+		expect(results.missing).toMatchObject({ outcome: "rejected", code: "graph_item_not_found", attributes: { graphGet: { op: "missing" } } });
+		expect(results.belowMissing).toEqual({ outcome: "rejected", code: "dependency_rejected" });
+		expect(failures).toEqual([
+			{ op: "each", index: 1, outcome: "rejected", code: "graph_invalid_key" },
+			{ op: "after", index: 1, outcome: "rejected", code: "dependency_rejected" },
+			{ op: "missing", outcome: "rejected", code: "graph_item_not_found" },
+			{ op: "belowMissing", outcome: "rejected", code: "dependency_rejected" },
+		]);
+		expect(Object.keys(retry!.given!)).toEqual(["src"]);
+		const std = await FokosDBStd.graphGetItemsWithRetry(db, { ops });
+		expect(std.failures).toEqual(failures);
+	});
+
+	it("refuses a given that does not come from a result of the same operation", async () => {
+		const db = makeDB();
+		const ops = { a: { op: "get", hashKey: "a" }, b: { op: "get", hashKey: { from: "a", path: "$.next" } } } satisfies Record<string, GraphOp>;
+		const err = await errorOf(() => db.graphGetItems({ ops, given: { a: { graphGiven: "opaque" } } }));
+		expect(err.code).toBe("graph_invalid");
+		expect(err.attributes.graphGet).toEqual({ op: "a" });
+		expect((await errorOf(() => db.graphGetItems({ ops, given: { zzz: { graphGiven: "opaque" } } }))).code).toBe("graph_invalid");
+		expect((await errorOf(() => db.graphGetItems({ ops, onFailure: "nope" as never }))).code).toBe("graph_invalid");
+
+		// A given of an operation whose definition changed is refused.
+		await db.putItem({ hashKey: "a", data: {} });
+		await db.putItem({ hashKey: "z", data: { next: "q" } });
+		const { retry } = await db.graphGetItems({ ops, onFailure: "collect" });
+		expect(retry).toBeUndefined();
+		const partial = await db.graphGetItems({ ops: { ...ops, c: { op: "get", hashKey: { from: "a", path: "$.x" }, onMissing: "fail" } }, onFailure: "collect" });
+		expect(partial.results.c).toMatchObject({ outcome: "rejected", code: "graph_missing_path" });
+		const changed = { ...partial.retry!.ops, a: { op: "get", hashKey: "z" } } as Record<string, GraphOp>;
+		const err2 = await errorOf(() => db.graphGetItems({ ops: changed, given: partial.retry!.given }));
+		expect(err2.code).toBe("graph_invalid");
+		expect(err2.message).toContain("another operation");
+	});
+
+	it("retries with FokosDBStd until the graph is complete", async () => {
+		const db = makeDB({ controlled: true });
+		const [first, second] = keysAcrossPartitions(db, 2, "graph-std");
+		await db.putItem({ ...first, data: { next: second.hashKey } });
+		await db.putItem({ ...second, data: { n: 2 } });
+		const ops = {
+			a: { op: "get", ...first },
+			b: { op: "get", hashKey: { from: "a", path: "$.next" }, sortKey: second.sortKey },
+		} satisfies Record<string, GraphOp>;
+		await controlledPartition(db, second).testTxResponse("apiGraphGetStep", { error: "Network connection lost.", times: 2 });
+		const result = await FokosDBStd.graphGetItemsWithRetry(db, { ops }, { baseDelayMs: 1, maxDelayMs: 2, maxAttempts: 3 });
+		expect(result.complete).toBe(true);
+		expect(dataOf(result.results.b)).toEqual({ n: 2 });
+		expect(result.stats.itemsRead).toBe(2);
+		const b = result.results.b as { partitionIndex: number };
+		expect(result.meta.partitions[b.partitionIndex]).toMatchObject({ servedByActorId: expect.any(String) });
 	});
 
 	it("queries a GSI, and gets the base items from its entries", async () => {

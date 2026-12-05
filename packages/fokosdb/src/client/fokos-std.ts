@@ -13,6 +13,7 @@ import type {
 	ItemBatcher,
 } from "../shared/batch-api-types.js";
 import { PartitionMetaJoin } from "../shared/partition-meta.js";
+import type { GraphGetItemsOptions, GraphGetItemsResult, GraphOp, GraphResult, ItemGraphReader } from "../shared/graph/types.js";
 import { validateKeyContent } from "../shared/transaction-limits.js";
 import type { FokosMeta, HashKey, QueryItemsOptions, SortKey } from "../shared/types.js";
 import { resolveRetryOptions, type FokosDBRetryOptions } from "./db.js";
@@ -96,6 +97,64 @@ export class FokosDBStd {
 			(earlier, later) => (earlier.outcome === "unknown" && later.outcome !== "ok" ? earlier : later),
 		);
 		return { results, unprocessedItems: unprocessed, meta };
+	}
+
+	/**
+	 * Calls `db.graphGetItems` with `onFailure: "collect"`, then again with `retry` of each result, until
+	 * the graph is complete, only `rejected` failures stay, or the calls with an error reach
+	 * `retry.maxAttempts`. Each call reads only the operations that are not complete: `retry.given`
+	 * holds the others. Before each retry after an error it waits a random time with exponential
+	 * backoff, as `batchGetItemsWithRetry` does.
+	 *
+	 * A call whose only failures are `response_too_large` is a page, not an error: the next call has no
+	 * backoff wait, and does not count as an attempt, while each page completes more of the graph.
+	 *
+	 * The result is the result of the last call. `stats` adds up the stats of all calls, and `meta`
+	 * joins their `meta`, with the partition indexes of the result in the joined `meta`. It throws only
+	 * the errors that `graphGetItems` throws before any I/O, for options that are not valid.
+	 */
+	static async graphGetItemsWithRetry<Ops extends Record<string, GraphOp>>(
+		db: ItemGraphReader & Pick<ItemBatcher, "platform" | "retry">,
+		opts: GraphGetItemsOptions & { ops: Ops },
+		retry?: FokosDBRetryOptions,
+	): Promise<GraphGetItemsResult<Ops>> {
+		const policy = resolveRetryOptions(retry ?? db.retry);
+		const platform = db.platform ?? systemPlatform;
+		const join = new PartitionMetaJoin();
+		let forwardCount = 0;
+		const stats = { waves: 0, stepRpcs: 0, itemsRead: 0, bytesRead: 0, localReads: 0 };
+		let failedCalls = 0;
+		let request: GraphGetItemsOptions & { ops: Ops } = { ...opts, onFailure: "collect" };
+		let pending = Infinity;
+		for (;;) {
+			const result = await db.graphGetItems(request);
+			forwardCount += result.meta.forwardCount;
+			const indexes = result.meta.partitions.map((entry) => join.add(entry));
+			for (const key of Object.keys(stats) as Array<keyof typeof stats>) {
+				stats[key] += result.stats[key];
+			}
+			const done = (): GraphGetItemsResult<Ops> => ({
+				...result,
+				results: remapGraphResults(result.results, opts.ops, indexes),
+				stats,
+				meta: { forwardCount, partitions: [...join.partitions] },
+			});
+			if (result.complete || result.retry === undefined || result.failures.every((f) => f.outcome === "rejected")) {
+				return done();
+			}
+			const unprocessed = result.failures.filter((f) => f.outcome === "unprocessed");
+			const paged = unprocessed.every((f) => f.code === "response_too_large") && unprocessed.length < pending;
+			pending = unprocessed.length;
+			if (!paged) {
+				failedCalls++;
+				if (failedCalls >= policy.maxAttempts) {
+					return done();
+				}
+				// The first retry is retry 0 of the backoff.
+				await platform.wait(jitterBackoff(failedCalls - 1, policy.baseDelayMs, policy.maxDelayMs, platform));
+			}
+			request = { ...result.retry, onFailure: "collect" };
+		}
 	}
 
 	/**
@@ -217,4 +276,29 @@ async function retryBatch<Entry, Result extends { partitionIndex?: number }>(
 		unprocessed: entries.filter((_, i) => again(results[i])),
 		meta: { forwardCount, partitions: join.partitions },
 	};
+}
+
+/**
+ * The results of one call of `graphGetItems`, with each partition index moved by `indexes`: from the
+ * `meta` of the call to the joined `meta`.
+ */
+function remapGraphResults<R extends Record<string, unknown>>(results: R, ops: Record<string, GraphOp>, indexes: readonly number[]): R {
+	const move = <T>(entry: T): T => {
+		const e = entry as { partitionIndex?: unknown };
+		return typeof e.partitionIndex === "number" ? { ...entry, partitionIndex: indexes[e.partitionIndex] ?? e.partitionIndex } : entry;
+	};
+	const out: Record<string, unknown> = {};
+	for (const [name, value] of Object.entries(results)) {
+		const result = value as GraphResult;
+		if (result.outcome !== "ok") {
+			out[name] = result;
+		} else if (result.elements !== undefined) {
+			out[name] = { ...result, elements: result.elements.map(move) };
+		} else if (ops[name]?.op === "transactGet" && result.items !== undefined) {
+			out[name] = { ...result, items: result.items.map(move) };
+		} else {
+			out[name] = move(result);
+		}
+	}
+	return out as R;
 }

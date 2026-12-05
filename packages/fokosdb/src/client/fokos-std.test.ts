@@ -3,6 +3,7 @@ import { FokosDBStd } from "./fokos-std.js";
 import type { BatchGetItemKey, BatchGetItemResult, BatchWriteItem, BatchWriteItemResult, ItemBatcher } from "../shared/batch-api-types.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import type { FokosDBRetryOptions } from "./db.js";
+import type { GraphFailure, GraphGetItemsOptions, GraphOp, GraphResult } from "../shared/graph/types.js";
 import { fokosErrorWith } from "../../test/errors-matchers.js";
 
 // The value cases live in key-codec.test.ts with `KeyCodec.publicSuccessor`; here only the
@@ -195,5 +196,86 @@ describe("FokosDBStd.batchGetItemsWithRetry — pages and attempts", () => {
 		await FokosDBStd.batchGetItemsWithRetry(batcher, { items: keys });
 
 		expect(calls).toHaveLength(2);
+	});
+});
+
+describe("FokosDBStd.graphGetItemsWithRetry — pages, attempts, and the joined meta", () => {
+	type Call = { failures: GraphFailure[]; partitions: string[]; result?: GraphResult };
+	const ops = { a: { op: "get", hashKey: "a" } } satisfies Record<string, GraphOp>;
+
+	/** A reader that answers call `i` with `calls[i]`, and records the options of each call and the waits. */
+	function graphReader(calls: Call[]) {
+		const sent: GraphGetItemsOptions[] = [];
+		const waits: number[] = [];
+		const platform: FokosPlatform = {
+			...systemPlatform,
+			wait: (ms) => {
+				waits.push(ms);
+				return Promise.resolve();
+			},
+		};
+		const reader = {
+			platform,
+			graphGetItems: (opts: GraphGetItemsOptions) => {
+				const call = calls[sent.length];
+				sent.push(opts);
+				const complete = call.failures.length === 0;
+				return Promise.resolve({
+					results: { a: call.result ?? { outcome: "ok", count: 1, partitionIndex: call.partitions.length - 1 } },
+					complete,
+					failures: call.failures,
+					...(complete ? {} : { retry: { ops, given: {} } }),
+					stats: { waves: 1, stepRpcs: 1, itemsRead: 1, bytesRead: 10, localReads: 0 },
+					meta: { forwardCount: 1, partitions: call.partitions.map((servedByActorId) => ({ servedByActorId, rowsRead: 1 })) },
+				} as never);
+			},
+		};
+		return { reader, sent, waits };
+	}
+
+	const tooLarge: GraphFailure = { op: "a", outcome: "unprocessed", code: "response_too_large" };
+	const fault: GraphFailure = { op: "a", outcome: "unprocessed", code: "foreign_error" };
+	const rejected: GraphFailure = { op: "a", outcome: "rejected", code: "graph_invalid_key" };
+
+	it("sends each retry with collect, waits only after an error, and joins the stats and the meta", async () => {
+		const { reader, sent, waits } = graphReader([
+			{ failures: [tooLarge, tooLarge], partitions: ["p1"] },
+			{ failures: [tooLarge], partitions: ["p2"] },
+			{ failures: [fault], partitions: ["p1"] },
+			{ failures: [], partitions: ["p3", "p2"] },
+		]);
+		const result = await FokosDBStd.graphGetItemsWithRetry(reader, { ops }, { ...SHORT_RETRY, maxAttempts: 2 });
+		expect(sent).toHaveLength(4);
+		expect(sent.every((opts) => opts.onFailure === "collect")).toBe(true);
+		expect(waits).toHaveLength(1);
+		expect(result.complete).toBe(true);
+		expect(result.stats).toEqual({ waves: 4, stepRpcs: 4, itemsRead: 4, bytesRead: 40, localReads: 0 });
+		expect(result.meta).toEqual({
+			forwardCount: 4,
+			partitions: [
+				{ servedByActorId: "p1", rowsRead: 2 },
+				{ servedByActorId: "p2", rowsRead: 2 },
+				{ servedByActorId: "p3", rowsRead: 1 },
+			],
+		});
+		// The index of the last call names p2, which is index 1 of the joined meta.
+		expect(result.results.a).toMatchObject({ partitionIndex: 1 });
+	});
+
+	it("stops at maxAttempts, after a page that makes no progress, and when only rejected failures stay", async () => {
+		const faults = graphReader([{ failures: [fault], partitions: ["p"] }, { failures: [fault], partitions: ["p"] }]);
+		const a = await FokosDBStd.graphGetItemsWithRetry(faults.reader, { ops }, { ...SHORT_RETRY, maxAttempts: 2 });
+		expect(a.complete).toBe(false);
+		expect(faults.sent).toHaveLength(2);
+
+		const stuck = graphReader([{ failures: [tooLarge], partitions: ["p"] }, { failures: [tooLarge], partitions: ["p"] }]);
+		await FokosDBStd.graphGetItemsWithRetry(stuck.reader, { ops }, { ...SHORT_RETRY, maxAttempts: 1 });
+		expect(stuck.sent).toHaveLength(2);
+
+		const done = graphReader([{ failures: [rejected], partitions: ["p"], result: { outcome: "rejected", code: "graph_invalid_key" } }]);
+		const r = await FokosDBStd.graphGetItemsWithRetry(done.reader, { ops }, { ...SHORT_RETRY, maxAttempts: 5 });
+		expect(r.failures).toEqual([rejected]);
+		expect(done.sent).toHaveLength(1);
+		expect(done.waits).toEqual([]);
 	});
 });

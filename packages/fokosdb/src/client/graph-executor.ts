@@ -15,8 +15,28 @@ import { withExpressionErrors } from "../shared/errors-operations.js";
 import { validateProjectionExpression } from "../shared/expression/semantic.js";
 import type { ProjectedWireRow } from "../shared/expression/projection.js";
 import { planGraph } from "../shared/graph/plan.js";
-import { GraphState, type GraphInstance, type GraphReadyRead, type GraphReadyTransact } from "../shared/graph/state.js";
-import type { GraphGetItemsOptions, GraphGetItemsResult, GraphGetResult, GraphQueryResult, GraphResult } from "../shared/graph/types.js";
+import {
+	GraphState,
+	opFingerprint,
+	rejectedOf,
+	type GraphGivenState,
+	type GraphInstance,
+	type GraphReadAnswer,
+	type GraphReadyRead,
+	type GraphReadyTransact,
+} from "../shared/graph/state.js";
+import type {
+	GraphFailure,
+	GraphGetItemsOptions,
+	GraphGetItemsResult,
+	GraphGetResult,
+	GraphGiven,
+	GraphNotRun,
+	GraphQueryResult,
+	GraphResult,
+} from "../shared/graph/types.js";
+import { classifyBatchFailure } from "../shared/batch-failure.js";
+import { FokosValidationError, VALIDATION_CODES } from "../shared/errors.js";
 import type {
 	GraphComputedRow,
 	GraphContinuation,
@@ -32,7 +52,7 @@ import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_PARTITION_VISITS_PER_PAGE, MAX_RESPON
 import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
 import { MAX_PAYLOAD_BYTES_PER_BATCH, type FokosDBLimits } from "../shared/transaction-limits.js";
 import type { TransactGetItemKey, TransactGetItemsResult } from "../shared/transaction-api-types.js";
-import type { FokosMeta, HashKey, ReadResultItem, SortKey } from "../shared/types.js";
+import type { FokosMeta, HashKey, PartitionMeta, ReadResultItem, SortKey } from "../shared/types.js";
 import invariant from "../shared/invariant.js";
 
 type PartitionClient = FokosShardingClient<FokosDBPolicy, PartitionOps>;
@@ -67,11 +87,36 @@ function sameCursor(a: Cursor, b: Cursor): boolean {
 const NO_SORT_KEY = KeyCodec.encodeOptional(undefined);
 const TOO_LARGE = { outcome: "unprocessed", code: "response_too_large" } as const;
 
+/** The object behind \`GraphGiven\`: the state of the operation, and the partitions that its indexes name. */
+type GivenValue = GraphGiven & { state: GraphGivenState; partitions: readonly PartitionMeta[] };
+
+function isGivenValue(value: unknown): value is GivenValue {
+	const v = value as Partial<GivenValue> | null;
+	return typeof v === "object" && v !== null && v.graphGiven === "opaque" && v.state?.kind === "fokos.graphGiven.v1" && Array.isArray(v.partitions);
+}
+
+/** The outcome of a read that an error stopped, with \`onFailure: "collect"\`. A read is never \`unknown\`. */
+function failureOf(error: unknown): GraphNotRun {
+	const c = classifyBatchFailure(error, { write: false, local: false });
+	if (c.outcome === "rejected") {
+		return { ...rejectedOf(error), code: c.code as Extract<GraphNotRun, { outcome: "rejected" }>["code"], error_id: c.error_id };
+	}
+	return { outcome: "unprocessed", code: c.code, error_id: c.error_id };
+}
+
+function invalidGiven(name: string, message: string): FokosValidationError {
+	return new FokosValidationError(VALIDATION_CODES.graph_invalid, { message: `given.${name}: ${message}`, attributes: { graphGet: { op: name } } });
+}
+
 export class GraphExecutor {
 	readonly #ctx: GraphExecutorContext;
 	readonly #ops: GraphGetItemsOptions["ops"];
 	readonly #state: GraphState;
 	readonly #continuation: boolean;
+	readonly #collect: boolean;
+	readonly #onFailure: GraphGetItemsOptions["onFailure"];
+	/** The operations in \`given\`: the call reads none of them, and they add nothing to the stats. */
+	readonly #given = new Set<string>();
 	readonly #join = new PartitionMetaJoin();
 	#forwardCount = 0;
 	#stepRpcs = 0;
@@ -83,13 +128,79 @@ export class GraphExecutor {
 		this.#ctx = ctx;
 		this.#ops = opts.ops;
 		const plan = planGraph(opts);
-		this.#state = new GraphState(plan, ctx.limits);
+		if (opts.onFailure !== undefined && opts.onFailure !== "throw" && opts.onFailure !== "collect") {
+			throw new FokosValidationError(VALIDATION_CODES.graph_invalid, { message: 'onFailure must be "throw" or "collect"' });
+		}
+		this.#onFailure = opts.onFailure;
+		this.#collect = opts.onFailure === "collect";
+		this.#state = new GraphState(plan, ctx.limits, undefined, this.#collect);
 		this.#continuation = internal.localContinuation !== false;
 		for (const { name, op } of plan.order) {
 			if (op.op !== "transactGet" && op.projection !== undefined) {
 				const { projection } = op;
 				this.#names.set(name, withExpressionErrors(() => validateProjectionExpression(projection)).names);
 			}
+		}
+		this.#seedGiven(opts.given);
+	}
+
+	/**
+	 * Gives the state of each operation in \`given\` to the graph. The partition indexes of the earlier
+	 * call become indexes of this call: its \`meta\` lists those partitions, with no counts.
+	 */
+	#seedGiven(given: GraphGetItemsOptions["given"]): void {
+		if (given === undefined) {
+			return;
+		}
+		if (typeof given !== "object" || given === null || Array.isArray(given)) {
+			throw new FokosValidationError(VALIDATION_CODES.graph_invalid, { message: "given must be an object of named results" });
+		}
+		for (const [name, value] of Object.entries(given)) {
+			const op = Object.hasOwn(this.#ops, name) ? this.#ops[name] : undefined;
+			if (op === undefined) {
+				throw invalidGiven(name, "names no operation");
+			}
+			if (!isGivenValue(value)) {
+				throw invalidGiven(name, "must come from retry.given of an earlier result");
+			}
+			if (value.state.fingerprint !== opFingerprint(op)) {
+				throw invalidGiven(name, "is the result of another operation");
+			}
+			const indexes = new Map<number, number>();
+			const remap = (index: number): number => {
+				if (index < 0 || index >= value.partitions.length) {
+					return index;
+				}
+				let mapped = indexes.get(index);
+				if (mapped === undefined) {
+					const { rowsRead: _r, rowsWritten: _w, ...entry } = value.partitions[index];
+					mapped = this.#join.add(entry);
+					indexes.set(index, mapped);
+				}
+				return mapped;
+			};
+			const { state } = value;
+			this.#state.seedGiven(name, {
+				...state,
+				...(state.instances === undefined
+					? {}
+					: {
+							instances: state.instances.map((i) =>
+								i.state === "answered" ? { ...i, answer: { ...i.answer, partitionIndex: remap(i.answer.partitionIndex) } as GraphReadAnswer } : i,
+							),
+						}),
+				...(state.transact === undefined
+					? {}
+					: {
+							transact: {
+								result: (state.transact.result as TransactGetItemsResult["items"]).map((item) => ({
+									...item,
+									partitionIndex: remap(item.partitionIndex),
+								})),
+							},
+						}),
+			});
+			this.#given.add(name);
 		}
 	}
 
@@ -196,7 +307,14 @@ export class GraphExecutor {
 						try {
 							answer = await client.send("apiGraphGetStep", entry.ctx, request);
 						} catch (e) {
-							throw this.#fail(e, items[0].op, items[0].element);
+							if (!this.#collect) {
+								throw this.#fail(e, items[0].op, items[0].element);
+							}
+							const result = failureOf(e);
+							for (const item of items) {
+								this.#state.notRun(item.op, item.element, result);
+							}
+							return;
 						}
 						this.#apply(answer, items, client, chain, track);
 					})(),
@@ -222,7 +340,8 @@ export class GraphExecutor {
 		const pending = Object.keys(counts);
 		while (pending.length > 0) {
 			const name = pending.pop()!;
-			if (!below.has(name)) {
+			// An operation in `given` is complete: the partition must not run it again.
+			if (!below.has(name) && !this.#given.has(name)) {
 				below.add(name);
 				pending.push(...this.#state.plan.byName.get(name)!.dependents);
 			}
@@ -278,7 +397,14 @@ export class GraphExecutor {
 				continue;
 			}
 			invariant(failure.error !== undefined, "fokos/graph: a step failure has no error");
-			throw this.#fail(FokosError.fromWire(failure.error), first.op, first.element);
+			const error = FokosError.fromWire(failure.error);
+			if (!this.#collect) {
+				throw this.#fail(error, first.op, first.element);
+			}
+			const result = failureOf(error);
+			for (const opIndex of failure.opIndexes) {
+				this.#state.notRun(items[opIndex].op, items[opIndex].element, result);
+			}
 		}
 		for (const entry of value.answers) {
 			if (entry.kind === "deferred") {
@@ -333,7 +459,11 @@ export class GraphExecutor {
 					...(read.computes === undefined ? {} : { graphComputes: read.computes }),
 				});
 			} catch (e) {
-				throw this.#fail(e, read.op, read.element);
+				if (!this.#collect) {
+					throw this.#fail(e, read.op, read.element);
+				}
+				this.#state.notRun(read.op, read.element, failureOf(e));
+				return;
 			}
 			this.#stepRpcs++;
 			this.#addMeta(answerMeta(answer.value.partitions, answer.routing));
@@ -374,7 +504,11 @@ export class GraphExecutor {
 				this.#addMeta(own);
 				delete (err as { meta?: FokosMeta }).meta;
 			}
-			throw this.#fail(err, transact.op, null);
+			if (!this.#collect) {
+				throw this.#fail(err, transact.op, null);
+			}
+			this.#state.transactFailed(transact.op, failureOf(err));
+			return;
 		}
 		const indexes = this.#addMeta(res.meta);
 		const items = res.items.map((item) => ({ ...item, partitionIndex: indexes[item.partitionIndex] }));
@@ -386,36 +520,62 @@ export class GraphExecutor {
 		return meta.partitions.map((entry) => this.#join.add(entry));
 	}
 
-	/** The result of each operation, and the stats, from the state of a graph that is done. */
+	/**
+	 * The result of each operation, the failures, the retry, and the stats, from the state of a graph
+	 * that is done. An operation in \`given\` adds nothing to the stats.
+	 */
 	#results(): GraphGetItemsResult {
 		invariant(this.#state.done(), "fokos/graph: no read is ready, and the graph is not done");
 		const results: Record<string, GraphResult> = {};
+		const failures: GraphFailure[] = [];
 		const stats = { waves: 0, stepRpcs: this.#stepRpcs, itemsRead: 0, bytesRead: 0, localReads: this.#localReads };
+		/** The operations whose result failed to decode. They are not complete. */
+		const undecoded = new Set<string>();
+		const fail = (op: string, index: number | null, result: GraphResult) => {
+			if (result.outcome === "unprocessed" || result.outcome === "rejected") {
+				failures.push({ op, ...(index === null ? {} : { index }), outcome: result.outcome, code: result.code });
+			}
+		};
 		for (const name of this.#state.plan.byName.keys()) {
 			const run = this.#state.op(name);
 			const { planned } = run;
+			const counted = !this.#given.has(name);
 			if (run.notRun !== undefined) {
 				results[name] = run.notRun;
+				fail(name, null, run.notRun);
 				continue;
 			}
 			if (planned.op.op === "transactGet") {
 				const done = run.transact as { result: TransactGetItemsResult["items"]; chain: number };
 				const count = done.result.filter((item) => item.item !== undefined).length;
-				stats.itemsRead += count;
-				stats.waves = Math.max(stats.waves, done.chain);
+				if (counted) {
+					stats.itemsRead += count;
+					stats.waves = Math.max(stats.waves, done.chain);
+				}
 				results[name] = planned.includeInResult ? { outcome: "ok", count, items: done.result } : { outcome: "ok", count };
 				continue;
 			}
+			const index = (i: number) => (planned.each === undefined ? null : i);
 			const elements = run.instances!.map((instance, i) => {
 				invariant(instance !== undefined, `fokos/graph: element ${i} of operation "${name}" has no outcome`);
-				if (instance.state === "answered") {
+				if (instance.state === "answered" && counted) {
 					stats.waves = Math.max(stats.waves, instance.chain);
 					stats.bytesRead += instance.answer.bytes;
 				}
-				const result = this.#resultOf(name, planned.each === undefined ? null : i, instance, planned.includeInResult);
-				if (result.outcome === "ok") {
+				let result: GraphGetResult | GraphQueryResult;
+				try {
+					result = this.#resultOf(name, index(i), instance, planned.includeInResult);
+				} catch (e) {
+					if (!this.#collect) {
+						throw e;
+					}
+					undecoded.add(name);
+					result = rejectedOf(e);
+				}
+				if (result.outcome === "ok" && counted) {
 					stats.itemsRead += result.count;
 				}
+				fail(name, index(i), result);
 				return result;
 			});
 			if (planned.each === undefined) {
@@ -425,7 +585,29 @@ export class GraphExecutor {
 			const count = elements.reduce((sum, element) => sum + (element.outcome === "ok" ? element.count : 0), 0);
 			results[name] = (planned.includeInResult ? { outcome: "ok", count, elements } : { outcome: "ok", count }) as GraphResult;
 		}
-		return { results, stats, meta: this.#meta() } as GraphGetItemsResult;
+		const complete = failures.length === 0;
+		return {
+			results,
+			complete,
+			failures,
+			...(complete ? {} : { retry: this.#retry(undecoded) }),
+			stats,
+			meta: this.#meta(),
+		} as GraphGetItemsResult;
+	}
+
+	/** The same options, with \`given\` set to each operation that completed. */
+	#retry(undecoded: ReadonlySet<string>): GraphGetItemsOptions {
+		const partitions = [...this.#join.partitions];
+		const given: Record<string, GraphGiven> = {};
+		for (const [name, op] of Object.entries(this.#ops)) {
+			const state = undecoded.has(name) ? undefined : this.#state.givenState(name, opFingerprint(op));
+			if (state !== undefined) {
+				const value: GivenValue = { graphGiven: "opaque", state, partitions };
+				given[name] = value;
+			}
+		}
+		return { ops: this.#ops, ...(this.#onFailure === undefined ? {} : { onFailure: this.#onFailure }), given };
 	}
 
 	/** The public result of one instance. */

@@ -15,7 +15,7 @@ import type { TransactGetItemKey } from "../transaction-api-types.js";
 import type { HashKey, SortKey } from "../types.js";
 import invariant from "../invariant.js";
 import { bindSortKeyCondition, bindValue, type BoundValue, type GraphPlan, type GraphSourceRef, type PlannedOp } from "./plan.js";
-import type { GraphNotRun, GraphSkipReason } from "./types.js";
+import type { GraphNotRun, GraphRejected, GraphSkipReason } from "./types.js";
 import type { GraphComputed, GraphComputedRow, GraphKnownOp, GraphStepAnswer, GraphStepGet, GraphStepQuery } from "./wire.js";
 
 /** The answer of one read that ran. */
@@ -72,6 +72,48 @@ function skipped(reason: GraphSkipReason): GraphNotRun {
 }
 
 const DEPENDENCY_UNPROCESSED: GraphNotRun = { outcome: "unprocessed", code: "dependency_unprocessed" };
+const DEPENDENCY_REJECTED: GraphNotRun = { outcome: "rejected", code: "dependency_rejected" };
+
+/** The outcome of a dependent of an instance that did not run. */
+function dependencyOf(result: GraphNotRun): GraphNotRun {
+	if (result.outcome === "rejected") {
+		return DEPENDENCY_REJECTED;
+	}
+	return result.outcome === "unprocessed" ? DEPENDENCY_UNPROCESSED : skipped("from_skipped");
+}
+
+/** The precedence of the outcome of a parent for its dependent: `rejected`, then `unprocessed`, then `skipped`. */
+function rank(result: GraphNotRun): number {
+	return result.outcome === "rejected" ? 2 : result.outcome === "unprocessed" ? 1 : 0;
+}
+
+/** The `rejected` outcome of an error that fails the same way again. */
+export function rejectedOf(error: unknown): GraphRejected {
+	const err = FokosError.wrap(error);
+	return {
+		outcome: "rejected",
+		code: err.code as GraphRejected["code"],
+		error_id: err.error_id,
+		...(Object.keys(err.attributes).length === 0 ? {} : { attributes: { ...err.attributes } }),
+	};
+}
+
+/**
+ * The state of an operation that a call completed, for \`given\` of a later call. \`fingerprint\` is the
+ * operation as JSON, so the state cannot feed another operation.
+ */
+export type GraphGivenState = {
+	kind: "fokos.graphGiven.v1";
+	fingerprint: string;
+	notRun?: GraphNotRun;
+	instances?: ReadonlyArray<Extract<GraphInstance, { state: "answered" | "not_run" }>>;
+	transact?: { result: unknown };
+};
+
+/** The JSON of an operation, which a \`given\` state must match. */
+export function opFingerprint(op: unknown): string {
+	return JSON.stringify(op);
+}
 
 /** The error of one instance of an operation. */
 export function graphError(
@@ -98,14 +140,17 @@ export class GraphState {
 	readonly plan: GraphPlan;
 	readonly #limits: FokosDBLimits;
 	readonly #ops = new Map<string, OpRun>();
+	readonly #collect: boolean;
 
 	/**
 	 * `scope` limits the operations that can become ready to these. The other operations are known
-	 * (`seedKnown`), or another part of the system runs them.
+	 * (`seedKnown`), or another part of the system runs them. With `collect`, an error of the graph in
+	 * one instance makes the instance \`rejected\`, and does not throw.
 	 */
-	constructor(plan: GraphPlan, limits: FokosDBLimits, scope?: ReadonlySet<string>) {
+	constructor(plan: GraphPlan, limits: FokosDBLimits, scope?: ReadonlySet<string>, collect = false) {
 		this.plan = plan;
 		this.#limits = limits;
+		this.#collect = collect;
 		for (const planned of plan.order) {
 			this.#ops.set(planned.name, { planned, instances: null, ...(scope === undefined || scope.has(planned.name) ? {} : { outside: true as const }) });
 		}
@@ -125,6 +170,42 @@ export class GraphState {
 			// The keys of a read of a step are not used in a partition.
 			run.instances[element ?? 0] = { state: "pending", keys: { hashKey: "" }, chain };
 		}
+	}
+
+	/** Gives an operation the state that an earlier call completed. Its instances have chain 0. */
+	seedGiven(name: string, given: GraphGivenState): void {
+		const run = this.#run(name);
+		if (given.notRun !== undefined) {
+			run.notRun = given.notRun;
+		} else if (given.transact !== undefined) {
+			run.transact = { result: given.transact.result, chain: 0 };
+		} else {
+			run.instances = given.instances!.map((i) => (i.state === "answered" ? { ...i, chain: 0 } : i));
+		}
+	}
+
+	/**
+	 * The state of an operation for \`given\`, or undefined when the operation, or one of its elements,
+	 * is not complete: \`unprocessed\` or \`rejected\`.
+	 */
+	givenState(name: string, fingerprint: string): GraphGivenState | undefined {
+		const run = this.#run(name);
+		const base = { kind: "fokos.graphGiven.v1" as const, fingerprint };
+		if (run.notRun !== undefined) {
+			return run.notRun.outcome === "skipped" ? { ...base, notRun: run.notRun } : undefined;
+		}
+		if (run.planned.op.op === "transactGet") {
+			return run.transact === undefined || run.transact === "pending" ? undefined : { ...base, transact: { result: run.transact.result } };
+		}
+		const instances: Array<Extract<GraphInstance, { state: "answered" | "not_run" }>> = [];
+		for (const instance of run.instances ?? []) {
+			if (instance?.state === "answered" || (instance?.state === "not_run" && instance.result.outcome === "skipped")) {
+				instances.push(instance);
+			} else {
+				return undefined;
+			}
+		}
+		return run.instances === null ? undefined : { ...base, instances };
 	}
 
 	#run(name: string): OpRun {
@@ -184,7 +265,7 @@ export class GraphState {
 				}
 				if (run.planned.op.op === "transactGet") {
 					if (run.transact === undefined && this.#depsComplete(run)) {
-						const t = this.#prepareTransact(run);
+						const t = this.#collecting(() => this.#prepareTransact(run));
 						if ("notRun" in t) {
 							run.notRun = t.notRun;
 						} else {
@@ -196,7 +277,13 @@ export class GraphState {
 					continue;
 				}
 				if (run.instances === null) {
-					if (!this.#expand(run)) {
+					const expanded = this.#collecting(() => this.#expand(run));
+					if (typeof expanded !== "boolean") {
+						run.notRun = expanded.notRun;
+						progressed = true;
+						continue;
+					}
+					if (!expanded) {
 						continue;
 					}
 					progressed = true;
@@ -208,7 +295,7 @@ export class GraphState {
 					if (instance !== undefined) {
 						return;
 					}
-					const decision = this.#decide(run, i);
+					const decision = this.#collecting(() => this.#decide(run, i));
 					if (decision === null) {
 						return;
 					}
@@ -227,20 +314,37 @@ export class GraphState {
 		return { reads, transacts };
 	}
 
+	/** Runs \`fn\`. With \`collect\`, an error of the graph gives a \`rejected\` outcome instead of a throw. */
+	#collecting<T>(fn: () => T): T | { notRun: GraphNotRun } {
+		try {
+			return fn();
+		} catch (e) {
+			if (this.#collect && FokosValidationError.is(e)) {
+				return { notRun: rejectedOf(e) };
+			}
+			throw e;
+		}
+	}
+
 	#depsComplete(run: OpRun): boolean {
 		return run.planned.deps.every((dep) => this.#complete(this.#run(dep)));
 	}
 
-	/** The `notRun` of a dependent of an operation that did not run, or null. `unprocessed` comes first. */
+	/**
+	 * The `notRun` of a dependent of an operation that did not run, or null. `rejected` comes first, then
+	 * `unprocessed`, then the first skip.
+	 */
 	#fromParents(planned: PlannedOp): GraphNotRun | null {
 		let first: GraphNotRun | null = null;
+		const take = (result: GraphNotRun) => {
+			if (first === null || rank(result) > rank(first)) {
+				first = result;
+			}
+		};
 		for (const dep of planned.deps) {
 			const run = this.#run(dep);
 			if (run.notRun !== undefined) {
-				if (run.notRun.outcome === "unprocessed") {
-					return DEPENDENCY_UNPROCESSED;
-				}
-				first ??= skipped("from_skipped");
+				take(dependencyOf(run.notRun));
 				continue;
 			}
 			const parent = run.planned;
@@ -249,12 +353,9 @@ export class GraphState {
 			}
 			const instance = run.instances![0]!;
 			if (instance.state === "not_run") {
-				if (instance.result.outcome === "unprocessed") {
-					return DEPENDENCY_UNPROCESSED;
-				}
-				first ??= skipped("from_skipped");
+				take(dependencyOf(instance.result));
 			} else if (parent.op.op === "get" && instance.state === "answered" && !(instance.answer as { found?: boolean }).found) {
-				first ??= skipped("from_not_found");
+				take(skipped("from_not_found"));
 			}
 		}
 		return first;
@@ -271,7 +372,7 @@ export class GraphState {
 		const elementWise = each !== undefined && each.path === undefined && parentRun!.planned.each !== undefined;
 		if (elementWise) {
 			if (parentRun!.notRun !== undefined) {
-				run.notRun = parentRun!.notRun.outcome === "unprocessed" ? DEPENDENCY_UNPROCESSED : skipped("from_skipped");
+				run.notRun = dependencyOf(parentRun!.notRun);
 				return true;
 			}
 			if (parentRun!.instances === null) {
@@ -359,7 +460,7 @@ export class GraphState {
 					return null;
 				}
 				if (instance.state === "not_run") {
-					return { notRun: instance.result.outcome === "unprocessed" ? DEPENDENCY_UNPROCESSED : skipped("from_skipped") };
+					return { notRun: dependencyOf(instance.result) };
 				}
 				if (!(instance.answer as { found?: boolean }).found) {
 					return { notRun: skipped("from_not_found") };
@@ -571,7 +672,11 @@ export class GraphState {
 		}
 		run.instances![i] = { state: "answered", answer, keys, chain };
 		if (answer.kind === "get" && !answer.found && run.planned.op.op === "get" && run.planned.op.onNotFound === "fail") {
-			throw graphError("graph_item_not_found", op, element, "the item is absent");
+			const error = graphError("graph_item_not_found", op, element, "the item is absent");
+			if (!this.#collect) {
+				throw error;
+			}
+			run.instances![i] = { state: "not_run", result: rejectedOf(error) };
 		}
 		return keys;
 	}
@@ -584,6 +689,11 @@ export class GraphState {
 	/** Records that another part of the system decides instance `element` of `op`. */
 	elsewhere(op: string, element: number | null): void {
 		this.#run(op).instances![element ?? 0] = { state: "elsewhere" };
+	}
+
+	/** Records that a `transactGet` did not run. */
+	transactFailed(op: string, result: GraphNotRun): void {
+		this.#run(op).notRun = result;
 	}
 
 	/** Records the result of a `transactGet`. */
