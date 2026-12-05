@@ -34,7 +34,7 @@ References:
   - [4.2 Technical details](#42-technical-details)
     - [4.2.1 Public API](#421-public-api)
     - [4.2.2 Derived values](#422-derived-values)
-    - [4.2.3 `forEach`](#423-foreach)
+    - [4.2.3 `each`](#423-each)
     - [4.2.4 `includeInResult`](#424-includeinresult)
     - [4.2.5 Skip rules and validation](#425-skip-rules-and-validation)
     - [4.2.6 Consistency](#426-consistency)
@@ -53,6 +53,10 @@ References:
 - [5. Alternative Options](#5-alternative-options)
 - [6. Frequently Asked Questions](#6-frequently-asked-questions)
 - [Appendix A. Future designs](#appendix-a-future-designs)
+  - [A.1 A partition as the hub of a part of the graph](#a1-a-partition-as-the-hub-of-a-part-of-the-graph)
+  - [A.2 Other extensions](#a2-other-extensions)
+  - [A.3 A callback synchronization point](#a3-a-callback-synchronization-point)
+  - [A.4 `explainGraph`](#a4-explaingraph)
 
 ## 1. Overview and Context
 
@@ -99,10 +103,12 @@ it can before the graph makes another hop.
 | Term | Meaning in this document |
 | --- | --- |
 | graph | The operations of one `graphGetItems` call. |
-| operation | One named entry of `ops`: a `get`, a `query`, a `transactGet`, or a `forEach`. |
-| read | One unit of work in a step: one get, one query, or one element of a `forEach`. |
+| operation | One named entry of `ops`: a `get`, a `query`, or a `transactGet`. |
+| `each` operation | A `get` or a `query` with `each`. It runs one time for each element (section 4.2.3). |
+| read | One unit of work in a step: one get, one query, or one element of an `each` operation. |
 | derived value | A value of an operation that the partition computes from the item of another operation (section 4.2.2). |
-| element | One entry of the array that a `forEach` iterates over. |
+| element | One entry that an `each` operation iterates over: an entry of an array, or an item of an earlier result. |
+| current element | The element that an `each` operation reads for. A value without `from` refers to it. |
 | level | The depth of an operation in the dependency order of the graph. |
 | step | One `apiGraphGetStep` RPC to one partition. |
 | wave | In milestone 1, the set of steps that the Worker sends together and waits for together. |
@@ -115,16 +121,21 @@ it can before the graph makes another hop.
 
 ### 2.1 In scope
 
-1. `FokosDB.graphGetItems` reads a graph of `get`, `query`, `transactGet`, and `forEach` operations, and returns one
-   result for each operation.
+1. `FokosDB.graphGetItems` reads a graph of `get`, `query`, and `transactGet` operations, and returns one result for
+   each operation.
 2. An operation can use derived values from the item of another operation for its keys and its sort-key operands.
-3. A `forEach` runs one `get` or one `query` for each element of an array, or for each item of an earlier result.
-4. An operation can be skipped by a condition, and a `forEach` element can be skipped by its own condition.
+   Different values of one operation can come from different operations.
+3. A `get` or a `query` with `each` runs one time for each element of an array, or for each item of an earlier
+   result.
+4. An operation can be skipped by a condition. An element of an `each` operation can be skipped by the same
+   condition, over the current element.
 5. An operation can read a GSI.
 6. The partition that reads an item computes every derived value from it in SQL.
-7. Milestone 1 sends at most one step to each partition in each wave.
-8. From milestone 2, a partition runs each dependent read that it owns in the same handler call.
-9. From milestone 3, a failed read fails only its own branch, and the caller can resume the graph.
+7. The syntax makes the efficient access patterns obvious. Patterns that cost more hops are not in the first
+   milestones, but the syntax has a place for them (Appendix A.2).
+8. Milestone 1 sends at most one step to each partition in each wave.
+9. From milestone 2, a partition runs each dependent read that it owns in the same handler call.
+10. From milestone 3, a failed read fails only its own branch, and the caller can resume the graph.
 
 ### 2.2 Requirements
 
@@ -146,18 +157,20 @@ it can before the graph makes another hop.
   of each item that it read.
 - **Snapshot consistency across the whole graph.** It costs too much. Section 5 gives the reasons.
 - **Pagination across a graph.** A query is complete in its step (section 4.2.7).
-- **A callback synchronization point**, **a partition as a hub**, **values from two operations**, **values in a query
-  filter**, **nested `forEach`**, **a snapshot of keys from an array**, and **batching optimizations.** Appendix A
-  records each design.
+- **A callback synchronization point**, **a partition as a hub**, **one value from two operations** (L2), **a value
+  from another operation in an `each` operation** (L3), **values in a query filter**, **nested `each`**, **a snapshot
+  of keys from an array**, **batching optimizations**, and **`explainGraph`.** Appendix A records each design. The
+  syntax reserves a place for L2 and L3, and the validation rejects them (section 4.2.2).
+- **Joins that cost more hops.** A caller sends a second `graphGetItems` with the results of the first.
 - **A read coordinator Durable Object** and **answers sent directly to the Worker.** Section 5 gives the reasons.
 
 ## 3. Milestones
 
 1. **The API and `apiGraphGetStep`, in waves (section 4.2.11).** The public types, the validation, and the acyclic
    check. The graph module in `shared/`. The planner and the executor in the Worker. `apiGraphGetStep` runs mixed
-   gets, `forEach` elements, and queries in one RPC for each partition. The Worker runs each `transactGet` on the path
-   of `transactGetItems`. The partition compiles the derived values, `{ ref: "element" }`, `skipIf`, and
-   `skipElementIf` to SQL. The result has `stats`. A read that does not fit in the step answer is `unprocessed`
+   gets, the elements of `each` operations, and queries in one RPC for each partition. The Worker runs each
+   `transactGet` on the path of `transactGetItems`. The partition compiles the derived values, `prefix`, `suffix`,
+   `concat`, the current element, and `skipIf` to SQL. The result has `stats`. A read that does not fit in the step answer is `unprocessed`
    (section 4.2.15). A failure fails the whole graph (section 4.2.13). This milestone delivers the full API with one
    `L_w` for each level.
 2. **Local continuation (section 4.2.12).** The downstream graph in the step, `ownerCheck`, and the fixpoint. Eager
@@ -174,7 +187,9 @@ it can before the graph makes another hop.
 ### 4.1 High-level overview
 
 The caller gives a map of named operations. Each operation is a member of a discriminated union on `op`. A key or a
-sort-key operand can be a literal, or a derived value: `{ from: "<operation>", path | key | expr }`.
+sort-key operand can be a literal, or a derived value: `{ from: "<operation>", path | key | expr }`, with an optional
+`prefix` and `suffix`. A `get` or a `query` with `each: { from, path? }` runs one time for each element. Inside it, a
+value without `from` refers to the current element.
 
 The graph is data, so it travels over RPC. The Worker plans it:
 
@@ -223,9 +238,6 @@ not fit in the step answer is `unprocessed`. Milestone 3 adds an outcome for eac
 
 ```ts
 const data = (path: string) => ({ ref: "data", path }) as const;
-const element = (path?: string) => ({ ref: "element", path }) as const;
-const lit = (val: string) => ({ val }) as const;
-const concat = (...args: ExpressionValue[]) => ({ fn: "sqlite.concat", args }) as const;
 
 const { results, stats } = await db.graphGetItems({
 	ops: {
@@ -248,109 +260,133 @@ const { results, stats } = await db.graphGetItems({
 		// The author is under another hash key, so the graph makes one hop.
 		author: { op: "get", hashKey: { from: "post", path: "$.authorId" }, sortKey: "profile" },
 		// $.related is [{ "id": "17" }, { "id": "33", "draft": true }, ...]: one get for each related post.
+		// Inside an `each` operation, a value without `from` refers to the current element.
 		related: {
-			op: "forEach",
-			from: "post",
-			path: "$.related",
-			skipElementIf: { op: "eq", args: [element("$.draft"), { val: true }] },
-			do: {
-				op: "get",
-				hashKey: { expr: concat(lit("post#"), element("$.id")) },
-				sortKey: "meta",
-				projection: [{ expr: data("$.title"), as: "title" }],
-			},
+			op: "get",
+			each: { from: "post", path: "$.related" },
+			skipIf: { condition: { op: "eq", args: [data("$.draft"), { val: true }] } },
+			hashKey: { path: "$.id", prefix: "post#" },
+			sortKey: "meta",
+			projection: [{ expr: data("$.title"), as: "title" }],
 		},
-		// $.tags is ["cloudflare", "databases"]: the latest 3 posts of each tag, a query for each element.
+		// For each related post, its latest 2 comments. The same hash key as each related post, so from milestone 2
+		// the partition that reads a related post also runs its query, with no extra hop.
+		relatedComments: {
+			op: "query",
+			each: { from: "related" },
+			skipIf: { condition: { op: "eq", args: [data("$.commentCount"), { val: 0 }] } },
+			hashKey: { key: "hashKey" },
+			sortKeyCondition: { op: "begins_with", prefix: "comment#" },
+			scanIndexForward: false,
+			limit: 2,
+		},
+		// $.tags is ["cloudflare", "databases"]: the latest 3 posts of each tag. "$" is the element itself.
 		moreFromTags: {
-			op: "forEach",
-			from: "post",
-			path: "$.tags",
-			do: { op: "query", hashKey: { expr: concat(lit("tag#"), element()) }, scanIndexForward: false, limit: 3 },
+			op: "query",
+			each: { from: "post", path: "$.tags" },
+			hashKey: { path: "$", prefix: "tag#" },
+			scanIndexForward: false,
+			limit: 3,
 		},
 		// The next part of the series of the post: a derived sort-key operand, and a conditional read.
 		nextInSeries: {
 			op: "query",
 			hashKey: { from: "post", path: "$.seriesId" },
-			sortKeyCondition: { op: "gt", value: { from: "post", expr: concat(lit("part#"), data("$.seriesPart")) } },
+			sortKeyCondition: { op: "gt", value: { from: "post", path: "$.seriesPart", prefix: "part#" } },
 			limit: 1,
 			skipIf: { from: "post", condition: { op: "not_exists", args: [data("$.seriesId")] } },
 		},
 	},
 });
 
-results.slug; //         { outcome: "ok", count: 1 }  (no item: includeInResult is false)
-results.post; //         { outcome: "ok", count: 1, partitionIndex: 1, item: { ... } }
-results.comments; //     { outcome: "ok", count: 20, scannedCount: 20, items: [...] }
-results.author; //       { outcome: "ok", count: 1, partitionIndex: 2, item: { ... } }
-results.related; //      { outcome: "ok", count: 3, elements: [GraphGetResult, ...] }, element i of $.related
-results.moreFromTags; // { outcome: "ok", count: 6, elements: [GraphQueryResult, ...] }, element i of $.tags
-results.nextInSeries; // { outcome: "skipped", reason: "skip_if" } when the post is in no series
-stats; //                { waves: 3, stepRpcs: 7, itemsRead: 34, bytesRead: 41250 }
+results.slug; //            { outcome: "ok", count: 1 }  (no item: includeInResult is false)
+results.post; //            { outcome: "ok", count: 1, partitionIndex: 1, item: { ... } }
+results.comments; //        { outcome: "ok", count: 20, scannedCount: 20, items: [...] }
+results.author; //          { outcome: "ok", count: 1, partitionIndex: 2, item: { ... } }
+results.related; //         { outcome: "ok", count: 3, elements: [GraphGetResult, ...] }, element i of $.related
+results.relatedComments; // { outcome: "ok", count: 5, elements: [GraphQueryResult, ...] }, element i of related
+results.moreFromTags; //    { outcome: "ok", count: 6, elements: [GraphQueryResult, ...] }, element i of $.tags
+results.nextInSeries; //    { outcome: "skipped", reason: "skip_if" } when the post is in no series
+stats; //                   { waves: 3, stepRpcs: 9, itemsRead: 39, bytesRead: 44100 }
 ```
 
 The operation types:
 
 ```ts
-/** A value from the item of another operation. The partition that reads `from` computes it in SQLite. */
-type FromValue =
-	| { from: string; key: "hashKey" | "sortKey" }
-	| { from: string; path: string }
-	| { from: string; expr: ExpressionValue };
+/**
+ * The source of a derived value. `from` names the operation whose item gives the value. Without `from`, the source
+ * is the current element of an `each` operation (section 4.2.3). The partition that reads the source computes the
+ * value in SQLite.
+ */
+type ValueSource =
+	| { from?: string; key: "hashKey" | "sortKey" }
+	| { from?: string; path: string }
+	| { from?: string; expr: ExpressionValue }; // the escape hatch, for a value that the other forms cannot give
+
+/** A derived value. `prefix` and `suffix` are literal text around the source. */
+type DerivedValue =
+	| (ValueSource & { prefix?: string; suffix?: string })
+	| { concat: readonly (string | ValueSource)[] }; // the sources must have one `from` (section 4.2.2)
+
+/** `SortKeyCondition`, with each sort-key operand also as a derived value. */
+type GraphSortKeyCondition =
+	| { op: "eq" | "lt" | "lte" | "gt" | "gte"; value: SortKey | DerivedValue }
+	| { op: "between"; lower: SortKey | DerivedValue; upper: SortKey | DerivedValue }
+	| { op: "begins_with"; prefix: SortKey | DerivedValue }
+	| {
+			op: "range";
+			lower?: { value: SortKey | DerivedValue; inclusive: boolean };
+			upper?: { value: SortKey | DerivedValue; inclusive: boolean };
+	  };
 
 /**
- * A value inside `forEach.do`: an expression over the current element (`{ ref: "element", path? }`) and the
- * item of `forEach.from` (`data`, `hashKey`, `sortKey`, `v`, `ttlAt`).
+ * The elements of an `each` operation. With `path`, the array at `path` in the item of `from`. Without `path`, the
+ * items of the result of `from` (section 4.2.3).
  */
-type ElementValue = { expr: ExpressionValue };
+type Each = { from: string; path?: string };
 
-/** `SortKeyCondition`, with each sort-key operand also as a value of kind `V`. */
-type GraphSortKeyCondition<V> =
-	| { op: "eq" | "lt" | "lte" | "gt" | "gte"; value: SortKey | V }
-	| { op: "between"; lower: SortKey | V; upper: SortKey | V }
-	| { op: "begins_with"; prefix: SortKey | V }
-	| { op: "range"; lower?: { value: SortKey | V; inclusive: boolean }; upper?: { value: SortKey | V; inclusive: boolean } };
+/** A condition over the item of `from`. Without `from`, over the current element of an `each` operation. */
+type GraphCondition = { from?: string; condition: ConditionExpression };
 
-type GetOp<V> = {
+type GetOp = {
 	op: "get";
-	hashKey: HashKey | V;
-	sortKey?: SortKey | V;
+	each?: Each;
+	hashKey: HashKey | DerivedValue;
+	sortKey?: SortKey | DerivedValue;
 	index?: string; // a GSI. Without it, the base table.
 	projection?: readonly ProjectionExpression[];
 	onNotFound?: "skip" | "fail"; // the default is "skip": the dependents are skipped with "from_not_found"
 };
 
-type QueryOp<V> = {
+type QueryOp = {
 	op: "query";
-	hashKey: HashKey | V;
-	sortKeyCondition?: GraphSortKeyCondition<V>;
+	each?: Each;
+	hashKey: HashKey | DerivedValue;
+	sortKeyCondition?: GraphSortKeyCondition;
 	scanIndexForward?: boolean;
 	index?: string;
 	filter?: ConditionExpression;
 	projection?: readonly ProjectionExpression[];
-	limit?: number; // the most items that the caller wants
+	limit?: number; // the most items that the caller wants, for each element in an `each` operation
 };
 
 type TransactGetOp = {
 	op: "transactGet";
-	items: readonly { hashKey: HashKey | FromValue; sortKey?: SortKey | FromValue; projection?: readonly ProjectionExpression[] }[];
-};
-
-type ForEachOp = {
-	op: "forEach";
-	from: string;
-	path?: string; // the array in the item of `from`. Absent when `from` is a query or a forEach (section 4.2.3).
-	skipElementIf?: ConditionExpression; // over the element and the item of `from`
-	do: GetOp<ElementValue> | QueryOp<ElementValue>;
+	items: readonly {
+		hashKey: HashKey | DerivedValue;
+		sortKey?: SortKey | DerivedValue;
+		projection?: readonly ProjectionExpression[];
+	}[];
 };
 
 /** The properties of every operation. */
 type GraphOpCommon = {
-	skipIf?: { from: string; condition: ConditionExpression };
+	skipIf?: GraphCondition;
 	includeInResult?: boolean; // the default is true (section 4.2.4)
 	onMissing?: "skip" | "fail"; // a `path` that is absent. The default is "skip".
 };
 
-type GraphOp = (GetOp<FromValue> | QueryOp<FromValue> | TransactGetOp | ForEachOp) & GraphOpCommon;
+type GraphOp = (GetOp | QueryOp | TransactGetOp) & GraphOpCommon;
 
 type GraphGetItemsOptions = {
 	ops: Record<string, GraphOp>;
@@ -368,7 +404,7 @@ type GraphOk = { outcome: "ok"; count: number };
 type GraphGetOk<T> = GraphOk & { partitionIndex: number; item?: ReadResultItem<T> }; // count is 0 or 1
 type GraphQueryOk<T> = GraphOk & { items: ReadResultItem<T>[]; scannedCount: number }; // as QueryItemsPage, no cursor
 type GraphTransactGetOk<T> = GraphOk & { items: TransactGetItemResult<T>[] };
-type GraphForEachOk<R> = GraphOk & { elements: R[] }; // R is the result of `do`. count is the sum of their counts.
+type GraphEachOk<R> = GraphOk & { elements: R[] }; // R is the result for one element. count is the sum of their counts.
 
 /** An operation with `includeInResult: false`. It ran, and only its count comes back. */
 type GraphOmittedOk = GraphOk & { item?: never; items?: never; elements?: never };
@@ -395,7 +431,8 @@ type GraphQueryResult<T> = GraphQueryOk<T> | GraphNotRun;
 /**
  * The result of one operation. When the type of `Op` shows `includeInResult: false`, the result is
  * `GraphOmittedOk`. When the type does not show it, the result is the union of both.
- * `OkOf` selects the `Ok` type from `Op["op"]`.
+ * `OkOf` selects the `Ok` type from `Op["op"]`. When `Op` has `each`, it is `GraphEachOk` of the result of one
+ * element: `GraphGetResult` or `GraphQueryResult`.
  */
 type ResultOf<Op> = (Op extends { includeInResult: false } ? GraphOmittedOk : OkOf<Op>) | GraphNotRun;
 
@@ -428,15 +465,22 @@ The result follows the rules of the other read methods (`docs/agent-plans/2026-1
 
 #### 4.2.2 Derived values
 
-A value of an operation is a literal, or a derived value:
+A value of an operation is a literal, or a derived value. A derived value has a source:
 
 - `{ from, key: "hashKey" | "sortKey" }`: a key of the item of `from`.
 - `{ from, path }`: one JSON path of the item of `from`.
-- `{ from, expr }`: one expression tree over the item of `from`, of the same kind as a projection. For example,
-  `{ fn: "sqlite.concat", args: [{ val: "author#" }, data("$.authorId")] }`.
+- `{ from, expr }`: one expression tree over the item of `from`, of the same kind as a projection. It is the escape
+  hatch for a value that the other forms cannot give.
+
+A source can have literal text around it:
+
+- `prefix` and `suffix`: `{ from: "post", path: "$.authorId", prefix: "user#" }` gives `"user#" || authorId`. A
+  number at the path becomes text, so `{ path: "$.seriesPart", prefix: "part#" }` gives `"part#3"`.
+- `concat`: a list of literal text and sources, for a value with more than one part of one item.
+  `{ concat: ["order#", { from: "line", path: "$.orderId" }, "#", { from: "line", path: "$.lineNo" }] }`.
 
 A derived value can be a key or a sort-key operand. The dependencies of the graph are the `from` of its derived
-values, of `skipIf`, and of `forEach`.
+values, of `skipIf`, and of `each`.
 
 The partition that reads the item of `from` computes the derived value. It computes it as an extra projection column
 of the same statement, and returns it. The Worker binds the value as a literal in the step of the dependent.
@@ -447,56 +491,98 @@ This rule gives three properties:
 - No item data crosses the network only to compute a value.
 - From milestone 2, the partition knows the next keys at once, and it can continue the graph.
 
-One derived value has one `from`. Appendix A.2 gives the design for a value from two operations.
+**The shapes of dependencies.** The validation accepts only the shapes that cost at most one hop for each level:
 
-#### 4.2.3 `forEach`
+| Shape | Example | Accepted |
+| --- | --- | --- |
+| L1: each value has one `from`. Different values of one operation can have different `from`. | `hashKey` from `post`, a sort-key operand from `author` | Yes |
+| L1 in an `each` operation: each value uses the current element, the item of `each.from` (only with `each.path`), or a literal. | `related`, `relatedComments` of section 4.2.1 | Yes |
+| L2: one value with sources from two operations. | `{ concat: ["like#", { from: "session", path: "$.userId" }, "#", { from: "post", key: "hashKey" }] }` | No. Appendix A.2. |
+| L3: a value in an `each` operation from an operation other than `each.from`. | `each: { from: "related" }` with `hashKey: { from: "session", path: "$.userId" }` | No. Appendix A.2. |
 
-A `forEach` runs its `do` operation one time for each element. The partition that reads the item of `from` computes
-the values of `do` one time for each element.
+The syntax of L2 and L3 is the same as the syntax of L1. Thus a later milestone can accept them with a change of the
+validation and the planner, and with no change of the API. Until then, a caller sends a second `graphGetItems` with
+the results of the first. A literal is always accepted. For example, when the caller knows the user from the request,
+"the like of the user for each related post" is L1:
+
+```ts
+likes: {
+	op: "get",
+	each: { from: "related" },
+	hashKey: "user#ada", // a literal from the request
+	sortKey: { key: "hashKey", prefix: "like#" }, // the key of the current related post
+},
+```
+
+#### 4.2.3 `each`
+
+A `get` or a `query` with `each` runs one time for each element. The partition that reads the elements computes the
+values of the operation one time for each element.
 
 **The elements:**
 
-- With `path`, the elements are the array at `path` in the item of `from`.
-- When `from` is a `query`, or a `forEach` of `get`, `path` is absent. The elements are the items of that result, in
-  their order. Then `{ ref: "element", path }` reads the data of the current item.
+- With `each.path`, the elements are the array at `path` in the item of `from`. `from` must be a `get` without
+  `each`.
+- Without `each.path`, the elements are the items of the result of `from`, in their order. `from` must be a `query`
+  without `each`, or a `get` with `each`. A `get` with `each` gives one element for each of its elements. An element
+  that was skipped or not found gives a skipped element (see below).
 
-**The values of `do`** are `{ expr }` trees. They can use one new reference, `{ ref: "element", path? }`: the current
-element, or one JSON path of it. The other references (`data`, `hashKey`, `sortKey`, `v`, `ttlAt`) refer to the item
-of `from`. When the elements are the keys themselves, the value is `{ expr: { ref: "element" } }`.
+**The current element.** In an `each` operation, a source without `from` refers to the current element:
+
+- `{ path }` and `data(path)` read the current element. `"$"` is the element itself, for example a tag in
+  `["cloudflare", "databases"]`.
+- `{ key: "hashKey" | "sortKey" }`, and the references `hashKey`, `sortKey`, `v`, and `ttlAt` in `expr`, are valid
+  only when the elements are items.
+- `{ from: <each.from>, ... }` refers to the item of `each.from`. It is valid only with `each.path`, because only then
+  is `each.from` one item.
+- `skipIf` without `from` is a condition over the current element.
 
 **The order of evaluation for each element:**
 
-1. When `skipElementIf` is present, the partition evaluates it. When it is true, the element is `skipped` with the
-   reason `skip_if`, and the values do not run.
+1. When `skipIf` is present, the partition evaluates it. When it is true, the element is `skipped` with the reason
+   `skip_if`, and the values do not run. A condition that is NULL is not true, so an element without `$.draft` is
+   not skipped by `eq($.draft, true)`.
 2. The partition computes the values. When a key is NULL, the element is `skipped` with the reason `null_key`. An
-   absent path gives NULL in SQLite, so an element without `$.id` gives `null_key`.
+   absent path gives NULL in SQLite, so an element without `$.id` gives `null_key`. A `prefix` or a `suffix` does not
+   change a NULL into text.
 3. When a key is not text or bytes, or is above the key size limit, the read fails with `invalid_key`. The error
    names the element.
-4. Otherwise, `do` runs.
+4. Otherwise, the read runs.
 
 **The other rules:**
 
 - The result is positional. `elements[i]` is the result of element `i`, also when the element was skipped. The caller
-  can match the results to its array. The reason on each skip shows a wrong path: every element shows `null_key`.
-- Each get of a `forEach` is strongly consistent on its own, as in `batchGetItems`. From milestone 2, when the
+  can match the results to its array, or to the `elements` of `from`. The reason on each skip shows a wrong path:
+  every element shows `null_key`.
+- When element `i` of `from` was skipped or not found, element `i` of the dependent is `skipped` with `from_skipped`
+  or `from_not_found`.
+- `limit` and `onNotFound` apply to each element.
+- Each get of an `each` operation is strongly consistent on its own, as in `batchGetItems`. From milestone 2, when the
   elements are in one partition, that partition reads them in one handler call. Then they are one snapshot.
-- When `path` is absent, the operation is `skipped` with `missing_path`. With `onMissing: "fail"`, it fails.
-- When the value at `path` is not an array, the operation fails with `for_each_not_array`.
-- `do` must not be a `forEach`. A `forEach` can have another `forEach` as its `from`.
+- When `each.path` is absent in the item, the operation is `skipped` with `missing_path`. With `onMissing: "fail"`,
+  it fails.
+- When the value at `each.path` is not an array, the operation fails with `for_each_not_array`.
+- An `each` operation with `each.path` over an `each` operation (nested `each`) is not in scope (Appendix A.2).
 
-The partition computes a `forEach` with one statement over `json_each` of the array. The statement runs in the same
-handler call as the read of the item of `from`:
+With `each.path`, the partition computes the elements with one statement over `json_each` of the array. The
+statement runs in the same handler call as the read of the item of `from`:
 
 ```sql
-SELECT e.key AS position, <skipElementIf> AS skip, <hashKey value> AS hk, <sortKey value> AS sk
+SELECT e.key AS position, <skipIf> AS skip, <hashKey value> AS hk, <sortKey value> AS sk
 FROM items i, json_each(i.data, ?path) e
 WHERE i.routing_hash = ? AND i.hk = ? AND i.sk = ?
 ORDER BY e.key
 ```
 
-The compiler gives `{ ref: "element", path }` as `json_extract(e.value, ?path)`, and `{ ref: "element" }` as
-`e.value`. The validation accepts `{ ref: "element" }` only in `forEach.do` and in `skipElementIf`. Anywhere else, it
-fails before any I/O.
+The compiler gives a source without `from` as `json_extract(e.value, ?path)`, and the path `"$"` as `e.value`. It
+gives a source with `from: <each.from>` as the columns of `i`. It gives `prefix`, `suffix`, and `concat` with the
+`||` operator: `?prefix || <source> || ?suffix`. The `||` operator gives NULL when one part is NULL, so a missing
+part gives `null_key`. The `concat()` function of SQLite must not be used, because it changes NULL into empty text.
+
+Without `each.path`, the elements are items. The partition that reads each item computes the values of the dependent
+as extra projection columns of the read of that item, as for any derived value (section 4.2.2).
+
+The validation accepts a source without `from` only in an `each` operation. Anywhere else, it fails before any I/O.
 
 #### 4.2.4 `includeInResult`
 
@@ -512,8 +598,8 @@ the partition. An item that only gives keys costs only those keys on the network
 
 #### 4.2.5 Skip rules and validation
 
-- `skipIf` is a condition expression over the item of `from`. When it is true, the operation is `skipped` with
-  `skip_if`.
+- `skipIf` is a condition expression over the item of `from`, or over the current element without `from`. When it is
+  true, the operation or the element is `skipped` with `skip_if`. When it is false or NULL, the read runs.
 - When the item of `from` is absent, the dependent is `skipped` with `from_not_found`. When `from` was skipped, the
   dependent is `skipped` with `from_skipped`.
 - When a `path` of a derived value is absent, the operation is `skipped` with `missing_path`. With
@@ -526,8 +612,15 @@ The client checks these rules before any I/O:
 
 - The graph is acyclic.
 - Each `from` names an operation of the graph.
-- The `from` of a `FromValue` or of a `skipIf` is a `get`, because the value needs one item.
-- The `from` of a `forEach` is a `get` (with `path`), a `query`, or a `forEach` of `get` (without `path`).
+- The `from` of a derived value or of a `skipIf` is a `get` without `each`, because the value needs one item.
+- The `from` of `each` is a `get` without `each` (with `each.path`), or a `query` without `each` or a `get` with
+  `each` (without `each.path`).
+- In an `each` operation, a `from` other than `each.from` fails the validation (L3). A `from` equal to `each.from`
+  needs `each.path`.
+- The sources of one `concat` have one `from` (L2).
+- A source without `from` is only in an `each` operation. `key`, and the item references of `expr`, need elements
+  that are items.
+- A `transactGet` has no `each`.
 - Any other `from` fails the validation.
 
 #### 4.2.6 Consistency
@@ -581,11 +674,12 @@ await db.graphGetItems({
 			hashKey: { from: "order", key: "hashKey" },
 			sortKeyCondition: { op: "begins_with", prefix: "order#123#line#" },
 		},
-		// A forEach from a query: one get for each line, in other partitions.
+		// An `each` over a query: one get for each line, in other partitions.
 		products: {
-			op: "forEach",
-			from: "lines",
-			do: { op: "get", hashKey: { expr: concat(lit("product#"), element("$.productId")) }, sortKey: "meta" },
+			op: "get",
+			each: { from: "lines" },
+			hashKey: { path: "$.productId", prefix: "product#" },
+			sortKey: "meta",
 		},
 		payment: {
 			op: "transactGet",
@@ -615,7 +709,7 @@ await db.graphGetItems({
 			limit: 10,
 		},
 		// The GSI projection of byAuthor keeps $.postKey, so the GSI item has the key of the base item.
-		bodies: { op: "forEach", from: "posts", do: { op: "get", hashKey: { expr: element("$.postKey") } } },
+		bodies: { op: "get", each: { from: "posts" }, hashKey: { path: "$.postKey" } },
 	},
 });
 ```
@@ -657,7 +751,7 @@ The Worker runs the graph in waves:
 1. The Worker finds the ready set. The first wave holds each operation with literal values, also when the operation
    is on a later level.
 2. The Worker groups all the ready reads by the partition that `resolveAll` gives. Each partition gets one step with
-   all its ready reads of the wave: gets, `forEach` elements, and queries. Each ready `transactGet` runs on its own
+   all its ready reads of the wave: gets, the elements of `each` operations, and queries. Each ready `transactGet` runs on its own
    path in parallel (section 4.2.8).
 3. Each step carries the derived values and the `skipIf` conditions of the direct dependents of its reads. The
    partition computes them in SQL and returns them with its results. The partition does not run a dependent, also
@@ -703,7 +797,7 @@ The first read that fails makes the whole graph fail. The method throws, and ret
   Examples: `partition_migrating`, `read_conflict`, `read_graph_item_not_found`, a projection error. The caller
   handles the same codes as for the other methods.
 - **The error names the operation.** It gets the attribute `graphGet: { op, index? }`. `op` is the name of the
-  operation. `index` is the position of the element in a `forEach`.
+  operation. `index` is the position of the element in an `each` operation.
 - **The error carries `meta`** with the partitions that answered so far, as the errors of `transactGetItems` do
   (`withMetaSoFar`).
 - **One error.** When more than one read fails, the Worker throws the first failure that it sees. Then it sends no
@@ -734,7 +828,7 @@ operation has one outcome:
 The result gets three fields:
 
 ```ts
-complete: boolean; // no operation, and no element of a forEach, is unprocessed or rejected
+complete: boolean; // no operation, and no element of an `each` operation, is unprocessed or rejected
 failures: { op: string; index?: number; outcome: "unprocessed" | "rejected"; code: string }[];
 retry?: GraphGetItemsOptions; // the same ops, with `given` set to the results that completed
 ```
@@ -744,8 +838,8 @@ The rules:
 - **A dependent takes the class of the failure of its parent.** A dependent of an `unprocessed` operation is
   `unprocessed` with `dependency_unprocessed`. A dependent of a `rejected` operation is `rejected` with
   `dependency_rejected`. Thus `skipped` always means a decision of the graph, and `complete` is one check.
-- **A partial input never feeds a dependent.** When one element of a `forEach` is `unprocessed` or `rejected`, an
-  operation with that `forEach` as its `from` fails in the same class.
+- **A partial input never feeds a dependent.** When one element of an `each` operation is `unprocessed` or
+  `rejected`, an operation with that operation as its `from` fails in the same class.
 - **`given`.** `given: { slug: <a result> }` gives the result of an operation that the caller already has. The
   graph does not read it again. `given` also lets a caller inject a cached item, for example a cached slug. A
   result in `given` can be older than the items that the retry reads (section 4.2.6). The operations in `given` join
@@ -830,7 +924,20 @@ examples. TODO: measure both.
   `L_w`, and no partition can continue the graph. The callback synchronization point (Appendix A.3) gives the same
   flexibility only where the caller needs it.
 - **A `batchGet` operation whose keys are one expression that returns an array.** The expression engine has no
-  function that builds an array. A `forEach` with `do: { op: "get" }` gives the same reads.
+  function that builds an array. A `get` with `each` gives the same reads.
+- **A `forEach` operation that wraps a `do` operation,** with `{ ref: "element" }` and `skipElementIf`. It is the
+  first draft of this RFC. The query that the caller wants is one level down in `do`, keys need expression trees
+  (`concat(lit("post#"), element("$.id"))`), and there are two skip rules with different scopes. `each` on an
+  ordinary `get` or `query` gives the same reads and the same SQL, with `prefix`, `suffix`, and one `skipIf`.
+- **Nested operations** (`then: { ... }` under the parent, as in GraphQL). The result has the shape of the page, but
+  a tree gives each operation one parent. L1 needs operations with more than one parent, so named `from` stays. A
+  client helper can give a nested view of the flat results.
+- **Pipelines of stages** (`unwind`, `where`, `get`, as in Gremlin or the aggregation of MongoDB). An operation with
+  more than one parent needs a stage that joins other pipelines. Then the stages are a language of their own.
+- **Key templates in strings,** for example `"post#{$.id}"`. They need a parser and an escape for `{`. `prefix`,
+  `suffix`, and `concat` give the same keys as data.
+- **A typed builder with symbolic proxies** (`post.each("related").get((r) => ({ hashKey: r.id.prefix("post#") }))`).
+  It can come later on top of the same wire format. A native `if` or `+` in a callback silently gives a wrong graph.
 - **String references,** for example `$steps.post.item.authorId`. They need a parser, and they overload `ref`.
   `{ from, ... }` and the typed references of the expression engine replace them.
 - **A read coordinator Durable Object** that drives the whole graph near the data. The Worker drives the graph, and
@@ -891,11 +998,25 @@ The limits:
 
 ### A.2 Other extensions
 
-- **A value from two operations,** for example `concat(a.x, b.y)`. The Worker binds the value that one parent returned
-  as a literal. The partition of the other parent computes the expression.
+- **L2: one value from two operations,** for example
+  `{ concat: ["like#", { from: "session", path: "$.userId" }, "#", { from: "post", key: "hashKey" }] }`. The syntax
+  is accepted today, and the validation rejects it (section 4.2.2). A key must be known before routing, and no one
+  partition has both parents. Thus the planner treats the value as a synchronization point. Each parent returns its
+  sources as derived values. The Worker, or a partition that is an ancestor of both parents in the graph, joins them.
+  The planner then selects one of these:
+  - It binds the value that one parent returned as a literal, and the partition of the other parent computes the
+    value. This can make the second parent wait for the first.
+  - It keeps the join at the Worker or at the ancestor partition. Then the Worker must join literal text and bound
+    sources. It is a small exception to fact 7 of section 1.2, and it evaluates no other expression.
+- **L3: a value in an `each` operation from another operation,** for example the user of a session for each related
+  post. The value is the same for each element. The Worker binds it as a literal in the step of `each.from`, and
+  the partition computes the values of each element with it. This makes `each.from` wait for the other operation, so
+  the planner accepts it only when the other operation is on an earlier level. A key that the caller knows is a
+  literal, so it is L1 (section 4.2.2).
 - **Derived values in a query `filter`.** A leaf `{ from, path | key | expr }` in the condition tree. The Worker
   replaces it with `{ val }` before the step.
-- **Nested `forEach`.**
+- **Nested `each`.** An `each` operation with `each.path` over the elements of another `each` operation, for example
+  the tags of each related post.
 - **A snapshot of keys from an array**, when the elements are in more than one partition. It is a separate
   operation, for example `{ op: "transactGetEach", from, path, hashKey, sortKey }`. `transactGet` keeps a fixed list
   of keys.
@@ -913,3 +1034,19 @@ An operation `{ op: "callback", after: [...], run: (results) => GraphGetItemsOpt
 its inputs are known. It gets the results so far, and returns more operations, which join the graph. It is for a
 decision that expressions cannot make. The callback costs one `L_w`. The operations that do not depend on it continue
 at the same time. A partition cannot continue the graph past a callback, and cannot act as a hub past it.
+
+### A.4 `explainGraph`
+
+A synchronous `db.explainGraph({ ops })` with no I/O. It does the validation of `graphGetItems`, and returns the
+level and the dependencies of each operation.
+
+It cannot give the hops of a graph. Only the operations with literal keys have a partition before the graph runs. The
+partition of a derived key is known only when the parent returns the value. Thus a static plan can show only:
+
+- The structure: the levels, and the longest chain of dependencies. In milestone 1, each level is one wave.
+- The operations whose hash key is `{ from: X, key: "hashKey" }` with no `prefix`, `suffix`, `concat`, or `index`.
+  They are in the partition of `X`, while the hash key is not promoted.
+- With the topology cache, the partitions of the first wave only.
+
+Every other derived key can be local or a new hop. The real figures are in `stats` after the graph runs. TODO: decide
+if the structure alone is useful enough for a method.
