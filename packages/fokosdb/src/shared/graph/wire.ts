@@ -12,6 +12,8 @@ import type { GetItemRpcItem } from "../../server/do-partition.js";
 import type { StoredItem } from "../partition/partition-store.js";
 import type { SkInterval } from "../query/sk-interval.js";
 import type { WirePartitionMeta } from "../types.js";
+import type { FokosDBLimits } from "../transaction-limits.js";
+import type { GraphNotRun, GraphOp } from "./types.js";
 
 /**
  * The values that one dependent operation needs from a read. The partition evaluates `condition` and
@@ -36,7 +38,13 @@ export type GraphComputedRow = { skip: boolean; cells: ProjectedWireRow };
  */
 export type GraphComputed = { rows: GraphComputedRow[] } | { missingPath: true } | { notArray: true };
 
-export type GraphStepGet = {
+/**
+ * Each read names its instance: the operation, and the element of an `each` operation. A partition
+ * that continues the graph answers its own reads with the same names.
+ */
+type GraphStepInstance = { op: string; element: number | null };
+
+export type GraphStepGet = GraphStepInstance & {
 	opIndex: number;
 	kind: "get";
 	hashKey: KeyBytes;
@@ -47,7 +55,7 @@ export type GraphStepGet = {
 	computes?: readonly GraphCompute[];
 };
 
-export type GraphStepQuery = {
+export type GraphStepQuery = GraphStepInstance & {
 	opIndex: number;
 	kind: "query";
 	hashKey: KeyBytes;
@@ -81,14 +89,37 @@ export function stepQueryScan(read: GraphStepQuery): {
 	};
 }
 
+/** The state of a single-item operation that a partition needs to continue the graph. */
+export type GraphKnownOp =
+	| { state: "answered"; found: boolean; computed: readonly GraphComputed[] }
+	| { state: "not_run"; result: GraphNotRun };
+
+/**
+ * What a partition needs to continue the graph below the reads of its step. `counts` gives the number
+ * of instances of each operation of the step. `known` gives the state of each operation outside the
+ * step that an operation below the step depends on.
+ */
+export type GraphContinuation = {
+	ops: Record<string, GraphOp>;
+	limits: FokosDBLimits;
+	counts: Record<string, number>;
+	known: Record<string, GraphKnownOp>;
+};
+
 export type GraphStepRequest = {
 	items: GraphStepRead[];
 	/** The most bytes of the answer. Every part gets the same value. */
 	maxResponseBytes: number;
+	/** Absent: the partition runs only the reads of the step. */
+	continuation?: GraphContinuation;
 };
 
-/** The answer for one read. `bytes` is the estimate of its size, which the merge adds up. */
-export type GraphStepAnswer = { opIndex: number; partitionIndex: number; bytes: number; computed?: GraphComputed[] } & (
+/**
+ * The answer for one read. `bytes` is the estimate of its size, which the merge adds up. A read that
+ * the partition ran to continue the graph has `opIndex` -1. The answers of one partition come in the
+ * order of the reads: the reads of the step, and then each read after the reads that it depends on.
+ */
+export type GraphStepAnswer = GraphStepInstance & { opIndex: number; partitionIndex: number; bytes: number; computed?: GraphComputed[] } & (
 	| { kind: "get"; found: boolean; item?: GetItemRpcItem }
 	| { kind: "query"; items: Array<StoredItem | ProjectedWireRow>; count: number; scannedCount: number }
 	/**

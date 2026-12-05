@@ -199,6 +199,11 @@ export function isGsiShardGroup(shardGroup: string): boolean {
 	return shardGroup.startsWith(GSI_SHARD_GROUP_PREFIX);
 }
 
+/** The index name of the shard group of a GSI, or undefined for another shard group. */
+export function gsiIndexNameOf(shardGroup: string): string | undefined {
+	return isGsiShardGroup(shardGroup) ? shardGroup.slice(gsiIndexNameStart(shardGroup)) : undefined;
+}
+
 /**
  * The key limits of a GSI table. `h` and `s` are the limits of the base table. The physical sort key
  * holds the tag byte, the escaped GSI sort key, base hash key, and base sort key (each 0x00 can double),

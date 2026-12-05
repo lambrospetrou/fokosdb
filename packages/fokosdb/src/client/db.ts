@@ -85,7 +85,7 @@ import { classifyBatchFailure, isRpcTooLarge, type BatchFailureOutcome } from ".
 import { fitBatchResponse } from "../shared/batch-response.js";
 import type { FokosErrorCode } from "../shared/errors-operations.js";
 import type { GraphGetItemsOptions, GraphGetItemsResult, GraphOp } from "../shared/graph/types.js";
-import { runGraph, type GraphExecutorContext } from "./graph-executor.js";
+import { runGraph, type GraphExecutorContext, type GraphInternalOptions } from "./graph-executor.js";
 import type {
 	ExecutionFailureCode,
 	FokosDBAPI,
@@ -1051,7 +1051,10 @@ export class FokosDB implements FokosDBAPI {
 	 * `attributes.graphGet` names the operation.
 	 */
 	async graphGetItems<Ops extends Record<string, GraphOp>>(opts: GraphGetItemsOptions & { ops: Ops }): Promise<GraphGetItemsResult<Ops>> {
-		return (await withFokosErrors(async () => await runGraph(this.#graphContext(), opts))) as GraphGetItemsResult<Ops>;
+		const internal = opts as GraphInternalOptions;
+		return (await withFokosErrors(
+			async () => await runGraph(this.#graphContext(), opts, { localContinuation: internal.localContinuation }),
+		)) as GraphGetItemsResult<Ops>;
 	}
 
 	#graphContext(): GraphExecutorContext {

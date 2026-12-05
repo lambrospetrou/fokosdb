@@ -307,7 +307,7 @@ results.related; //         { outcome: "ok", count: 3, elements: [GraphGetResult
 results.relatedComments; // { outcome: "ok", count: 5, elements: [GraphQueryResult, ...] }, element i of related
 results.moreFromTags; //    { outcome: "ok", count: 6, elements: [GraphQueryResult, ...] }, element i of $.tags
 results.nextInSeries; //    { outcome: "skipped", reason: "skip_if" } when the post is in no series
-stats; //                   { waves: 4, stepRpcs: 9, itemsRead: 39, bytesRead: 44100 }
+stats; //                   { waves: 3, stepRpcs: 7, itemsRead: 39, bytesRead: 44100, localReads: 4 }
 ```
 
 The operation types:
@@ -440,11 +440,11 @@ type ResultOf<Op> = (Op extends { includeInResult: false } ? GraphOmittedOk : Ok
 type GraphGetItemsResult<Ops> = {
 	results: { [K in keyof Ops]: ResultOf<Ops[K]> };
 	stats: {
-		waves: number; // milestone 1. From milestone 2, the longest chain of steps.
+		waves: number; // the longest chain of RPCs (section 4.2.12)
 		stepRpcs: number;
 		itemsRead: number;
 		bytesRead: number;
-		localReads?: number; // milestone 2: the reads that a partition ran without a return to the Worker
+		localReads: number; // the reads that a partition continued with no return to the Worker
 	};
 	meta: FokosMeta;
 };
@@ -796,25 +796,78 @@ read that does not fit as `unprocessed` with `response_too_large`, as the `merge
 
 #### 4.2.12 Milestone 2: local continuation
 
-The step request also carries the downstream part of the graph, and the derived values that other partitions already
-returned for it. The partition does these steps in one synchronous handler call:
+The step request also carries a continuation. The partition does these steps in one synchronous handler call:
 
-1. The partition runs each read. In the same statement, it computes the derived values of the dependents.
-2. For each derived key of its own shard group, the partition calls `ownerCheck`. A key of another shard group is
-   never local. The partition runs each dependent read that it owns. It repeats until no owned read is ready (a
-   fixpoint), or until the step answer is full (section 4.2.15).
-3. The partition answers with the results and the frontier.
+1. The partition runs each read of the step, as in milestone 1. In the same statement, it computes the derived
+   values of the dependents.
+2. The partition makes a `GraphState` from the continuation, with the answers of step 1 in it.
+3. The partition finds the ready reads. It runs each ready read that it owns, and adds the answer to the state. It
+   repeats until no read is ready (a fixpoint), until the step answer is full, or until it ran
+   `MAX_GRAPH_LOCAL_READS` (1000) reads.
+4. The partition answers with the reads of the step and the reads that it continued.
 
 The handler is synchronous, so the rule of `ownerCheck` holds: no checker is kept across an `await`.
 
+**The continuation** (`GraphContinuation`) has these fields:
+
+| Field | Value |
+| --- | --- |
+| `ops` | The graph, as the caller gave it. |
+| `limits` | The key limits of the table. |
+| `counts` | The number of instances of each operation of the step. |
+| `known` | The state of each operation without `each` outside the scope that an operation of the scope depends on: its outcome, and its derived values. |
+
+The scope of the state is the operations of the step, each operation that depends on them (transitively), and the
+operations in `known`. The other operations never become ready in the partition. An operation that the Worker does
+not know yet is not in `known`, so its dependents do not run in the partition. The Worker sends no continuation
+when no operation of the step has a dependent.
+
+**Ownership.** The partition runs a ready read only when all of these are true:
+
+- The read is of the shard group of the partition. A get and a query of the base table run only on a base
+  partition. A query of a GSI runs only on a partition of that GSI.
+- `ownerCheck` is true for the key of the read. The key of a query is the start of its interval.
+- The end of the interval of a query is not after the end of `ownedStorageInterval`. Thus the query is complete in
+  the partition.
+
+The partition gives each other ready read to the Worker: a read that it does not own, a read that fails, and a read
+that does not fit. The state marks the read `elsewhere`, and its dependents do not run in the partition. The Worker
+runs the read again, and gets its error or its answer.
+
+**No read runs two times.** A dependent read becomes ready only after the reads of all its parents. Each parent is a
+read of the step, a read that the partition continued, or an operation in `known`. A read of the step goes to one
+partition. Thus only one partition can continue a read, and the Worker knows the read before it is ready on the
+Worker.
+
+**The answer.** Each read names its instance with `op` and `element`. A read that the partition continued has
+`opIndex: -1`. The answers of one partition come in an order where each answer comes after the answers of its
+parents.
+
+**Errors of the graph.** An error of the graph in the partition stops the continuation. Examples are a key that is
+not valid, `graph_item_not_found`, and `graph_each_not_array`. The partition answers the reads that it ran. The
+Worker applies the same answers in the same order, and gets the same error.
+
+**Limits.** The continued reads use the bytes of the answer that stay after the reads of the step. A step with a
+read that does not fit continues no read.
+
+**The join of a router.** The join applies the limit first to the reads of the step, with the rule of milestone 1.
+Then it adds the continued reads of each part, in the order of the parts. It keeps a prefix of the continued reads
+of each part, while they fit. A part that lost a read of its step keeps no continued read, because a continued read
+can depend on that read. A continued read that the join does not keep is not a failure: the Worker runs it.
+
 **During an import,** the handler needs no check of its own. With `whileMigrating: "read_source"`, the runtime runs
 the step on the source, and the handler never runs on the partition that imports. On a source that split,
-`ownerCheck` returns false for every key, so every dependent read goes to the frontier. On a promotion source,
+`ownerCheck` returns false for every key, so every dependent read goes back to the Worker. On a promotion source,
 `ownerCheck` is exact, so the source continues only the keys that it still owns.
 
-**Scheduling in the Worker.** The Worker does not use waves. When a step answer arrives, the Worker sends its
-frontier at once, grouped by partition. It coalesces for one microtask, so that answers that arrive together share
-RPCs. A slow partition then delays only its own dependents. A partition can get more than one step at the same time.
+**Scheduling in the Worker.** The Worker does not use waves. When a step answer arrives, the Worker applies the whole
+answer, in its order, and then sends the ready reads at once, grouped by partition. It coalesces for one microtask,
+so that answers that arrive together share RPCs. A slow partition then delays only its own dependents. A partition
+can get more than one step at the same time.
+
+**`stats`.** `waves` is the longest chain of RPCs. A read of a step has the chain of its parents plus one. A read
+that a partition continued has the chain of its step. A deferred query and a `transactGet` add one to the chain.
+`localReads` is the number of reads that the partitions continued.
 
 **The option `localContinuation: false`** is internal. It turns the continuation off. It is a kill switch, and the
 property test of section 4.2.18 uses it.
@@ -910,7 +963,8 @@ examples. TODO: measure both.
   hash key.
 - **Other local reads:** hash keys that share a leaf continue locally, because `ownerCheck` is exact. A promoted hash
   key continues locally while the sort keys stay in the interval of the range partition.
-- **RPC count:** each wave sends at most one step to each partition.
+- **RPC count:** each round of the Worker sends at most one step to each partition. A read that a partition
+  continues needs no RPC.
 - **Bytes:** a derived value replaces the item that it comes from on the network (section 4.2.4).
 - **Learned routes:** each step answer carries the routing metadata of today. The topology cache then improves the
   grouping of the next step.
@@ -920,9 +974,10 @@ examples. TODO: measure both.
 | Invariant | Mechanism |
 | --- | --- |
 | The Worker evaluates no expression. | The partition of `from` computes each derived value (section 4.2.2). |
-| A partition continues only the reads that it owns. | `ownerCheck`, for the keys of its own shard group only. |
+| A partition continues only the reads that it owns. | `ownerCheck` and `ownedStorageInterval`, for the keys of its own shard group only. |
+| No read runs two times. | A read is ready only after its parents, and only one partition has them (section 4.2.12). |
 | A partition continues during an import only with keys that it owns. | `read_source` runs the step on the source, and `ownerCheck` decides there. |
-| A wave sends at most one step to each partition. | The Worker groups the ready set of the wave with `FokosShardingClient.plan`. |
+| One round of the Worker sends at most one step to each partition. | The Worker groups the ready reads with `FokosShardingClient.plan`. |
 | One step answer stays under the RPC limit. | A read that does not fit is `unprocessed` (section 4.2.15). |
 | A query in a result is complete. | A query that does not fit is `unprocessed` as a whole (section 4.2.7). |
 | The graph is read-only. | `apiGraphGetStep` is `readOnly: true` with the `read` admission tag. |
@@ -930,7 +985,10 @@ examples. TODO: measure both.
 #### 4.2.18 Testing
 
 - A property test compares the results with `localContinuation: false` and with the continuation on. The results
-  must be the same.
+  must be the same, or both runs must fail. The continuation must not add a wave
+  (`test/property-based/graph-get-items.test.ts`).
+- The tests of `apiGraphGetStep` cover the continuation in one partition, a read that the partition does not own,
+  the byte limit, and the join of a router (`test/partition-do/graph-get-step.test.ts`).
 - Each milestone writes its own tests with its implementation. The tests cover the graph during a split, a
   promotion, and an import.
 

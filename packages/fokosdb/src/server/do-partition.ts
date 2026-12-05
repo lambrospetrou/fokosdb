@@ -34,6 +34,7 @@ import type {
 import type { FokosPartitionIdentity, FokosPartitionRef } from "../sharding/route-context.js";
 import {
 	fokosDBRoutingHashSeedResolverOf,
+	gsiIndexNameOf,
 	isGsiShardGroup,
 	materializationTableConfig,
 	type FokosDBPolicy,
@@ -78,6 +79,7 @@ import type {
 	FokosSpan,
 	FokosVisit,
 	FokosShardingHooks,
+	FokosStorageInterval,
 	FokosStoragePosition,
 } from "../sharding/runtime-types.js";
 import type { FokosImportState, FokosShardingAction, FokosShardingActions, FokosShardingRpc } from "../sharding/repartition-types.js";
@@ -137,13 +139,17 @@ import type {
 	GraphCompute,
 	GraphComputed,
 	GraphComputedRow,
+	GraphContinuation,
 	GraphStepAnswer,
 	GraphStepGet,
 	GraphStepQuery,
+	GraphStepRead,
 	GraphStepRequest,
 	GraphStepResponse,
 } from "../shared/graph/wire.js";
 import { stepQueryScan } from "../shared/graph/wire.js";
+import { planGraph } from "../shared/graph/plan.js";
+import { GraphState, type GraphReadyRead } from "../shared/graph/state.js";
 
 // ─── item RPC types ───────────────────────────────────────────────────────────
 
@@ -461,6 +467,9 @@ const JOB_MATERIALIZATION_EXPORT = "materialization_export";
 const STALE_RECOVERY_STEP_BUDGET_MS = 10_000;
 
 const NO_SORT_KEY = KeyCodec.encodeOptional(undefined);
+
+/** The most reads that one step of \`graphGetItems\` runs in a partition to continue the graph. */
+const MAX_GRAPH_LOCAL_READS = 1000;
 
 /** The committed state of one item, and its response bytes. `found` is absent for an absent item. */
 type ItemRead = { found?: { item: GetItemRpcItem; bytes: number }; rowsRead: number; rowsWritten: number };
@@ -1922,13 +1931,18 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	/**
 	 * Runs the reads of one step of `graphGetItems`, in request order, as one snapshot of this
 	 * partition. Each read adds its computes. A read that does not fit in the answer, and each read after
-	 * it, is \`unprocessed\` with \`response_too_large\`. A read that throws fails alone.
+	 * it, is \`unprocessed\` with \`response_too_large\`. A read that throws fails alone. With a
+	 * continuation, the partition then runs the reads below the step that it owns, in the same snapshot.
 	 */
 	private graphStepLocal(req: GraphStepRequest, call: FokosLocalCall): GraphStepResponse {
 		const out: GraphStepResponse = { answers: [], failed: [], partitions: [] };
 		const metrics: ComputeMetrics = { rowsRead: 0, rowsWritten: 0 };
 		let remaining = Math.min(req.maxResponseBytes, MAX_PAYLOAD_BYTES_PER_BATCH);
 		const tooLarge: number[] = [];
+		const inSlice = (interval: FokosStorageInterval) => {
+			const sliceEnd = call.ownedSliceEnd(interval.start);
+			return sliceEnd === null || (interval.end !== null && compareStorageKeys(interval.end, sliceEnd) <= 0);
+		};
 		for (const read of req.items) {
 			if (tooLarge.length > 0) {
 				tooLarge.push(read.opIndex);
@@ -1936,7 +1950,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			}
 			let answer: GraphStepAnswer | "too_large";
 			try {
-				answer = read.kind === "get" ? this.graphGetLocal(read, metrics) : this.graphQueryLocal(read, call, metrics, remaining);
+				answer = read.kind === "get" ? this.graphGetLocal(read, metrics) : this.graphQueryLocal(read, inSlice, metrics, remaining);
 			} catch (e) {
 				const error = FokosError.wrap(e);
 				out.failed.push({ opIndexes: [read.opIndex], code: error.code, partitionIndex: 0, error: FokosError.toWire(error) });
@@ -1951,9 +1965,105 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		}
 		if (tooLarge.length > 0) {
 			out.failed.push({ opIndexes: tooLarge, code: "response_too_large", partitionIndex: 0 });
+		} else if (req.continuation !== undefined && remaining > 0) {
+			this.graphContinue(req, req.continuation, out.answers, metrics, remaining);
 		}
 		out.partitions = this.answered(metrics);
 		return out;
+	}
+
+	/**
+	 * Continues the graph below the reads of a step, in the same snapshot. The partition runs only the
+	 * reads that it owns, and adds each answer after the answers of its parents. A read that it does not
+	 * own, that does not fit, or that fails goes back to the Worker, which runs it again. An error of the
+	 * graph stops the continuation: the Worker gets the same error from the same answers.
+	 */
+	private graphContinue(
+		req: GraphStepRequest,
+		continuation: GraphContinuation,
+		answers: GraphStepAnswer[],
+		metrics: ComputeMetrics,
+		remaining: number,
+	): void {
+		let state: GraphState;
+		try {
+			const plan = planGraph({ ops: continuation.ops });
+			const scope = new Set<string>(Object.keys(continuation.known));
+			const pending = Object.keys(continuation.counts);
+			while (pending.length > 0) {
+				const name = pending.pop()!;
+				if (!scope.has(name)) {
+					scope.add(name);
+					pending.push(...plan.byName.get(name)!.dependents);
+				}
+			}
+			state = new GraphState(plan, continuation.limits, scope);
+			for (const [name, known] of Object.entries(continuation.known)) {
+				state.seedKnown(name, known);
+			}
+			const elements = new Map<string, Array<number | null>>();
+			for (const read of req.items) {
+				const list = elements.get(read.op) ?? [];
+				list.push(read.element);
+				elements.set(read.op, list);
+			}
+			for (const [name, count] of Object.entries(continuation.counts)) {
+				state.seedStep(name, count, elements.get(name) ?? [], 0);
+			}
+			for (const answer of answers) {
+				if (answer.kind !== "deferred") {
+					state.answer(answer.op, answer.element, answer, 0);
+				}
+			}
+		} catch {
+			return;
+		}
+		const shardGroup = this.fokos.routeContext().topology.shardGroup;
+		const ownIndex = gsiIndexNameOf(shardGroup);
+		const owns = this.fokos.ownerCheck();
+		const ownedEnd = this.fokos.ownedStorageInterval()?.end ?? null;
+		const inPartition = (interval: FokosStorageInterval) =>
+			ownedEnd === null || (interval.end !== null && compareStorageKeys(interval.end, ownedEnd) <= 0);
+		let reads = 0;
+		for (;;) {
+			let ready: GraphReadyRead[];
+			try {
+				ready = state.ready().reads;
+			} catch {
+				return;
+			}
+			if (ready.length === 0) {
+				return;
+			}
+			for (const next of ready) {
+				const { op, element } = next;
+				const read = { ...next.read, opIndex: -1, op, element } as GraphStepRead;
+				const key = { hashKey: read.hashKey, sortKey: read.kind === "get" ? read.sortKey : (read.interval.lower?.value ?? NO_SORT_KEY) };
+				if (reads >= MAX_GRAPH_LOCAL_READS || next.index !== ownIndex || !owns(key)) {
+					state.elsewhere(op, element);
+					continue;
+				}
+				reads++;
+				let answer: GraphStepAnswer | "too_large";
+				try {
+					answer = read.kind === "get" ? this.graphGetLocal(read, metrics) : this.graphQueryLocal(read, inPartition, metrics, remaining);
+				} catch {
+					state.elsewhere(op, element);
+					continue;
+				}
+				if (answer === "too_large" || answer.kind === "deferred" || answer.bytes > remaining) {
+					state.elsewhere(op, element);
+					continue;
+				}
+				remaining -= answer.bytes;
+				answers.push(answer);
+				try {
+					state.answer(op, element, answer, 0);
+				} catch {
+					return;
+				}
+			}
+		}
 	}
 
 	private graphGetLocal(read: GraphStepGet, metrics: ComputeMetrics): GraphStepAnswer {
@@ -1975,6 +2085,8 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		}
 		const computed = this.graphComputesOf(read.computes, found, { routingHash, hk: read.hashKey, sk: read.sortKey }, metrics);
 		return {
+			op: read.op,
+			element: read.element,
 			opIndex: read.opIndex,
 			partitionIndex: 0,
 			kind: "get",
@@ -2010,22 +2122,20 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 
 	/**
-	 * A query of a step. It runs only when this partition owns its whole interval, so the query is
-	 * complete here. Else the answer is \`deferred\`. A query that a byte budget stops before its limit
+	 * A query of a step. It runs only when \`owns\` holds its whole interval, so the query is complete
+	 * here. Else the answer is \`deferred\`. A query that a byte budget stops before its limit
 	 * or the end of its interval does not fit.
 	 */
 	private graphQueryLocal(
 		read: GraphStepQuery,
-		call: FokosLocalCall,
+		owns: (interval: FokosStorageInterval) => boolean,
 		metrics: ComputeMetrics,
 		remaining: number,
 	): GraphStepAnswer | "too_large" {
 		const routingHash = this.fokos.routingHashForKey(read.hashKey);
-		const interval = sortKeyStorageInterval(routingHash, read.hashKey, read.interval);
-		const sliceEnd = call.ownedSliceEnd(interval.start);
-		const owned = sliceEnd === null || (interval.end !== null && compareStorageKeys(interval.end, sliceEnd) <= 0);
-		if (!owned) {
-			return { opIndex: read.opIndex, partitionIndex: 0, kind: "deferred", bytes: 0 };
+		const { op, element, opIndex } = read;
+		if (!owns(sortKeyStorageInterval(routingHash, read.hashKey, read.interval))) {
+			return { op, element, opIndex, partitionIndex: 0, kind: "deferred", bytes: 0 };
 		}
 		const { select, plan } = stepQueryScan(read);
 		const collector = createQueryPageCollector({
@@ -2064,7 +2174,9 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		const rows = matched === undefined ? undefined : this.computeOverKeys(read.computes!, read.hashKey, matched.keys, metrics);
 		const computed = rows?.map((r): GraphComputed => ({ rows: r }));
 		return {
-			opIndex: read.opIndex,
+			op,
+			element,
+			opIndex,
 			partitionIndex: 0,
 			kind: "query",
 			items: page.items,
@@ -2078,16 +2190,30 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	/**
 	 * Joins the parts of a step, as \`mergeBatchParts\` does. A failed part gives all its reads one failure
 	 * with its error. Each part fits in the limit, but the parts together can go above it, so the merge
-	 * applies the limit again.
+	 * applies the limit again: first to the reads of the step, then to the reads that each part ran to
+	 * continue the graph. Those come after all the reads of the step. A part keeps a prefix of them, and
+	 * none when the merge drops a read of its step, because a continued read can depend on it.
 	 */
 	private mergeGraphStep(
 		parts: Array<FokosPart<GraphStepRequest, GraphStepResponse> | FokosPartFailure<GraphStepRequest>>,
 	): GraphStepResponse {
 		const out: GraphStepResponse = { answers: [], failed: [], partitions: [] };
+		const continued: GraphStepAnswer[][] = [];
+		const partOf = new Map<GraphStepAnswer, number>();
 		for (const part of parts) {
 			const offset = out.partitions.length;
 			if ("result" in part) {
-				out.answers.push(...part.result.answers.map((entry) => withOffset(entry, offset)));
+				const own: GraphStepAnswer[] = [];
+				for (const entry of part.result.answers) {
+					const moved = withOffset(entry, offset);
+					if (entry.opIndex === -1) {
+						own.push(moved);
+					} else {
+						partOf.set(moved, continued.length);
+						out.answers.push(moved);
+					}
+				}
+				continued.push(own);
 				out.failed.push(...part.result.failed.map((entry) => withOffset(entry, offset)));
 				out.partitions.push(...part.result.partitions);
 				continue;
@@ -2104,10 +2230,24 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				...(entry ? { partitionIndex: offset } : {}),
 			});
 		}
-		const { kept, dropped } = fitBatchResponse(out.answers, Math.min(...parts.map((part) => part.request.maxResponseBytes)));
+		let remaining = Math.min(...parts.map((part) => part.request.maxResponseBytes), MAX_PAYLOAD_BYTES_PER_BATCH);
+		const { kept, dropped } = fitBatchResponse(out.answers, remaining);
 		out.answers = kept;
-		for (const { opIndex, partitionIndex } of dropped) {
-			out.failed.push({ opIndexes: [opIndex], code: "response_too_large", partitionIndex });
+		for (const entry of kept) {
+			remaining -= entry.bytes;
+		}
+		for (const entry of dropped) {
+			continued[partOf.get(entry)!] = [];
+			out.failed.push({ opIndexes: [entry.opIndex], code: "response_too_large", partitionIndex: entry.partitionIndex });
+		}
+		for (const own of continued) {
+			for (const entry of own) {
+				if (entry.bytes > remaining) {
+					break;
+				}
+				remaining -= entry.bytes;
+				out.answers.push(entry);
+			}
 		}
 		return out;
 	}

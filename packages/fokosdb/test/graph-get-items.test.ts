@@ -6,7 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import { FokosDB } from "../src/client/db.js";
 import { FokosError, FokosUnavailableError } from "../src/shared/errors.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../src/sharding/errors.js";
-import type { GraphGetItemsResult, GraphOp } from "../src/shared/graph/types.js";
+import type { GraphInternalOptions } from "../src/client/graph-executor.js";
+import type { GraphGetItemsOptions, GraphGetItemsResult, GraphOp } from "../src/shared/graph/types.js";
 import { kb, TARGET_WAIT } from "./partition-do/helpers.js";
 import { TestPartition } from "./partition-do/partition-harness.js";
 import { fokosErrorWith } from "./errors-matchers.js";
@@ -34,6 +35,25 @@ function dataOf(result: unknown): unknown {
 		return r.items.map((item) => item.data);
 	}
 	return r.item?.data;
+}
+
+/**
+ * The options that turn the continuation in the partitions off: each read then comes back to the
+ * Worker, so the waves are the levels of the graph.
+ */
+function workerOnly(opts: GraphGetItemsOptions): GraphGetItemsOptions {
+	return { ...opts, localContinuation: false } as GraphInternalOptions & GraphGetItemsOptions;
+}
+
+/** A result without its partition indexes, which depend on the order of the answers. */
+function withoutPartitions(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map(withoutPartitions);
+	}
+	if (value === null || typeof value !== "object" || value instanceof Uint8Array) {
+		return value;
+	}
+	return Object.fromEntries(Object.entries(value).filter(([k]) => k !== "partitionIndex").map(([k, v]) => [k, withoutPartitions(v)]));
 }
 
 async function seedBlog(db: FokosDB): Promise<void> {
@@ -146,12 +166,19 @@ describe.concurrent("FokosDB.graphGetItems", () => {
 		expect(dataOf(results.relatedComments)).toEqual([[{ text: "c" }, { text: "b" }], undefined, undefined, undefined]);
 		expect(dataOf(results.moreFromTags)).toEqual([[{ t: "cf2" }, { t: "cf1" }], [{ t: "db1" }]]);
 		expect(results.nextInSeries).toEqual({ outcome: "skipped", reason: "skip_if" });
-		// slug, then post, then comments, author, related, and moreFromTags, then relatedComments.
-		expect(stats).toMatchObject({ waves: 4, itemsRead: 1 + 1 + 2 + 1 + 1 + 2 + 3 });
-		expect(stats.stepRpcs).toBeGreaterThanOrEqual(4);
+		// A partition continues the graph below its reads, so a read can need no wave of its own.
+		expect(stats.waves).toBeLessThanOrEqual(4);
+		expect(stats).toMatchObject({ itemsRead: 1 + 1 + 2 + 1 + 1 + 2 + 3 });
 		expect(stats.bytesRead).toBeGreaterThan(0);
 		const post = results.post as { partitionIndex: number };
 		expect(meta.partitions[post.partitionIndex]).toMatchObject({ servedByActorId: expect.any(String) });
+
+		// slug, then post, then comments, author, related, and moreFromTags, then relatedComments.
+		const off = await db.graphGetItems(workerOnly({ ops: BLOG }));
+		expect(off.stats).toMatchObject({ waves: 4, localReads: 0, itemsRead: stats.itemsRead, bytesRead: stats.bytesRead });
+		expect(off.stats.stepRpcs).toBeGreaterThanOrEqual(4);
+		expect(off.stats.stepRpcs).toBeGreaterThanOrEqual(stats.stepRpcs);
+		expect(withoutPartitions(off.results)).toEqual(withoutPartitions(results));
 	});
 
 	it("types each result from its operation", async () => {
@@ -303,7 +330,7 @@ describe.concurrent("FokosDB.graphGetItems", () => {
 			db.putItem({ hashKey: "product#30", sortKey: "meta", data: { name: "thirty" } }),
 			db.putItem({ hashKey: "pay#9", sortKey: "payment", data: { amount: 5 } }),
 		]);
-		const { results, stats } = await db.graphGetItems({
+		const { results, stats } = await db.graphGetItems(workerOnly({
 			ops: {
 				order: { op: "get", hashKey: "user#7", sortKey: "order#123", onNotFound: "fail" },
 				lines: {
@@ -321,7 +348,7 @@ describe.concurrent("FokosDB.graphGetItems", () => {
 					],
 				},
 			},
-		});
+		}));
 		expect(results.lines).toEqual({ outcome: "ok", count: 3 });
 		expect(dataOf(results.products)).toEqual([{ name: "ten" }, undefined, { name: "thirty" }]);
 		expect(results.products).toMatchObject({ count: 2 });
@@ -434,6 +461,61 @@ describe.concurrent("FokosDB.graphGetItems", () => {
 		const after = await db.graphGetItems({ ops });
 		expect(after.results.feed).toEqual({ outcome: "ok", count: 3 });
 		expect(dataOf(after.results.targets)).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+	});
+
+	it("continues the graph in the partition of its reads, so a chain in one partition takes one wave", async () => {
+		const db = makeDB({ rootTreesN: 1 });
+		await Promise.all([
+			db.putItem({ hashKey: "a", data: { next: "b" } }),
+			db.putItem({ hashKey: "b", data: { list: ["c", "d"] } }),
+			db.putItem({ hashKey: "c", data: { n: 1 } }),
+			db.putItem({ hashKey: "c", sortKey: "x", data: { n: 2 } }),
+		]);
+		const ops = {
+			a: { op: "get", hashKey: "a", includeInResult: false },
+			b: { op: "get", hashKey: { from: "a", path: "$.next" } },
+			each: { op: "get", each: { from: "b", path: "$.list" }, hashKey: { path: "$" } },
+			after: { op: "query", each: { from: "each" }, hashKey: { key: "hashKey" } },
+		} satisfies Record<string, GraphOp>;
+		const on = await db.graphGetItems({ ops });
+		expect(on.stats).toMatchObject({ waves: 1, stepRpcs: 1, localReads: 1 + 2 + 1 });
+		expect(dataOf(on.results.after)).toEqual([[{ n: 1 }, { n: 2 }], undefined]);
+		expect(on.results.after).toMatchObject({ elements: [{ outcome: "ok" }, { outcome: "skipped", reason: "from_not_found" }] });
+
+		const off = await db.graphGetItems(workerOnly({ ops }));
+		expect(off.stats).toMatchObject({ waves: 4, stepRpcs: 4, localReads: 0 });
+		expect(withoutPartitions(off.results)).toEqual(withoutPartitions(on.results));
+
+		// An absent item of a read that a partition continued fails the graph as on the Worker.
+		const fail = await errorOf(() => db.graphGetItems({ ops: { ...ops, b: { ...ops.b, hashKey: "absent", onNotFound: "fail" } } }));
+		expect(fail.code).toBe("graph_item_not_found");
+		expect(fail.attributes.graphGet).toEqual({ op: "b" });
+	});
+
+	it("continues only with the reads that the partition owns, and sends the rest from the Worker", async () => {
+		const db = makeDB();
+		const byPartition = new Map<string, string[]>();
+		for (let i = 0; [...byPartition.values()].filter((keys) => keys.length >= 2).length === 0 || byPartition.size < 2; i++) {
+			const hashKey = `graph-own-${i}`;
+			const name = partitionNameOf(db, { hashKey });
+			byPartition.set(name, [...(byPartition.get(name) ?? []), hashKey]);
+		}
+		const [there, next] = [...byPartition.values()].find((keys) => keys.length >= 2)!;
+		const [here] = [...byPartition.values()].find((keys) => keys[0] !== there)!;
+		await Promise.all([
+			db.putItem({ hashKey: here, data: { next: there } }),
+			db.putItem({ hashKey: there, data: { next } }),
+			db.putItem({ hashKey: next, data: { n: 1 } }),
+		]);
+		const { results, stats } = await db.graphGetItems({
+			ops: {
+				here: { op: "get", hashKey: here },
+				there: { op: "get", hashKey: { from: "here", path: "$.next" } },
+				next: { op: "get", hashKey: { from: "there", path: "$.next" } },
+			},
+		});
+		expect(dataOf(results.next)).toEqual({ n: 1 });
+		expect(stats).toMatchObject({ waves: 2, stepRpcs: 2, localReads: 1 });
 	});
 
 	it("queries a GSI, and gets the base items from its entries", async () => {

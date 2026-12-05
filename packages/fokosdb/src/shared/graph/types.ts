@@ -170,7 +170,7 @@ export type GraphResultOf<Op> =
 	| GraphNotRun;
 
 export type GraphGetItemsStats = {
-	/** The number of waves: rounds of step RPCs from the Worker. */
+	/** The longest chain of RPCs from the Worker, each one after the answer of the one before it. */
 	waves: number;
 	/** The number of step RPCs that the Worker sent. */
 	stepRpcs: number;
@@ -178,6 +178,8 @@ export type GraphGetItemsStats = {
 	itemsRead: number;
 	/** The estimated bytes of the items and the derived values that the partitions returned. */
 	bytesRead: number;
+	/** The reads that a partition ran to continue the graph, with no return to the Worker. */
+	localReads: number;
 };
 
 export type GraphGetItemsResult<Ops extends Record<string, GraphOp> = Record<string, GraphOp>> = {
