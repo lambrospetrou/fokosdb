@@ -45,11 +45,11 @@ describe.each(PATHS)("transactWriteItems on %s", (_path, pathOptions, idempotenc
 		expect([err._tag, err.code]).toEqual(["FokosValidationError", "transact_duplicate_key"]);
 	});
 
-	it("reports an expression that does not compile as an expression error", async () => {
+	it("reports an expression that does not compile as a validation error", async () => {
 		const db = makeDB(pathOptions);
 		const condition = { op: "fn", name: "no_such_function", args: [] } as unknown as ConditionExpression;
 		const err = await errorOf(() => db.transactWriteItems({ items: [{ operation: "check", hashKey: "expr", condition }] }));
-		expect([err._tag, err.code]).toEqual(["FokosExpressionError", "expression_invalid"]);
+		expect([err._tag, err.code]).toEqual(["FokosValidationError", "expression_invalid"]);
 	});
 
 	it("reports a failed premise as a cancel, with the reason of the operation in its results entry", async () => {

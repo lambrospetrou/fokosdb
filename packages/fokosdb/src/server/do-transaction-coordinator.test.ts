@@ -13,12 +13,13 @@ import {
 import {
 	EXPRESSION_CODES,
 	FokosError,
-	FokosExpressionError,
-	FokosRoutingError,
+	FokosInternalError,
 	FokosUnavailableError,
+	FokosUnprocessableError,
 	FokosValidationError,
 	TRANSACTION_PENDING_CODES,
 	UNAVAILABLE_CODES,
+	UNPROCESSABLE_CODES,
 	VALIDATION_CODES,
 	type FokosErrorWire,
 } from "../shared/errors.js";
@@ -2382,7 +2383,8 @@ describe("FokosDBTransactionCoordinatorDO - the stored cause of a failed prepare
 
 describe("FokosDBTransactionCoordinatorDO - fatal prepare errors", () => {
 	const fatal = () => new FokosValidationError(VALIDATION_CODES.transact_version_after_write, { message: "refused" });
-	const expressionError = () => new FokosExpressionError(EXPRESSION_CODES.expression_invalid, { message: "not valid" });
+	const expressionError = () => new FokosValidationError(EXPRESSION_CODES.expression_invalid, { message: "not valid" });
+	const unprocessable = () => new FokosUnprocessableError(UNPROCESSABLE_CODES.expression_evaluation_failed, { message: "not evaluated" });
 	const transient = () => new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, { message: "migrating" });
 
 	/** p1 owns operation 0 and p2 owns operation 1. The row is new, so the tx_recovery job does not drive it. */
@@ -2440,7 +2442,8 @@ describe("FokosDBTransactionCoordinatorDO - fatal prepare errors", () => {
 
 	it.each([
 		["a FokosValidationError", fatal, "transact_version_after_write"],
-		["a FokosExpressionError", expressionError, "expression_invalid"],
+		["a FokosValidationError of an expression", expressionError, "expression_invalid"],
+		["a FokosUnprocessableError", unprocessable, "expression_evaluation_failed"],
 	])("tries a prepare that throws %s one time in drivePrepare, and cancels with its code and error_id", async (_name, make, code) => {
 		await withCoordinator(async (tc, state) => {
 			seed(tc, state, "CREATED", undefined, Date.now());
@@ -2463,13 +2466,13 @@ describe("FokosDBTransactionCoordinatorDO - fatal prepare errors", () => {
 		});
 	});
 
-	it("keeps a stored FokosExpressionError when a concurrent drive stores a transport error", async () => {
+	it("keeps a stored FokosUnprocessableError when a concurrent drive stores a transport error", async () => {
 		await withCoordinator(async (tc, state) => {
 			twoParticipants(tc, state, "PREPARING", { prepare: "accepted" }, {});
-			const first = expressionError();
+			const first = unprocessable();
 			tc.storePrepareError(P(tc), TX_ID, 2, first);
 			tc.storePrepareError(P(tc), TX_ID, 2, transient());
-			expect(storedError(state, "p2")).toMatchObject({ code: "expression_invalid", error_id: first.error_id });
+			expect(storedError(state, "p2")).toMatchObject({ code: "expression_evaluation_failed", error_id: first.error_id });
 		});
 	});
 
@@ -2878,7 +2881,7 @@ describe("FokosDBTransactionCoordinatorDO - a participant address with no partit
 			seed(tc, state, "CANCELLING");
 			insertParticipant(tc, state, { name: "p1" });
 			const txCancel = vi.fn(async () => {
-				throw new FokosRoutingError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
+				throw new FokosInternalError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
 					message: "hash partition is not initialized",
 					attributes: { doName: "another-partition" },
 				});

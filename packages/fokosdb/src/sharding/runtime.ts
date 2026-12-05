@@ -9,7 +9,7 @@
  * forwarding decision, and the Durable Object alarm. The host keeps its storage, its RPC surface, and
  * its data semantics.
  */
-import { FokosError, FokosInternalError, FokosRoutingError, FokosUnavailableError } from "../shared/errors.js";
+import { FokosError, FokosInternalError, FokosUnavailableError } from "../shared/errors.js";
 import invariant from "../shared/invariant.js";
 import { DESTROY_ABORT_SENTINEL } from "../shared/cf-utils.js";
 import { throttleTrailing } from "../shared/tsutils.js";
@@ -2144,15 +2144,15 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	}
 
 	/** The initialization error of the partition kind `ref` names, or of a hash partition when nothing names it. */
-	#notInitialized(ref?: FokosPartitionRef): FokosRoutingError {
+	#notInitialized(ref?: FokosPartitionRef): FokosInternalError {
 		const doName = ref?.doName ?? this.#ctx.id.name;
 		if (ref && isRangePartition(ref)) {
-			return new FokosRoutingError(SHARDING_ROUTING_CODES.range_partition_not_initialized, {
+			return new FokosInternalError(SHARDING_ROUTING_CODES.range_partition_not_initialized, {
 				message: "range partition is not initialized; route via the range root and traverse",
 				attributes: { doName },
 			});
 		}
-		return new FokosRoutingError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
+		return new FokosInternalError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
 			message: "hash partition is not initialized; only the init action creates a non-root hash partition",
 			attributes: { doName },
 		});
@@ -3442,8 +3442,8 @@ function sliceOf(scope: ExecutionScope): FokosSlice | null {
 }
 
 /** Never transient: the key reached a partition that can neither own nor route it. */
-function misrouted(operation: string, reason: string): FokosRoutingError {
-	return new FokosRoutingError(SHARDING_ROUTING_CODES.partition_misrouted, {
+function misrouted(operation: string, reason: string): FokosInternalError {
+	return new FokosInternalError(SHARDING_ROUTING_CODES.partition_misrouted, {
 		message: "mis-routed key this partition can neither own nor route",
 		attributes: { operation, reason },
 	});

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { FokosDB, isFokosDBError } from "../src/client/db.js";
 import { testCoordinatorRef, testPartitionStub } from "./stub-helpers.js";
 import { openedRpc } from "./partition-do/helpers.js";
-import { FokosConflictError, FokosError, FokosInternalError, FokosValidationError } from "../src/shared/errors.js";
+import { FokosConflictError, FokosError, FokosInternalError, FokosUnprocessableError } from "../src/shared/errors.js";
 import { isFokosAnyError } from "../src/shared/errors-operations.js";
 import { KeyCodec } from "../src/sharding/key-codec.js";
 import type { AdminNamespaceKey, PartitionNamespaceKey, TransactionCoordinatorNamespaceKey } from "../src/shared/partition-context.js";
@@ -61,14 +61,14 @@ describe("the errors of a partition, through the public API", () => {
 		await expect(db.putItem({ ...key, data: "free" })).resolves.toMatchObject({ version: 1 });
 	});
 
-	it("reports an item that the store measures over the cap as item_too_large, a caller fault", async () => {
+	it("reports an item that the store measures over the cap as item_too_large, an unprocessable item", async () => {
 		const db = makeDB();
 		const hashKey = `over-row-${crypto.randomUUID()}`;
 
 		const err = await errorOf(() => db.putItem({ hashKey, data: new Uint8Array(MAX_ITEM_BYTES) }));
 
-		expect(FokosValidationError.is(err)).toBe(true);
-		expect(err).toMatchObject({ code: "item_too_large", origin: "caller", httpStatusHint: 400, attributes: { hashKey } });
+		expect(FokosUnprocessableError.is(err)).toBe(true);
+		expect(err).toMatchObject({ code: "item_too_large", origin: "caller", httpStatusHint: 422, attributes: { hashKey } });
 	});
 
 	it("wraps an error that a partition does not classify as foreign_error, and keeps it as the cause", async () => {

@@ -115,7 +115,6 @@ import {
 	FokosConflictError,
 	FokosError,
 	FokosInternalError,
-	FokosRoutingError,
 	FokosUnavailableError,
 	FokosValidationError,
 	newErrorId,
@@ -2116,7 +2115,7 @@ function clipQueryToVisit(req: QueryItemsRpcRequest, visit: { start: KeyBytes | 
 	let cursor: ScanCursor | null = null;
 	if (req.cursor) {
 		if (isChildFullyBeforeCursor(start, visit.end, req.cursor, req.direction)) {
-			throw new FokosRoutingError(SHARDING_ROUTING_CODES.partition_misrouted, {
+			throw new FokosInternalError(SHARDING_ROUTING_CODES.partition_misrouted, {
 				message: "query cursor lies beyond the visited interval",
 				attributes: { operation: "apiQueryItems" },
 			});

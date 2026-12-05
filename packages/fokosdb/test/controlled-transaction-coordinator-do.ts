@@ -19,18 +19,21 @@ export type RecoverResponseRule = { value: RecoverTransactionResult; hold?: bool
 
 export class ControlledTransactionCoordinatorDO extends FokosDBTransactionCoordinatorDO {
 	#initiateWriteCalls = 0;
-	#initiateWriteFault: Record<string, unknown> | null = null;
+	#initiateWriteFault: { fault: Record<string, unknown>; before: boolean } | null = null;
 	#recoverCalls = 0;
 	#recoverRule: (RecoverResponseRule & { held: Promise<void>; release: () => void; parked: boolean }) | null = null;
 	#config: TransactionCoordinatorDOConfigOverrides = {};
 
 	override async initiateWrite(...args: Parameters<FokosDBTransactionCoordinatorDO["initiateWrite"]>) {
 		this.#initiateWriteCalls++;
-		const fault = this.#initiateWriteFault;
+		const rule = this.#initiateWriteFault;
 		this.#initiateWriteFault = null;
+		if (rule?.before) {
+			throw Object.assign(new Error("simulated runtime fault"), rule.fault);
+		}
 		const answer = await super.initiateWrite(...args);
-		if (fault) {
-			throw Object.assign(new Error("simulated runtime fault"), fault);
+		if (rule) {
+			throw Object.assign(new Error("simulated runtime fault"), rule.fault);
 		}
 		return answer;
 	}
@@ -70,9 +73,10 @@ export class ControlledTransactionCoordinatorDO extends FokosDBTransactionCoordi
 	/**
 	 * Makes the next `initiateWrite` do its work and then throw an error with the own properties
 	 * `fault`, as a reply that the runtime loses after the work. For example `{ retryable: true }`.
+	 * With `before`, it throws before the work, as the runtime does for an overloaded object.
 	 */
-	async testInitiateWriteFault(fault: Record<string, unknown>): Promise<void> {
-		this.#initiateWriteFault = fault;
+	async testInitiateWriteFault(fault: Record<string, unknown>, opts: { before?: boolean } = {}): Promise<void> {
+		this.#initiateWriteFault = { fault, before: opts.before === true };
 	}
 
 	/** Resets this instance with `ctx.abort`. Each open call fails, and the next call starts a new instance. */

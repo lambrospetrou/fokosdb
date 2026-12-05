@@ -56,10 +56,10 @@ import { TopologyCacheMemo, topologyCacheFor } from "../shared/topology-hooks.js
 import { adminOutboxFor } from "./admin-outbox.js";
 import {
 	FokosError,
-	FokosExpressionError,
 	FokosInternalError,
 	FokosTransactionPendingError,
 	FokosUnavailableError,
+	FokosUnprocessableError,
 	FokosValidationError,
 	INTERNAL_CODES,
 	TRANSACTION_PENDING_CODES,
@@ -512,8 +512,8 @@ const sqlMigrations: SQLSchemaMigration[] = [
                 answer_json             TEXT,
                 -- The FokosErrorWire of the error of the last prepare attempt that threw. It is written only
                 -- while prepare_outcome is NULL, so a later answer replaces it. A fatal error (a
-                -- FokosValidationError or a FokosExpressionError) stays: no later error replaces it, and no
-                -- later answer is stored.
+                -- FokosValidationError or a FokosUnprocessableError) stays: no later error replaces it, and
+                -- no later answer is stored.
                 error_json              TEXT,
                 PRIMARY KEY (routing_hash, transaction_id, participant_idx)
             ) WITHOUT ROWID, STRICT;
@@ -2585,11 +2585,13 @@ function prepareRetry(retry: ParticipantRetryConfig, maxAttempts: number): Fokos
 
 /**
  * True for a prepare error that cannot clear on a retry: a `FokosValidationError` or a
- * `FokosExpressionError`. Each one says that the request is not valid, so the same request gets it
- * again on each try. The category survives each RPC hop, because `FokosError.is` reads `_tag`.
+ * `FokosUnprocessableError`. The first says that the request is not valid, so the same request gets it
+ * again on each try. The second says that the item does not fit the request, and a retry of the
+ * prepare cannot clear it while the item stays the same. The category survives each RPC hop, because
+ * `FokosError.is` reads `_tag`.
  */
 function isFatalPrepare(err: unknown): boolean {
-	return FokosValidationError.is(err) || FokosExpressionError.is(err);
+	return FokosValidationError.is(err) || FokosUnprocessableError.is(err);
 }
 
 /**

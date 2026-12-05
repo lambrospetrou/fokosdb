@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import type { FokosDB } from "../../src/client/db.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
-import { CORE_INTERNAL_CODES, FokosError, TRANSACTION_PENDING_CODES } from "../../src/shared/errors.js";
+import { CORE_INTERNAL_CODES, FokosError, FokosThrottledError, TRANSACTION_PENDING_CODES } from "../../src/shared/errors.js";
 import { acceptAnyClockSkew, controlledCoordinator, controlledPartition, type Key, keysAcrossPartitions, makeDB } from "./tx-helpers.js";
 
 /**
@@ -65,7 +65,7 @@ describe("transactions - a runtime fault on the hop to the coordinator", () => {
 		await expectCommitted(db, keys, "after-reset");
 	});
 
-	it.each([{ retryable: true }, { overloaded: true }, { durableObjectReset: true }])(
+	it.each([{ retryable: true }, { durableObjectReset: true }])(
 		"answers transaction_undecided with the token of db.ts for a fault with %o after the work, and a replay of that token commits",
 		async (fault) => {
 			const db = makeDB({ controlled: true });
@@ -89,6 +89,30 @@ describe("transactions - a runtime fault on the hop to the coordinator", () => {
 			await expectCommitted(db, keys, "after-fault");
 		},
 	);
+
+	it("answers FokosThrottledError for an overloaded coordinator, which refuses the call before the work", async () => {
+		const db = makeDB({ controlled: true });
+		const keys = keysAcrossPartitions(db, 2, `tc-overloaded-${crypto.randomUUID()}`);
+		await acceptAnyClockSkew(db, keys);
+		await controlledCoordinator(db).testInitiateWriteFault({ retryable: true, overloaded: true }, { before: true });
+
+		const err = await db.transactWriteItems({ items: putAll(keys, "overloaded") }).then(
+			() => null,
+			(e: unknown) => e,
+		);
+
+		expect(FokosThrottledError.is(err)).toBe(true);
+		expect(err).toMatchObject({
+			code: "overloaded",
+			origin: "service",
+			httpStatusHint: 429,
+			attributes: { retryable: true, overloaded: true },
+		});
+		// The call applied nothing, so no transaction exists.
+		for (const key of keys) {
+			expect((await db.getItem(key)).item).toBeUndefined();
+		}
+	});
 
 	it("keeps foreign_error for an error with no runtime marker", async () => {
 		const db = makeDB({ controlled: true });

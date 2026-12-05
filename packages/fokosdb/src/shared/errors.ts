@@ -193,6 +193,11 @@ export abstract class FokosError<T extends string = string, C extends string = s
 	 * not enumerable, so they stay out. The runtime sets `retryable: true` on a fault that clears on its
 	 * own, so that fault gets the origin `service` and the hint 503: it is a service condition, not a
 	 * defect.
+	 *
+	 * The runtime sets `overloaded: true` when a Durable Object is overloaded. It raises that error before
+	 * the request runs on the object, so the call applied nothing. `wrap` makes it a
+	 * `FokosThrottledError` with the code `overloaded`. A caller must wait before it sends the call again,
+	 * because a retry at once makes the overload worse.
 	 */
 	static wrap(e: unknown): FokosError {
 		if (FokosError.is(e)) {
@@ -208,6 +213,9 @@ export abstract class FokosError<T extends string = string, C extends string = s
 					attributes[key] = structuredClone(value);
 				} catch {}
 			}
+		}
+		if (attributes.overloaded === true) {
+			return new FokosThrottledError(THROTTLED_CODES.overloaded, { message: "Durable Object is overloaded", cause: e, attributes });
 		}
 		return new FokosInternalError(CORE_INTERNAL_CODES.foreign_error, {
 			message: "unexpected error occurred",
@@ -428,8 +436,9 @@ export class FokosValidationError<C extends string = string> extends FokosError<
 	static readonly tag = "FokosValidationError";
 }
 
-export class FokosExpressionError<C extends string = string> extends FokosError<"FokosExpressionError", C> {
-	static readonly tag = "FokosExpressionError";
+/** A valid request that this item does not fit, in its current state. The same request can succeed on other items. */
+export class FokosUnprocessableError<C extends string = string> extends FokosError<"FokosUnprocessableError", C> {
+	static readonly tag = "FokosUnprocessableError";
 }
 
 export class FokosConflictError<C extends string = string> extends FokosError<"FokosConflictError", C> {
@@ -444,8 +453,9 @@ export class FokosTransactionPendingError<C extends string = string> extends Fok
 	static readonly tag = "FokosTransactionPendingError";
 }
 
-export class FokosRoutingError<C extends string = string> extends FokosError<"FokosRoutingError", C> {
-	static readonly tag = "FokosRoutingError";
+/** A Durable Object is overloaded. Wait, then send the call again with backoff. */
+export class FokosThrottledError<C extends string = string> extends FokosError<"FokosThrottledError", C> {
+	static readonly tag = "FokosThrottledError";
 }
 
 export class FokosInternalError<C extends string = string> extends FokosError<"FokosInternalError", C> {
@@ -456,11 +466,11 @@ export class FokosInternalError<C extends string = string> extends FokosError<"F
 export const FOKOS_ERROR_CATEGORIES: ReadonlyMap<string, new (code: FokosCodeDef, options: FokosErrorOptions) => FokosError> = new Map(
 	[
 		FokosValidationError,
-		FokosExpressionError,
+		FokosUnprocessableError,
 		FokosConflictError,
 		FokosUnavailableError,
+		FokosThrottledError,
 		FokosTransactionPendingError,
-		FokosRoutingError,
 		FokosInternalError,
 	].map((category) => [category.tag, category as unknown as new (code: FokosCodeDef, options: FokosErrorOptions) => FokosError]),
 );
@@ -508,10 +518,6 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	scan_start_key_with_cursor: "59g5r5",
 	num_tx_coordinators_invalid: "uc9fkn",
 	fokosdb_options_invalid: "j5dk3c",
-	item_too_large: "ynzx4p",
-	update_not_applicable: "yysds3",
-	update_value_is_bytes: "z9ar7e",
-	update_ttl_invalid: "r4tm8w",
 	batch_items_too_many: "wy5f9g",
 	batch_duplicate_key: "eqs978",
 	batch_operation_fields_invalid: "bfvz4s",
@@ -522,8 +528,21 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	test_rpc_disabled: "d49sed",
 });
 
-export const EXPRESSION_CODES = defineCodes("FokosExpressionError", "caller", 400, {
+/** The codes of an expression that is not valid. `attributes.expressionCode` holds the `ExpressionErrorCode`. */
+export const EXPRESSION_CODES = defineCodes("FokosValidationError", "caller", 400, {
 	expression_invalid: "ucjjtz",
+});
+
+export const UNPROCESSABLE_CODES = defineCodes("FokosUnprocessableError", "caller", 422, {
+	/** The stored row of the item is above the size limit, after a put or an update. */
+	item_too_large: "ynzx4p",
+	update_not_applicable: "yysds3",
+	/** A `set` value evaluates to bytes, and a JSON document cannot hold bytes. */
+	update_value_is_bytes: "z9ar7e",
+	/** A `set` value of `ttlAt` is not a whole number greater than zero. */
+	update_ttl_invalid: "r4tm8w",
+	/** SQLite could not evaluate an expression on the data of the item. `attributes.expressionCode` is `runtime_capability`. */
+	expression_evaluation_failed: "sqh2wu",
 });
 
 export const CONFLICT_CODES = {
@@ -544,6 +563,10 @@ export const CONFLICT_CODES = {
 export const TRANSACTION_PENDING_CODES = defineCodes("FokosTransactionPendingError", "service", 503, {
 	transaction_undecided: "28ahbe",
 	transaction_commit_pending: "3wbgez",
+});
+
+export const THROTTLED_CODES = defineCodes("FokosThrottledError", "service", 429, {
+	overloaded: "sn8jn4",
 });
 
 export const UNAVAILABLE_CODES = defineCodes("FokosUnavailableError", "service", 503, {
@@ -567,16 +590,15 @@ export const INTERNAL_CODES = defineCodes("FokosInternalError", "internal", 500,
 	unexpected_transaction_state: "j6uhd6",
 });
 
-/**
- * Every code table of this module. `FokosRoutingError` has no table here: the codes that only
- * partitions exchange, its own among them, are in `sharding/errors.ts`.
- */
+/** Every code table of this module. */
 export const FOKOS_CODE_TABLES = [
 	VALIDATION_CODES,
 	EXPRESSION_CODES,
+	UNPROCESSABLE_CODES,
 	CONFLICT_CODES,
 	TRANSACTION_PENDING_CODES,
 	UNAVAILABLE_CODES,
+	THROTTLED_CODES,
 	CORE_INTERNAL_CODES,
 	INTERNAL_CODES,
 ] as const;

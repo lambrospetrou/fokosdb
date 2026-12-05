@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FokosError, FokosExpressionError } from "../src/shared/errors.js";
+import { FokosError, FokosValidationError } from "../src/shared/errors.js";
 import { FokosConditionCheckError, isFokosAnyError, type FokosAnyError, type FokosErrorCode } from "../src/shared/errors-operations.js";
 import type { ExpressionErrorCode } from "../src/shared/expression/errors.js";
 import { CURSOR_VERSION, encodeCursor } from "../src/shared/query/cursor.js";
@@ -167,13 +167,14 @@ describe("the expression codes of the item operations", () => {
 		["transactWriteItems", () => db.transactWriteItems({ items: [{ operation: "check", hashKey: "h", condition: invalidCondition }] })],
 	])("wraps an expression that does not compile in %s, and keeps the original as cause", async (_name, call) => {
 		const err = await errorOf(call);
-		expect(FokosExpressionError.is(err)).toBe(true);
+		expect(FokosValidationError.is(err)).toBe(true);
 		expect([err.code, err.origin, err.httpStatusHint]).toEqual(["expression_invalid", "caller", 400]);
 		expect((err.cause as Error).name).toBe("ExpressionError");
 		expect(err.attributes.expressionCode).toBe((err.cause as { code: string }).code);
-		// A check on `_tag` gives `expressionCode` its type, so this assignment compiles with no cast.
-		expect(isFokosAnyError(err) && err._tag === "FokosExpressionError").toBe(true);
-		if (isFokosAnyError(err) && err._tag === "FokosExpressionError") {
+		// A check on `_tag` and `code` gives `expressionCode` its type, so this assignment compiles with no cast.
+		const narrowed = isFokosAnyError(err) && err._tag === "FokosValidationError" && err.code === "expression_invalid";
+		expect(narrowed).toBe(true);
+		if (isFokosAnyError(err) && err._tag === "FokosValidationError" && err.code === "expression_invalid") {
 			const code: ExpressionErrorCode = err.attributes.expressionCode;
 			expect(code).toBe((err.cause as { code: string }).code);
 		}

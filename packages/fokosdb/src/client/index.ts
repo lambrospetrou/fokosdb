@@ -134,11 +134,11 @@ export type { FokosDBLimitOverrides, FokosDBLimits } from "../shared/transaction
 export {
 	FokosError,
 	FokosValidationError,
-	FokosExpressionError,
+	FokosUnprocessableError,
 	FokosConflictError,
 	FokosUnavailableError,
+	FokosThrottledError,
 	FokosTransactionPendingError,
-	FokosRoutingError,
 	FokosInternalError,
 } from "../shared/errors.js";
 export type { FokosErrorOrigin, FokosErrorWire } from "../shared/errors.js";

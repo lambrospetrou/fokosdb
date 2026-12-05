@@ -1,15 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { attachRouting } from "../sharding/envelope.js";
-import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
+import { SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
 import { classifyBatchFailure } from "./batch-failure.js";
 import {
 	CORE_INTERNAL_CODES,
 	EXPRESSION_CODES,
 	FokosError,
-	FokosExpressionError,
 	FokosInternalError,
 	FokosUnavailableError,
+	FokosUnprocessableError,
 	FokosValidationError,
+	UNPROCESSABLE_CODES,
 	VALIDATION_CODES,
 } from "./errors.js";
 
@@ -47,20 +48,20 @@ describe("classifyBatchFailure", () => {
 		}
 	});
 
-	it("rejects a validation or an expression error, wherever it lands", () => {
-		const validation = new FokosValidationError(VALIDATION_CODES.item_too_large, { message: "x" });
-		const expression = new FokosExpressionError(EXPRESSION_CODES.expression_invalid, { message: "x" });
+	it("rejects a validation or an unprocessable error, wherever it lands", () => {
+		const unprocessable = new FokosUnprocessableError(UNPROCESSABLE_CODES.item_too_large, { message: "x" });
+		const validation = new FokosValidationError(EXPRESSION_CODES.expression_invalid, { message: "x" });
 		for (const opts of [
 			{ write: true, local: true },
 			{ write: true, local: false },
 			{ write: false, local: false },
 		]) {
-			expect(classifyBatchFailure(routed(validation), opts)).toEqual({
+			expect(classifyBatchFailure(routed(unprocessable), opts)).toEqual({
 				outcome: "rejected",
 				code: "item_too_large",
-				error_id: validation.error_id,
+				error_id: unprocessable.error_id,
 			});
-			expect(classifyBatchFailure(expression, opts).outcome).toBe("rejected");
+			expect(classifyBatchFailure(validation, opts).outcome).toBe("rejected");
 		}
 	});
 
@@ -79,6 +80,23 @@ describe("classifyBatchFailure", () => {
 		});
 		expect(classifyBatchFailure(routed(internal()), { write: true, local: false }).outcome).toBe("unknown");
 		expect(classifyBatchFailure(routed(internal()), { write: false, local: false }).outcome).toBe("unprocessed");
+	});
+
+	it("gives unprocessed to a routed routing defect of a write, because partition code raises it before any handler runs", () => {
+		const misrouted = () => new FokosInternalError(SHARDING_ROUTING_CODES.partition_misrouted, { message: "x" });
+		expect(classifyBatchFailure(routed(misrouted()), { write: true, local: false })).toMatchObject({
+			outcome: "unprocessed",
+			code: "partition_misrouted",
+		});
+		expect(classifyBatchFailure(misrouted(), { write: true, local: false }).outcome).toBe("unknown");
+	});
+
+	it("gives unprocessed to an overloaded object, with or without routing, because it applied nothing", () => {
+		const overloaded = () => Object.assign(new Error("overloaded"), { retryable: true, overloaded: true });
+		for (const error of [overloaded(), routed(FokosError.wrap(overloaded()))]) {
+			expect(classifyBatchFailure(error, { write: true, local: false })).toMatchObject({ outcome: "unprocessed", code: "overloaded" });
+			expect(classifyBatchFailure(error, { write: false, local: false }).outcome).toBe("unprocessed");
+		}
 	});
 
 	it("gives unknown to a write and unprocessed to a read for an error with no routing", () => {

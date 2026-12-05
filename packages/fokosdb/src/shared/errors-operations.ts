@@ -13,14 +13,17 @@ import {
 	FOKOS_CODE_TABLES,
 	FokosConflictError,
 	FokosError,
-	FokosExpressionError,
 	FokosInternalError,
+	FokosThrottledError,
 	FokosTransactionPendingError,
 	FokosUnavailableError,
+	FokosUnprocessableError,
 	FokosValidationError,
 	INTERNAL_CODES,
+	THROTTLED_CODES,
 	TRANSACTION_PENDING_CODES,
 	UNAVAILABLE_CODES,
+	UNPROCESSABLE_CODES,
 	VALIDATION_CODES,
 	defineCodes,
 	defineErrorGuard,
@@ -112,7 +115,11 @@ export class FokosTransactionCancelledError<C extends string = string> extends F
 /** Every error the library raises. `_tag` and `code` are literals here, so a switch narrows and stays exhaustive. */
 export type FokosAnyError =
 	| FokosValidationError<FokosCodesOf<typeof VALIDATION_CODES>>
-	| (FokosExpressionError<FokosCodesOf<typeof EXPRESSION_CODES>> & {
+	| (FokosValidationError<FokosCodesOf<typeof EXPRESSION_CODES>> & {
+			readonly attributes: { readonly expressionCode: ExpressionErrorCode };
+	  })
+	| FokosUnprocessableError<Exclude<FokosCodesOf<typeof UNPROCESSABLE_CODES>, "expression_evaluation_failed">>
+	| (FokosUnprocessableError<"expression_evaluation_failed"> & {
 			readonly attributes: { readonly expressionCode: ExpressionErrorCode };
 	  })
 	| FokosConditionCheckError<FokosCodesOf<typeof CONDITION_CHECK_CODES>>
@@ -120,6 +127,7 @@ export type FokosAnyError =
 	| FokosTransactionCancelledError<FokosCodesOf<typeof TRANSACTION_CANCELLED_CODES>>
 	| FokosTransactionPendingError<FokosCodesOf<typeof TRANSACTION_PENDING_CODES>>
 	| FokosUnavailableError<FokosCodesOf<typeof UNAVAILABLE_CODES>>
+	| FokosThrottledError<FokosCodesOf<typeof THROTTLED_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof INTERNAL_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof CORE_INTERNAL_CODES>>
 	| FokosShardingError;
@@ -143,8 +151,13 @@ const FOKOS_LIBRARY_CODES: ReadonlyMap<string, FokosCodeDef> = new Map(
 export const isFokosAnyError = defineErrorGuard<FokosAnyError>(...FOKOS_LIBRARY_CODE_TABLES);
 
 /**
- * Runs `fn`, and raises an `ExpressionError` from it as a `FokosExpressionError`. The original error is
- * the `cause`, and its `ExpressionErrorCode` is `attributes.expressionCode`.
+ * Runs `fn`, and raises an `ExpressionError` from it as a FokosError. The original error is the
+ * `cause`, and its `ExpressionErrorCode` is `attributes.expressionCode`.
+ *
+ * SQLite could not evaluate the expression on the data of the item (`runtime_capability`): a
+ * `FokosUnprocessableError` with `expression_evaluation_failed`. The compiler rejects the static
+ * defects first, so this error comes mostly from the data of the item. Each other code: a
+ * `FokosValidationError` with `expression_invalid`.
  */
 export function withExpressionErrors<T>(fn: () => T): T {
 	try {
@@ -154,11 +167,15 @@ export function withExpressionErrors<T>(fn: () => T): T {
 		if (expressionError?.name !== "ExpressionError") {
 			throw e;
 		}
-		throw new FokosExpressionError(EXPRESSION_CODES.expression_invalid, {
-			message: "expression is not valid",
-			cause: e,
-			attributes: { expressionCode: expressionError.code },
-		});
+		const attributes = { expressionCode: expressionError.code };
+		if (expressionError.code === "runtime_capability") {
+			throw new FokosUnprocessableError(UNPROCESSABLE_CODES.expression_evaluation_failed, {
+				message: "expression cannot be evaluated on this item",
+				cause: e,
+				attributes,
+			});
+		}
+		throw new FokosValidationError(EXPRESSION_CODES.expression_invalid, { message: "expression is not valid", cause: e, attributes });
 	}
 }
 

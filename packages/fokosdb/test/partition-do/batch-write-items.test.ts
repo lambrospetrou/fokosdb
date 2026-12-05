@@ -206,6 +206,53 @@ describe.concurrent("FokosDBPartitionDO — apiBatchWriteItems", () => {
 		expect(await readData(partition, "a", "1")).toBeUndefined();
 	});
 
+	it("gives a condition that SQLite cannot evaluate on the data of one item rejected for that operation only", async () => {
+		// SQLite raises "integer overflow" for the absolute value of the smallest 64-bit integer. The JSON
+		// text holds it exactly, which a JavaScript number cannot, so the items are written with their
+		// encoded data. The same condition evaluates on the other item.
+		const partition = makePartition();
+		const json = (opIndex: number, hashKey: string, data: string) => ({
+			opIndex,
+			hashKey: kb(hashKey),
+			sortKey: kb("1"),
+			operation: "put" as const,
+			data,
+			kind: "json" as const,
+		});
+		await batchWrite(partition, { items: [json(0, "min", '{"n":-9223372036854775808}'), json(1, "five", '{"n":5}')] });
+		const positive: ConditionExpression = {
+			op: "gt",
+			args: [{ fn: "sqlite.abs", args: [{ ref: "data", path: "$.n" }] }, { val: 0 }],
+		};
+
+		const { value } = await batchWrite(partition, {
+			items: [
+				{ ...json(0, "min", '{"n":1}'), condition: positive },
+				{ ...json(1, "five", '{"n":6}'), condition: positive },
+			],
+		});
+
+		expect(value.failed).toEqual([
+			{
+				outcome: "rejected",
+				code: "expression_evaluation_failed",
+				error_id: expect.stringMatching(/^e_sqh2wu_/),
+				opIndexes: [0],
+				partitionIndex: 0,
+			},
+		]);
+		expect(value.appliedPuts.map((p) => p.opIndex)).toEqual([1]);
+		const { opIndex: _opIndex, operation: _operation, ...put } = json(0, "min", '{"n":1}');
+		await expect(partition.put({ ...put, condition: positive })).rejects.toThrow(
+			expect.objectContaining({
+				name: "FokosUnprocessableError",
+				code: "expression_evaluation_failed",
+				httpStatusHint: 422,
+				attributes: { expressionCode: "runtime_capability" },
+			}),
+		);
+	});
+
 	it("caps the images of failed conditions in one partition answer, in opIndex order", async () => {
 		const partition = makePartition({ hashSplitConditions: { maxSizeMb: 100 } });
 		const count = FITTING_IMAGES + 2;
