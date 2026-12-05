@@ -92,7 +92,7 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
 
 ### 2.3 Encapsulation Leaks in Public Types and Exports
 
-14. **Physical partition names, neighbour item keys, depths, and database sizes in `FokosMeta`** (`shared/types.ts`, `shared/partition-meta.ts`).
+14. (FUTURE-TODO) **Physical partition names, neighbour item keys, depths, and database sizes in `FokosMeta`** (`shared/types.ts`, `shared/partition-meta.ts`).
     `PartitionMeta` exposes `servedByActorId`, `servedByActorName`, `hashDepth`, `rangeDepth`, and `databaseSize` on every result and error. A range `servedByActorName` embeds encoded `hashKey` and `sortKey` boundary values from items in the table, and becomes `undefined` whenever the 10 KiB routing cap drops nodes.
 
 15. **Closed `FokosErrorCode` union exposes internal codes, `ExpressionError` is exported, and `retryable` is absent** (`shared/errors-operations.ts`, `shared/errors.ts`, `client/index.ts`).
