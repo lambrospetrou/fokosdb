@@ -91,7 +91,7 @@ describe("FokosTransactionCancelledError", () => {
 
 	it("takes the hint of the first rejected entry of the deciding origin, in request order", () => {
 		const tooLarge = rejected({ code: "item_too_large", hashKey: "hk" });
-		expect(cancelled([tooLarge, conditionFailed])).toMatchObject({ origin: "caller", httpStatusHint: 400 });
+		expect(cancelled([tooLarge, conditionFailed])).toMatchObject({ origin: "caller", httpStatusHint: 422 });
 		expect(cancelled([conditionFailed, tooLarge])).toMatchObject({ origin: "caller", httpStatusHint: 409 });
 	});
 

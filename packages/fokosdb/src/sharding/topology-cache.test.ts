@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { FokosRoutingError } from "../shared/errors.js";
+import { FokosInternalError } from "../shared/errors.js";
 import { FokosShardingClient } from "./client.js";
 import { SHARDING_ROUTING_CODES } from "./errors.js";
 import { KeyCodec, type KeyBytes } from "./key-codec.js";
@@ -70,7 +70,7 @@ function hashBody(opts: {
  */
 function setup(
 	bodies: Map<string, () => Uint8Array>,
-	failAt: (doName: string) => FokosRoutingError | null = () => null,
+	failAt: (doName: string) => FokosInternalError | null = () => null,
 	overrides: Partial<FokosTopologyCacheOptions> = {},
 	shardGroup = newShardGroup(),
 ) {
@@ -277,7 +277,10 @@ describe("topology cache — hash entries", () => {
 			new Map([[GET, () => hashBody({ version: 1, splits: [rootId(root)] })]]),
 			(doName) =>
 				doName === deep(shardGroup)
-					? new FokosRoutingError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, { message: "no identity", attributes: { doName } })
+					? new FokosInternalError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
+							message: "no identity",
+							attributes: { doName },
+						})
 					: null,
 			{},
 			shardGroup,
@@ -325,7 +328,7 @@ describe("topology cache — scope", () => {
 describe("topology cache — bounded fallback", () => {
 	const key = { hashKey: KeyCodec.encode("stale"), sortKey: NO_SORT_KEY };
 	const missing = (doName: string) =>
-		new FokosRoutingError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
+		new FokosInternalError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
 			message: "no identity",
 			attributes: { doName },
 		});
@@ -335,7 +338,7 @@ describe("topology cache — bounded fallback", () => {
 	 */
 	const setupTree = (
 		makePaths: (chain: (depth: number) => number[][]) => number[][],
-		failAt?: (doName: string) => FokosRoutingError | null,
+		failAt?: (doName: string) => FokosInternalError | null,
 	) => {
 		const shardGroup = newShardGroup();
 		const chain = (depth: number) => {
@@ -495,7 +498,7 @@ describe("topology cache — range entries", () => {
 			f.bodies,
 			(doName) =>
 				doName === f.name(null, null)
-					? new FokosRoutingError(SHARDING_ROUTING_CODES.range_partition_not_initialized, {
+					? new FokosInternalError(SHARDING_ROUTING_CODES.range_partition_not_initialized, {
 							message: "no identity",
 							attributes: { doName },
 						})

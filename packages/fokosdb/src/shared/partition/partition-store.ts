@@ -25,7 +25,7 @@ import {
 	type UpdateProbeResult,
 } from "../expression/runtime.js";
 import { MAX_ITEM_BYTES, TX_ORDER_TS_UNITS_PER_MS, decodeItemKeys } from "../transaction-limits.js";
-import { FokosValidationError, VALIDATION_CODES } from "../errors.js";
+import { FokosUnprocessableError, UNPROCESSABLE_CODES } from "../errors.js";
 import { withExpressionErrors } from "../errors-operations.js";
 import { itemBytesExpr, itemDataExpr, JSON_KIND_CODE } from "./item-bytes.js";
 import { factsAggregateSql, factsOfRow, itemFacts, ITEMS_MODEL, type ItemFacts, type ItemFactsRow } from "./item-size.js";
@@ -99,7 +99,7 @@ class StatementTail {
  * unreachable state deserves.
  */
 function throwItemTooLarge(hk: KeyBytes, sk: KeyBytes): never {
-	throw new FokosValidationError(VALIDATION_CODES.item_too_large, {
+	throw new FokosUnprocessableError(UNPROCESSABLE_CODES.item_too_large, {
 		message: `stored item exceeds ${MAX_ITEM_BYTES / 1024 / 1024} MiB`,
 		attributes: decodeItemKeys(hk, sk),
 	});

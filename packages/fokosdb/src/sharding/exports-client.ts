@@ -107,10 +107,11 @@ export {
 	CORE_INTERNAL_CODES,
 	FokosError,
 	FokosInternalError,
-	FokosRoutingError,
+	FokosThrottledError,
 	FokosUnavailableError,
 	FokosValidationError,
 	isRuntimeRetryableError,
+	THROTTLED_CODES,
 } from "../shared/errors.js";
 export type { FokosErrorOrigin, FokosErrorWire } from "../shared/errors.js";
 export { systemPlatform } from "../shared/platform.js";

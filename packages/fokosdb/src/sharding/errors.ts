@@ -5,16 +5,18 @@
  * They extend the categories of `shared/errors.ts` with `defineCodes`, as `shared/errors-operations.ts`
  * does for the FokosDB operations. A caller of the runtime checks a code with `FokosError.isCode` and a
  * definition of these tables. The runtime also raises `invariant_failed` and `foreign_error`, which stay
- * in `CORE_INTERNAL_CODES` of `shared/errors.ts`.
+ * in `CORE_INTERNAL_CODES` of `shared/errors.ts`, and `overloaded` of `THROTTLED_CODES`, which
+ * `FokosError.wrap` raises.
  */
 import {
 	CORE_INTERNAL_CODES,
 	defineCodes,
 	type FokosCodesOf,
 	FokosInternalError,
-	FokosRoutingError,
+	FokosThrottledError,
 	FokosUnavailableError,
 	FokosValidationError,
+	THROTTLED_CODES,
 } from "../shared/errors.js";
 
 export const SHARDING_VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 400, {
@@ -25,7 +27,8 @@ export const SHARDING_VALIDATION_CODES = defineCodes("FokosValidationError", "ca
 	topology_event_invalid: "zs77yh",
 });
 
-export const SHARDING_ROUTING_CODES = defineCodes("FokosRoutingError", "internal", 500, {
+/** The routing defects. They are internal errors, and partition code raises each one before any handler runs. */
+export const SHARDING_ROUTING_CODES = defineCodes("FokosInternalError", "internal", 500, {
 	/** The key cannot belong to this partition or to the caller slice. A routing defect, not backpressure. */
 	partition_misrouted: "6ddzyj",
 	/** A non-root hash partition has no identity. A caller that used a cache invalidates that hint and falls back. */
@@ -72,6 +75,7 @@ export const FOKOS_SHARDING_CODE_TABLES = [
 export type FokosShardingError =
 	| FokosValidationError<FokosCodesOf<typeof SHARDING_VALIDATION_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof CORE_INTERNAL_CODES>>
-	| FokosRoutingError<FokosCodesOf<typeof SHARDING_ROUTING_CODES>>
+	| FokosThrottledError<FokosCodesOf<typeof THROTTLED_CODES>>
+	| FokosInternalError<FokosCodesOf<typeof SHARDING_ROUTING_CODES>>
 	| FokosUnavailableError<FokosCodesOf<typeof SHARDING_UNAVAILABLE_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof SHARDING_INTERNAL_CODES>>;

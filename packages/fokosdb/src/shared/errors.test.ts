@@ -8,12 +8,14 @@ import {
 	FokosConflictError,
 	FokosError,
 	FokosInternalError,
+	FokosThrottledError,
 	FokosUnavailableError,
 	FokosValidationError,
 	UNAVAILABLE_CODES,
 	VALIDATION_CODES,
 	defineCodes,
 	defineErrorGuard,
+	isRuntimeFault,
 	isRuntimeRetryableError,
 	type FokosCodeDef,
 	type FokosErrorOptions,
@@ -78,8 +80,7 @@ describe("the code tables", () => {
 		for (const tag of tagsOfTables.flat()) {
 			expect(categories).toContain(tag);
 		}
-		// The routing category has no code of its own here: every routing code is a sharding code.
-		expect(categories.filter((tag) => !tagsOfTables.flat().includes(tag))).toEqual(["FokosRoutingError"]);
+		expect(categories.filter((tag) => !tagsOfTables.flat().includes(tag))).toEqual([]);
 	});
 
 	it("give clock_skew the service origin, not the one of its category", () => {
@@ -197,7 +198,7 @@ describe("FokosError.isCode", () => {
 
 	it("does not hold for another code, a code of the same name in another category, or a value that is not a FokosError", () => {
 		const e = errorOf(SHARDING_UNAVAILABLE_CODES.partition_migrating);
-		const [sameNameOtherCategory] = Object.values(defineCodes("FokosRoutingError", "internal", 500, { partition_migrating: "zzzzzz" }));
+		const [sameNameOtherCategory] = Object.values(defineCodes("FokosInternalError", "internal", 500, { partition_migrating: "zzzzzz" }));
 		expect(FokosError.isCode(e, UNAVAILABLE_CODES.partition_over_size)).toBe(false);
 		expect(FokosError.isCode(e, "partition_over_size")).toBe(false);
 		expect(FokosError.isCode(e, sameNameOtherCategory)).toBe(false);
@@ -335,9 +336,19 @@ describe("FokosError.wrap", () => {
 	});
 
 	it("gives a foreign error that the runtime marks retryable the service origin", () => {
-		const e = FokosError.wrap(Object.assign(new Error("overloaded"), { retryable: true, overloaded: true }));
+		const e = FokosError.wrap(Object.assign(new Error("transient"), { retryable: true }));
 		expect([e.code, e.origin, e.httpStatusHint]).toEqual(["foreign_error", "service", 503]);
+		expect(e.attributes).toEqual({ retryable: true });
+	});
+
+	it("makes an error that the runtime marks overloaded a FokosThrottledError, and keeps the markers", () => {
+		const raw = Object.assign(new Error("overloaded"), { retryable: true, overloaded: true });
+		const e = FokosError.wrap(raw);
+		expect(FokosThrottledError.is(e)).toBe(true);
+		expect([e.code, e.origin, e.httpStatusHint, e.cause]).toEqual(["overloaded", "service", 429, raw]);
 		expect(e.attributes).toEqual({ retryable: true, overloaded: true });
+		// The runtime helpers read the markers, so they answer as they do for the raw error.
+		expect([isRuntimeRetryableError(e), isRuntimeFault(e)]).toEqual([false, true]);
 	});
 
 	it("wraps a value that is not an object", () => {

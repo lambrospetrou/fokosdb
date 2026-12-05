@@ -4,7 +4,15 @@
  */
 import { routedError } from "../sharding/envelope.js";
 import type { BatchUnprocessedCode } from "./batch-api-types.js";
-import { FokosError, FokosExpressionError, FokosInternalError, FokosValidationError, VALIDATION_CODES } from "./errors.js";
+import {
+	FokosError,
+	FokosInternalError,
+	FokosThrottledError,
+	FokosUnprocessableError,
+	FokosValidationError,
+	VALIDATION_CODES,
+} from "./errors.js";
+import { SHARDING_ROUTING_CODES } from "../sharding/errors.js";
 import { WORKERS_RPC_MAX_BYTES } from "../sharding/rpc-limits.js";
 
 export type BatchFailureOutcome = "rejected" | "unprocessed" | "unknown";
@@ -25,13 +33,17 @@ const RPC_TOO_LARGE_PREFIX = "Serialized RPC arguments or return values are limi
  *
  * 1. An RPC value above `WORKERS_RPC_MAX_BYTES` is `rejected` with `batch_request_too_large`. In a batch, that value is
  *    the arguments of a request, which the caller serializes, so the request never left the caller.
- * 2. A validation or an expression error is `rejected`: the same item fails the same way again.
+ * 2. A `FokosValidationError` or a `FokosUnprocessableError` is `rejected`: the same item fails the same
+ *    way again.
  * 3. An error of the local part is `unprocessed`. A local batch handler throws only before its first
  *    write, and a write block that throws rolls back its own writes.
- * 4. A `FokosError` with routing is `unprocessed`: partition code raised it before any handler ran on
+ * 4. A `FokosThrottledError` is `unprocessed`: the runtime raises it before the request runs on the
+ *    overloaded object, so it applied nothing.
+ * 5. A `FokosError` with routing is `unprocessed`: partition code raised it before any handler ran on
  *    that part. For a write, a `FokosInternalError` is the exception, because runtime code can raise
- *    one after a handler wrote.
- * 5. Any other error is `unknown` for a write, and `unprocessed` for a read, which applies nothing.
+ *    one after a handler wrote. The codes of `SHARDING_ROUTING_CODES` are not in the exception: partition
+ *    code raises each one before any handler runs.
+ * 6. Any other error is `unknown` for a write, and `unprocessed` for a read, which applies nothing.
  *
  * It never throws.
  */
@@ -45,14 +57,15 @@ export function classifyBatchFailure(error: unknown, opts: { write: boolean; loc
 	}
 	const err = FokosError.wrap(error);
 	const code = err.code as BatchUnprocessedCode;
-	if (FokosValidationError.is(err) || FokosExpressionError.is(err)) {
+	if (FokosValidationError.is(err) || FokosUnprocessableError.is(err)) {
 		return { outcome: "rejected", code, error_id: err.error_id };
 	}
-	// Rule 3, and rules 4 and 5 for a read.
-	if (opts.local || !opts.write) {
+	// Rules 3 and 4, and rules 5 and 6 for a read.
+	if (opts.local || !opts.write || FokosThrottledError.is(err)) {
 		return { outcome: "unprocessed", code, error_id: err.error_id };
 	}
-	if (routedError(err) && !FokosInternalError.is(err)) {
+	// Each code of `SHARDING_ROUTING_CODES` has the category `FokosInternalError`.
+	if (routedError(err) && (!FokosInternalError.is(err) || Object.hasOwn(SHARDING_ROUTING_CODES, err.code))) {
 		return { outcome: "unprocessed", code, error_id: err.error_id };
 	}
 	return { outcome: "unknown", code, error_id: err.error_id };
