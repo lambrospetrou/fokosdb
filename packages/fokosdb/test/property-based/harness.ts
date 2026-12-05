@@ -533,6 +533,10 @@ const PREMISE_CODES: ReadonlySet<string> = new Set(["condition_failed", "update_
 const premiseCode = (r: TransactWriteOperationResult): string | undefined =>
 	r.outcome === "rejected" && PREMISE_CODES.has(r.reason.code) ? r.reason.code : undefined;
 
+/** The code of a rejected or a failed result: a premise that did not hold, or the error of its partition. */
+const cancelCode = (r: TransactWriteOperationResult): string | undefined =>
+	r.outcome === "rejected" ? r.reason.code : r.outcome === "failed" ? r.code : undefined;
+
 /**
  * The codes the participant must reject an operation with, or `null` when the model knows of no
  * failing premise. Both premises can fail on one operation, and the participant reports the first
@@ -664,8 +668,9 @@ async function recordTransaction(
 		} else {
 			stats.cancelled++;
 			for (const r of results) {
-				if (r.outcome === "rejected") {
-					stats.rejections.set(r.reason.code, (stats.rejections.get(r.reason.code) ?? 0) + 1);
+				const code = cancelCode(r);
+				if (code !== undefined) {
+					stats.rejections.set(code, (stats.rejections.get(code) ?? 0) + 1);
 				}
 			}
 		}
@@ -900,8 +905,9 @@ export class TransactWrite extends ModelCommand {
 			// Every premise held, so only an order or an availability reason cancels the transaction.
 			// The transaction is atomic, so the model does not change.
 			for (const r of results) {
-				if (r.outcome === "rejected") {
-					expect(ORDERING_CANCEL_CODES).toContain(r.reason.code);
+				const code = cancelCode(r);
+				if (code !== undefined) {
+					expect(ORDERING_CANCEL_CODES).toContain(code);
 				}
 			}
 			return;
@@ -1399,7 +1405,7 @@ function describeOutcome(results: TransactWriteOperationResult[] | undefined): s
 	if (results === undefined) {
 		return "committed";
 	}
-	return `cancelled(${results.map((r) => (r.outcome === "rejected" ? r.reason.code : r.outcome)).join(", ")})`;
+	return `cancelled(${results.map((r) => cancelCode(r) ?? r.outcome).join(", ")})`;
 }
 
 /** One logical transaction of a contending batch: its operations, and the token that names its coordinator. */
@@ -1464,8 +1470,9 @@ class ContendingTransactWrites implements fc.AsyncCommand<Model, FokosDB> {
 
 		for (const results of outcomes) {
 			for (const r of results ?? []) {
-				if (r.outcome === "rejected") {
-					expect(CONTENTION_CANCEL_CODES).toContain(r.reason.code);
+				const code = cancelCode(r);
+				if (code !== undefined) {
+					expect(CONTENTION_CANCEL_CODES).toContain(code);
 				}
 			}
 		}
@@ -1755,7 +1762,7 @@ export class FaultyTransactWrite extends ModelCommand {
 		if (typeof answer !== "string") {
 			expect(answer).toHaveLength(this.ops.length);
 			answer.forEach((r, i) => {
-				const code = r.outcome === "rejected" ? r.reason.code : undefined;
+				const code = cancelCode(r);
 				if (prepareNeverAnswers && rootPartitionOf(db, this.ops[i].key) === fault.partition) {
 					// The coordinator has no answer for these operations, also when a premise of one failed.
 					expect(PREPARE_FAULT_CODES, `operation ${i} of ${context}`).toContain(code);

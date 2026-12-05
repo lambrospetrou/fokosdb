@@ -327,12 +327,7 @@ describe("transactions - single-partition fast path", () => {
 			code: "transaction_cancelled",
 			origin: "service",
 			httpStatusHint: 503,
-			results: [
-				{
-					outcome: "rejected",
-					reason: { code: "partition_over_size", hashKey: "over-size", error_id: expect.stringMatching(/^e_49j6ez_/) },
-				},
-			],
+			results: [{ outcome: "failed", code: "partition_over_size", error_id: expect.stringMatching(/^e_49j6ez_/) }],
 		});
 	});
 

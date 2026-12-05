@@ -1190,10 +1190,7 @@ describe("FokosDBTransactionCoordinatorDO - bounded transaction storage", () => 
 			if (response.outcome === "cancelled") {
 				// The raw error of the prepare is stored as the foreign_error that wraps it.
 				expect(response.results).toEqual([
-					{
-						outcome: "rejected",
-						reason: { code: "foreign_error", hashKey: "hk1", sortKey: "sk1", error_id: expect.stringMatching(/^e_jvufz5_/) },
-					},
+					{ outcome: "failed", code: "foreign_error", error_id: expect.stringMatching(/^e_jvufz5_/) },
 					{
 						outcome: "rejected",
 						reason: { code: "condition_failed", hashKey: "hk2", item: { hashKey: "hk2", data: "image-1", kind: "text", version: 1 } },
@@ -1879,19 +1876,14 @@ describe("FokosDBTransactionCoordinatorDO - bounded preparing hold", () => {
 			if (response.outcome === "cancelled") {
 				// p1 owns both operations, so both report its one error.
 				expect(response.results).toMatchObject([
-					{ outcome: "rejected", reason: { code: "foreign_error", hashKey: "hk1", sortKey: "sk1" } },
-					{ outcome: "rejected", reason: { code: "foreign_error", hashKey: "hk2" } },
+					{ outcome: "failed", code: "foreign_error" },
+					{ outcome: "failed", code: "foreign_error" },
 				]);
 				const [first, second] = response.results;
-				if (
-					first.outcome !== "rejected" ||
-					second.outcome !== "rejected" ||
-					!("error_id" in first.reason) ||
-					!("error_id" in second.reason)
-				) {
+				if (first.outcome !== "failed" || second.outcome !== "failed") {
 					throw new Error("unreachable");
 				}
-				expect(first.reason.error_id).toBe(second.reason.error_id);
+				expect(first.error_id).toBe(second.error_id);
 			}
 		});
 	});
@@ -2332,7 +2324,7 @@ describe("FokosDBTransactionCoordinatorDO - the stored cause of a failed prepare
 
 			// The same event: the error_id the partition minted survives the storage and the cancel.
 			expect(cancelWith(tc, state).results).toEqual([
-				{ outcome: "rejected", reason: { code: "partition_migrating", hashKey: "hk1", sortKey: "sk1", error_id: stored.error_id } },
+				{ outcome: "failed", code: "partition_migrating", error_id: stored.error_id },
 				{ outcome: "passed" },
 			]);
 		});
@@ -2345,10 +2337,7 @@ describe("FokosDBTransactionCoordinatorDO - the stored cause of a failed prepare
 			insertParticipant(tc, state, { name: "p2", prepare: "accepted" });
 
 			expect(cancelWith(tc, state).results).toEqual([
-				{
-					outcome: "rejected",
-					reason: { code: "prepare_unanswered", hashKey: "hk1", sortKey: "sk1", error_id: expect.stringMatching(/^e_mpncbz_/) },
-				},
+				{ outcome: "failed", code: "prepare_unanswered", error_id: expect.stringMatching(/^e_mpncbz_/) },
 				{ outcome: "passed" },
 			]);
 		});
@@ -2361,8 +2350,8 @@ describe("FokosDBTransactionCoordinatorDO - the stored cause of a failed prepare
 			insertParticipant(tc, state, { name: "p1", error: unavailableWire("partition_migrating") });
 
 			expect(cancelWith(tc, state).results).toMatchObject([
-				{ outcome: "rejected", reason: { code: "partition_migrating", hashKey: "hk1" } },
-				{ outcome: "rejected", reason: { code: "partition_over_size", hashKey: "hk2" } },
+				{ outcome: "failed", code: "partition_migrating" },
+				{ outcome: "failed", code: "partition_over_size" },
 			]);
 		});
 	});
@@ -2467,8 +2456,8 @@ describe("FokosDBTransactionCoordinatorDO - fatal prepare errors", () => {
 			expect(response).toMatchObject({
 				outcome: "cancelled",
 				results: [
-					{ outcome: "rejected", reason: { code, error_id: error.error_id } },
-					{ outcome: "rejected", reason: { code, error_id: error.error_id } },
+					{ outcome: "failed", code, error_id: error.error_id },
+					{ outcome: "failed", code, error_id: error.error_id },
 				],
 			});
 		});
@@ -2511,10 +2500,7 @@ describe("FokosDBTransactionCoordinatorDO - fatal prepare errors", () => {
 			expect(callsFor(txCancel, "p1")).toHaveLength(1);
 			expect(tc.loadFinalResponse(P(tc), TX_ID, TOKEN)).toMatchObject({
 				outcome: "cancelled",
-				results: [
-					{ outcome: "passed" },
-					{ outcome: "rejected", reason: { code: "transact_version_after_write", error_id: stored.error_id } },
-				],
+				results: [{ outcome: "passed" }, { outcome: "failed", code: "transact_version_after_write", error_id: stored.error_id }],
 			});
 		});
 	});
@@ -2561,10 +2547,7 @@ describe("FokosDBTransactionCoordinatorDO - fatal prepare errors", () => {
 
 			expect(stateOf(state)).toBe("CANCELLED");
 			expect(tc.loadFinalResponse(P(tc), TX_ID, TOKEN)).toMatchObject({
-				results: [
-					{ outcome: "passed" },
-					{ outcome: "rejected", reason: { code: "transact_version_after_write", error_id: error.error_id } },
-				],
+				results: [{ outcome: "passed" }, { outcome: "failed", code: "transact_version_after_write", error_id: error.error_id }],
 			});
 		});
 	});

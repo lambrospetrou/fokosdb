@@ -130,8 +130,8 @@ describe("transactWriteItems — a broken expression from a caller that does not
 
 		expect(response).toMatchObject({ outcome: "cancelled" });
 		expect(response.outcome === "cancelled" && response.results[1]).toMatchObject({
-			outcome: "rejected",
-			reason: { code: "expression_invalid" },
+			outcome: "failed",
+			code: "expression_invalid",
 		});
 		expect((await db.getItem(a)).item).toBeUndefined();
 		await db.putItem({ ...a, data: "after" });
@@ -178,8 +178,8 @@ describe("transactWriteItems — expression trees in the coordinator request", (
 
 		expect(response).toMatchObject({ outcome: "cancelled" });
 		expect(response.outcome === "cancelled" && response.results[1]).toMatchObject({
-			outcome: "rejected",
-			reason: { code: "expression_invalid" },
+			outcome: "failed",
+			code: "expression_invalid",
 		});
 		// No lock stays on the other participant: a write with no transaction is accepted at once.
 		expect((await db.getItem(a)).item).toBeUndefined();
