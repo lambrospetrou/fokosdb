@@ -525,14 +525,16 @@ const sqlMigrations: SQLSchemaMigration[] = [
                 -- Request-order index of this operation for positional result merging.
                 op_index            INTEGER NOT NULL,
                 operation           TEXT    NOT NULL,
-                data                ANY,
-                data_kind           INTEGER,
-                ttl_epoch_utc_seconds INTEGER,
-                conditions_json     TEXT,
-                update_json         TEXT,
                 participant_idx     INTEGER NOT NULL,
                 -- 1 for "all_old", 0 for "none". Reconstructs TransactionItem during prepare recovery.
                 return_values_on_condition_check_failure INTEGER NOT NULL DEFAULT 0,
+                data_kind           INTEGER,
+                ttl_epoch_utc_seconds INTEGER,
+                -- The payload columns are last. SQLite reads a record from the start, so a read of the
+                -- columns above does not read the overflow pages of a large payload.
+                conditions_json     TEXT,
+                update_json         TEXT,
+                data                ANY,
                 -- One row for each operation. More than one operation can have the same (hk, sk).
                 PRIMARY KEY (routing_hash, transaction_id, op_index)
             ) WITHOUT ROWID, STRICT;
