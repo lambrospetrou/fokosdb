@@ -1,8 +1,9 @@
 # RFC — Closed error categories, open error codes
 
-**State:** Under-review
+**State:** Implemented
 **Date:** 2026-11-27
 **Author:** Lambros
+**Status:** All milestones are built. The word "now" describes the code before this spec.
 
 ## Table of contents
 

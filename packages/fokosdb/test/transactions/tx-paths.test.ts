@@ -205,6 +205,25 @@ describe("transactions - single-partition fast path", () => {
 		expect(await calls()).toMatchObject({ txReadForTransaction: 0 });
 	});
 
+	it("marks a transient runtime fault of a read as retryable, because a read applies nothing", async () => {
+		const db = sharedDb;
+		const keys = keysInOnePartition(db, 2, "fast-transient");
+		await controlledPartition(db, keys[0]).testTxResponse("txReadSnapshot", {
+			error: "Network connection lost.",
+			fault: { retryable: true },
+			times: 100,
+		});
+
+		const err = await db.transactGetItems({ items: keys }).then(
+			() => null,
+			(e: unknown) => e,
+		);
+		await controlledPartition(db, keys[0]).testClearTxResponse("txReadSnapshot");
+
+		expect(FokosError.isCode(err, CORE_INTERNAL_CODES.foreign_error)).toBe(true);
+		expect(err).toMatchObject({ retryable: true, attributes: { retryable: true } });
+	});
+
 	it("writes a single-partition transaction in one round trip, with no coordinator", async () => {
 		const db = sharedDb;
 		const keys = keysInOnePartition(db, 3, "fast-write");
@@ -272,7 +291,10 @@ describe("transactions - single-partition fast path", () => {
 		);
 
 		expect(FokosError.isCode(err, TRANSACTION_PENDING_CODES.transaction_undecided)).toBe(true);
-		expect(err).toMatchObject({ cause: { code: CORE_INTERNAL_CODES.foreign_error.code, attributes: { retryable: true } } });
+		expect(err).toMatchObject({
+			retryable: false,
+			cause: { code: CORE_INTERNAL_CODES.foreign_error.code, attributes: { retryable: true } },
+		});
 		// Nothing stores this transaction, so no token can replay it. A read gives the outcome.
 		expect((err as FokosError).attributes.idempotencyToken).toBeUndefined();
 		for (const key of keys) {

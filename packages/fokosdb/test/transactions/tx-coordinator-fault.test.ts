@@ -8,8 +8,8 @@ import { acceptAnyClockSkew, controlledCoordinator, controlledPartition, type Ke
 /**
  * A runtime fault on the hop from `db.ts` to the coordinator hides the outcome of the transaction:
  * the coordinator can have stored it, and then the `tx_recovery` job finishes it. `transactWriteItems`
- * answers the retryable `transaction_undecided` with the token, and a replay of the token returns the
- * final outcome. A foreign error with no runtime marker stays `foreign_error`.
+ * answers `transaction_undecided` with the token, and a replay of the token returns the final outcome.
+ * The error has `retryable: false`: only a replay of the token is safe, and the caller decides on it. A foreign error with no runtime marker stays `foreign_error`.
  */
 describe("transactions - a runtime fault on the hop to the coordinator", () => {
 	const putAll = (keys: Key[], data: string) => keys.map((key) => ({ ...key, operation: "put" as const, data }));
@@ -44,6 +44,7 @@ describe("transactions - a runtime fault on the hop to the coordinator", () => {
 		expect(err).toMatchObject({
 			origin: "service",
 			httpStatusHint: 503,
+			retryable: false,
 			attributes: { idempotencyToken: token },
 			cause: { code: CORE_INTERNAL_CODES.foreign_error.code, attributes: { durableObjectReset: true } },
 		});
@@ -80,7 +81,7 @@ describe("transactions - a runtime fault on the hop to the coordinator", () => {
 			);
 
 			expect(FokosError.isCode(err, TRANSACTION_PENDING_CODES.transaction_undecided)).toBe(true);
-			expect(err).toMatchObject({ cause: { code: CORE_INTERNAL_CODES.foreign_error.code, attributes: fault } });
+			expect(err).toMatchObject({ retryable: false, cause: { code: CORE_INTERNAL_CODES.foreign_error.code, attributes: fault } });
 			const idempotencyToken = (err as FokosError).attributes.idempotencyToken;
 			expect(idempotencyToken).toEqual(expect.any(String));
 			await expect(db.transactWriteItems({ items, clientRequestToken: idempotencyToken as string })).resolves.toMatchObject({
@@ -106,6 +107,7 @@ describe("transactions - a runtime fault on the hop to the coordinator", () => {
 			code: "overloaded",
 			origin: "service",
 			httpStatusHint: 429,
+			retryable: true,
 			attributes: { retryable: true, overloaded: true },
 		});
 		// The call applied nothing, so no transaction exists.
@@ -126,6 +128,6 @@ describe("transactions - a runtime fault on the hop to the coordinator", () => {
 		);
 
 		expect(FokosError.isCode(err, CORE_INTERNAL_CODES.foreign_error)).toBe(true);
-		expect(err).toMatchObject({ origin: "internal", httpStatusHint: 500 });
+		expect(err).toMatchObject({ origin: "internal", httpStatusHint: 500, retryable: false });
 	});
 });

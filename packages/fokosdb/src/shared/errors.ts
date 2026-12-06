@@ -39,6 +39,7 @@ export type FokosCodeDef<T extends string = string, C extends string = string> =
 	readonly segment: string;
 	readonly origin: FokosErrorOrigin;
 	readonly httpStatusHint: number;
+	readonly retryable: boolean;
 };
 
 /** The codes of one table that `defineCodes` made. */
@@ -49,16 +50,21 @@ export function newErrorId(code: FokosCodeDef): string {
 	return `e_${code.segment}_${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
-/** Defines the codes of one category, with the origin and the hint they have in common. Each key is a code, and each value is its segment. */
+/**
+ * Defines the codes of one category, with the origin, the hint and the `retryable` default they have in
+ * common. Each key is a code, and each value is its segment. `retryable` defaults to `false`: set `true`
+ * only for codes where the same call, sent again with no change, is safe and can succeed.
+ */
 export function defineCodes<T extends string, S extends Record<string, string>>(
 	tag: T,
 	origin: FokosErrorOrigin,
 	httpStatusHint: number,
 	segments: S,
+	{ retryable = false }: { retryable?: boolean } = {},
 ): { readonly [C in keyof S & string]: FokosCodeDef<T, C> } {
 	const defs: Record<string, FokosCodeDef> = {};
 	for (const [code, segment] of Object.entries(segments)) {
-		defs[code] = { tag, code, segment, origin, httpStatusHint };
+		defs[code] = { tag, code, segment, origin, httpStatusHint, retryable };
 	}
 	return defs as { readonly [C in keyof S & string]: FokosCodeDef<T, C> };
 }
@@ -97,6 +103,8 @@ export type FokosErrorOptions = {
 	origin?: FokosErrorOrigin;
 	/** Replaces the default of the code definition. */
 	httpStatusHint?: number;
+	/** Replaces the default of the code definition. `true` only when the same call, sent again with no change, is safe and can succeed. */
+	retryable?: boolean;
 	/** Set only when the error already has an identity, so that it keeps it. The constructor mints one otherwise. */
 	error_id?: string;
 };
@@ -112,6 +120,8 @@ export type FokosErrorWire = {
 	error_id: string;
 	origin: FokosErrorOrigin;
 	httpStatusHint: number;
+	/** `fromWire` of a record with no `retryable` gives `false`. */
+	retryable: boolean;
 	attributes: Record<string, unknown>;
 	/** The own fields that a category adds to the base fields, for example `reason` and `meta`. */
 	fields?: Record<string, unknown>;
@@ -145,9 +155,18 @@ export abstract class FokosError<T extends string = string, C extends string = s
 	readonly error_id: string;
 	readonly origin: FokosErrorOrigin;
 	readonly httpStatusHint: number;
+	/**
+	 * True when the same call, sent again with no change, is safe and can succeed. When the same call can
+	 * apply a write two times, it is `false`. It is not the runtime marker `retryable`, which `wrap` moves
+	 * to `attributes`.
+	 */
+	readonly retryable: boolean;
 	readonly attributes: Record<string, unknown>;
 
-	/** `code` is a definition from a code table. It sets the code, and the defaults of the segment, the origin and the hint. */
+	/**
+	 * `code` is a definition from a code table. It sets the code, and the defaults of the segment, the
+	 * origin, the hint and `retryable`.
+	 */
 	constructor(code: FokosCodeDef<T, C>, options: FokosErrorOptions) {
 		super(`fokos/${code.code}: ${options.message}`, options.cause === undefined ? undefined : { cause: options.cause });
 		this.name = code.tag;
@@ -156,6 +175,7 @@ export abstract class FokosError<T extends string = string, C extends string = s
 		this.error_id = options.error_id ?? newErrorId(code);
 		this.origin = options.origin ?? code.origin;
 		this.httpStatusHint = options.httpStatusHint ?? code.httpStatusHint;
+		this.retryable = options.retryable ?? code.retryable;
 		this.attributes = options.attributes ?? {};
 	}
 
@@ -267,6 +287,7 @@ const BASE_FIELD_NAMES = [
 	"error_id",
 	"origin",
 	"httpStatusHint",
+	"retryable",
 	"attributes",
 ] as const satisfies ReadonlyArray<keyof FokosError>;
 const BASE_FIELDS: ReadonlySet<string> = new Set(BASE_FIELD_NAMES);
@@ -286,6 +307,7 @@ function plainWire(err: FokosError, depth: number): FokosErrorWire {
 		error_id: err.error_id,
 		origin: err.origin,
 		httpStatusHint: err.httpStatusHint,
+		retryable: err.retryable,
 		attributes: err.attributes,
 	};
 	const fields = Object.entries(err).filter(([key]) => !BASE_FIELDS.has(key));
@@ -343,7 +365,14 @@ function buildError(wire: FokosErrorWire): FokosError {
 	const cause = wire.cause === undefined ? undefined : buildCause(wire.cause);
 	// The error already has its identity, so the segment is never read.
 	const err = new Category(
-		{ tag: wire.name, code: wire.code, segment: "", origin: wire.origin, httpStatusHint: wire.httpStatusHint },
+		{
+			tag: wire.name,
+			code: wire.code,
+			segment: "",
+			origin: wire.origin,
+			httpStatusHint: wire.httpStatusHint,
+			retryable: wire.retryable === true,
+		},
 		{ message: "", attributes: wire.attributes, cause, error_id: wire.error_id },
 	);
 	// The message already carries its `fokos/<code>: ` prefix.
@@ -416,6 +445,9 @@ function setOwn(target: object, key: string | number, value: unknown): void {
 /**
  * True when the runtime marks `e` as a transient fault that a retry can clear: `retryable` and not
  * `overloaded`. It reads the markers on a raw runtime error, and in `attributes` after `wrap` moved them.
+ *
+ * Each helper that reads a runtime marker checks `FokosError.is(e)` first: the own field `retryable` of
+ * a FokosError is not the runtime marker.
  */
 export function isRuntimeRetryableError(e: unknown): boolean {
 	const markers = (FokosError.is(e) ? e.attributes : e) as { retryable?: unknown; overloaded?: unknown } | null | undefined;
@@ -424,7 +456,8 @@ export function isRuntimeRetryableError(e: unknown): boolean {
 
 /**
  * True when the runtime marks `e` as a fault of the platform, not of the code that ran: `retryable`,
- * `overloaded`, or `durableObjectReset`. It reads the markers as `isRuntimeRetryableError` does.
+ * `overloaded`, or `durableObjectReset`. It reads the markers as `isRuntimeRetryableError` does, and it
+ * checks `FokosError.is(e)` first for the same reason.
  */
 export function isRuntimeFault(e: unknown): boolean {
 	const markers = (FokosError.is(e) ? e.attributes : e) as
@@ -555,34 +588,47 @@ export const UNPROCESSABLE_CODES = defineCodes("FokosUnprocessableError", "calle
 });
 
 export const CONFLICT_CODES = {
-	...defineCodes("FokosConflictError", "caller", 409, {
-		item_locked_by_transaction: "vnfeg6",
-		timestamp_conflict: "vw99ky",
-		pending_conflict: "w65ens",
-		read_conflict: "wx4mnz",
-		pending_write: "xam35s",
-	}),
+	...defineCodes(
+		"FokosConflictError",
+		"caller",
+		409,
+		{
+			item_locked_by_transaction: "vnfeg6",
+			timestamp_conflict: "vw99ky",
+			pending_conflict: "w65ens",
+			read_conflict: "wx4mnz",
+			pending_write: "xam35s",
+		},
+		{ retryable: true },
+	),
 	// The partition clock and the transaction clock disagree. A later attempt clears it, so it is a service condition.
-	...defineCodes("FokosConflictError", "service", 503, {
-		clock_skew: "xy3rrw",
-		producer_epoch_fenced: "cq7a8q",
-	}),
+	...defineCodes("FokosConflictError", "service", 503, { clock_skew: "xy3rrw" }, { retryable: true }),
+	// The receiver fences the same call again, because its stored epoch stays the same.
+	...defineCodes("FokosConflictError", "service", 503, { producer_epoch_fenced: "cq7a8q" }),
 };
 
+/**
+ * Not retryable: a replay with the same token is idempotent only inside the idempotency window, and the
+ * same call with a token that `client/db.ts` made starts a second transaction.
+ */
 export const TRANSACTION_PENDING_CODES = defineCodes("FokosTransactionPendingError", "service", 503, {
 	transaction_undecided: "28ahbe",
 	transaction_commit_pending: "3wbgez",
 });
 
-export const THROTTLED_CODES = defineCodes("FokosThrottledError", "service", 429, {
-	overloaded: "sn8jn4",
-});
+export const THROTTLED_CODES = defineCodes("FokosThrottledError", "service", 429, { overloaded: "sn8jn4" }, { retryable: true });
 
-export const UNAVAILABLE_CODES = defineCodes("FokosUnavailableError", "service", 503, {
-	partition_over_size: "49j6ez",
-	coordinator_over_size: "tg8r62",
-	prepare_unanswered: "mpncbz",
-});
+export const UNAVAILABLE_CODES = defineCodes(
+	"FokosUnavailableError",
+	"service",
+	503,
+	{
+		partition_over_size: "49j6ez",
+		coordinator_over_size: "tg8r62",
+		prepare_unanswered: "mpncbz",
+	},
+	{ retryable: true },
+);
 
 /**
  * The codes of the error system itself. `FokosError.wrap` raises `foreign_error`, and `invariant` raises

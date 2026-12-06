@@ -28,7 +28,8 @@ api.onError((err, c) => {
 	if (err instanceof HTTPException) {
 		return err.getResponse();
 	}
-	// Every error that FokosDB raises carries its category, its code, its error_id and an HTTP status hint.
+	// Every error that FokosDB raises carries its category, its code, its error_id, an HTTP status hint,
+	// and `retryable`: true when the same request, sent again with no change, is safe and can succeed.
 	if (FokosError.is(err)) {
 		if (err.origin === "internal") {
 			console.error({ message: "FokosDB internal error", error: String(err), errorProps: err });
@@ -38,6 +39,7 @@ api.onError((err, c) => {
 				error: err._tag,
 				code: err.code,
 				error_id: err.error_id,
+				retryable: err.retryable,
 				message: err.message,
 				...(FokosTransactionCancelledError.is(err) ? { results: serializeTransactWriteResults(err.results) } : {}),
 				...(FokosConditionCheckError.is(err) ? { reason: serializeConditionFailedReason(err.reason) } : {}),

@@ -46,6 +46,10 @@ export const CONDITION_CHECK_CODES = defineCodes("FokosConditionCheckError", "ca
 	condition_failed: "usbs9w",
 });
 
+/**
+ * Not retryable: the transaction applied nothing, but a premise did not hold, and a retry of the same call
+ * can commit a stale value. Only the caller can decide if the request is still correct. It reads `results`.
+ */
 export const TRANSACTION_CANCELLED_CODES = defineCodes("FokosTransactionCancelledError", "caller", 409, {
 	transaction_cancelled: "zd7rzd",
 });

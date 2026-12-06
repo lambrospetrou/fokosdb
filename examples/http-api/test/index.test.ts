@@ -273,13 +273,14 @@ describe("http-api example worker", () => {
 		expect(res.status).toBe(400);
 	});
 
-	it("answers a FokosError with its status hint, its category, its code and its error_id", async () => {
+	it("answers a FokosError with its status hint, its category, its code, its error_id and retryable", async () => {
 		const res = await rpc(`t-${crypto.randomUUID()}`, "putItem", { hashKey: "", data: "v" });
 		expect(res.status).toBe(400);
 		expect(await res.json()).toMatchObject({
 			error: "FokosValidationError",
 			code: "hash_key_empty",
 			error_id: expect.stringMatching(/^e_2fzzq9_[0-9a-f]{32}$/),
+			retryable: false,
 		});
 	});
 
@@ -324,6 +325,7 @@ describe("http-api example worker", () => {
 			error: "FokosTransactionCancelledError",
 			code: "transaction_cancelled",
 			error_id: expect.stringMatching(/^e_zd7rzd_/),
+			retryable: false,
 			results: [{ outcome: "passed" }, { outcome: "rejected", reason: { code: "condition_failed", hashKey: "tx-absent" } }],
 		});
 		// A cancelled transaction applied nothing.

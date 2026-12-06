@@ -38,20 +38,20 @@ async function catchOverRpc(name: string, call: (stub: ReturnType<typeof probeSt
 const ONE_CODE_PER_CATEGORY = [...FOKOS_CODE_TABLES, ...FOKOS_SHARDING_CODE_TABLES].map((table) => Object.keys(table)[0] as FokosErrorCode);
 
 describe("a FokosError across an RPC hop", () => {
-	it("keeps the category, the code, the error_id, the origin, the hint and the attributes of every category", async () => {
+	it("keeps the category, the code, the error_id, the origin, the hint, retryable and the attributes of every category", async () => {
 		for (const code of ONE_CODE_PER_CATEGORY) {
 			const err = await catchOverRpc(`fields-${code}`, (s) => s.raise(code, { hashKey: "hk", keyBytes: new Uint8Array([1, 2]) }));
-			const { tag, segment, origin, httpStatusHint } = CODE_DEFS[code];
+			const { tag, segment, origin, httpStatusHint, retryable } = CODE_DEFS[code];
 
 			expect(err).toBeInstanceOf(Error);
-			for (const key of ["name", "_tag", "code", "error_id", "origin", "httpStatusHint", "attributes"]) {
+			for (const key of ["name", "_tag", "code", "error_id", "origin", "httpStatusHint", "retryable", "attributes"]) {
 				expect(Object.hasOwn(err, key), `${code}.${key}`).toBe(true);
 			}
 			expect(err.name).toBe(tag);
 			expect(err._tag).toBe(tag);
 			expect(err.code).toBe(code);
 			expect(err.error_id).toMatch(new RegExp(`^e_${segment}_[0-9a-f]{32}$`));
-			expect([err.origin, err.httpStatusHint]).toEqual([origin, httpStatusHint]);
+			expect([err.origin, err.httpStatusHint, err.retryable]).toEqual([origin, httpStatusHint, retryable]);
 			expect(err.attributes).toEqual({ hashKey: "hk", keyBytes: new Uint8Array([1, 2]) });
 			expect(err.message).toBe(`fokos/${code}: probe failed`);
 		}
@@ -97,13 +97,14 @@ describe("a FokosError across an RPC hop", () => {
 			expect(back).toBeInstanceOf(FOKOS_ERROR_CATEGORIES.get(err._tag)!);
 			const fromRecord = FokosError.fromWire(FokosError.toWire(err));
 			for (const e of [back, fromRecord]) {
-				expect([e.name, e._tag, e.code, e.error_id, e.origin, e.httpStatusHint, e.attributes, e.message]).toEqual([
+				expect([e.name, e._tag, e.code, e.error_id, e.origin, e.httpStatusHint, e.retryable, e.attributes, e.message]).toEqual([
 					err.name,
 					err._tag,
 					err.code,
 					err.error_id,
 					err.origin,
 					err.httpStatusHint,
+					err.retryable,
 					err.attributes,
 					err.message,
 				]);

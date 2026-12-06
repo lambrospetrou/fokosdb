@@ -70,6 +70,7 @@ describe.each(PATHS)("transactWriteItems on %s", (_path, pathOptions, idempotenc
 			code: "transaction_cancelled",
 			origin: "caller",
 			httpStatusHint: 409,
+			retryable: false,
 			results: [{ outcome: "passed" }, { outcome: "rejected", reason: { code: "condition_failed", ...keys[1] } }],
 			attributes: { transactionId: expect.any(String) },
 		});
@@ -77,6 +78,19 @@ describe.each(PATHS)("transactWriteItems on %s", (_path, pathOptions, idempotenc
 		expect(Object.hasOwn(err, "results")).toBe(true);
 		// A cancelled transaction applied nothing.
 		expect((await db.getItem(keys[0])).item).toBeUndefined();
+	});
+
+	it("reports a cancel with a token of the caller as not retryable", async () => {
+		const db = makeDB(pathOptions);
+		const keys = keysInOnePartition(db, 1, `parity-token-${crypto.randomUUID()}`);
+		const clientRequestToken = `parity-token-${crypto.randomUUID()}`;
+
+		const err = await errorOf(() =>
+			db.transactWriteItems({ items: [{ operation: "check", ...keys[0], condition: itemAbsent }], clientRequestToken }),
+		);
+
+		expect(FokosTransactionCancelledError.is(err)).toBe(true);
+		expect(err).toMatchObject({ retryable: false, attributes: { idempotencyToken: clientRequestToken } });
 	});
 });
 

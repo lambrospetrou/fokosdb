@@ -38,12 +38,18 @@ export const SHARDING_ROUTING_CODES = defineCodes("FokosInternalError", "interna
 	range_partition_not_initialized: "6ue24c",
 });
 
-export const SHARDING_UNAVAILABLE_CODES = defineCodes("FokosUnavailableError", "service", 503, {
-	/** The partition imports, or it moved the key after a split cutover. A retry to the same entry succeeds later. */
-	partition_migrating: "4rpgyu",
-	/** The repartition source still owns the slice, so the target must ask again after cutover. */
-	repartition_not_cut_over: "spf2v8",
-});
+export const SHARDING_UNAVAILABLE_CODES = defineCodes(
+	"FokosUnavailableError",
+	"service",
+	503,
+	{
+		/** The partition imports, or it moved the key after a split cutover. A retry to the same entry succeeds later. */
+		partition_migrating: "4rpgyu",
+		/** The repartition source still owns the slice, so the target must ask again after cutover. */
+		repartition_not_cut_over: "spf2v8",
+	},
+	{ retryable: true },
+);
 
 export const SHARDING_INTERNAL_CODES = defineCodes("FokosInternalError", "internal", 500, {
 	/** The route context disagrees with the stored identity. */

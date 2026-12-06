@@ -107,7 +107,13 @@ describe("FokosTransactionCancelledError", () => {
 		});
 	});
 
-	it("keeps its results in fromWire from an error that crossed a hop, as the generic class of its category", () => {
+	it("is never retryable, also when each failure of the cancel clears on its own", () => {
+		const service = cancelled([migrating]);
+		expect([service.origin, service.retryable]).toEqual(["service", false]);
+		expect(cancelled([conditionFailed]).retryable).toBe(false);
+	});
+
+		it("keeps its results in fromWire from an error that crossed a hop, as the generic class of its category", () => {
 		const e = cancelled([conditionFailed, migrating]);
 		const copy = Object.assign(new Error(e.message), e);
 		const back = FokosError.fromWire(copy);
