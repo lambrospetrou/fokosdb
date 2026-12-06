@@ -6,6 +6,7 @@
 
 **Status:** M1, M2, M3, and M4 are built. The text of each milestone describes the code before that milestone as
 "now".
+**Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 ## Table of contents
 

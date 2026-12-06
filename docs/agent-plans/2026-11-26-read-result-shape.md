@@ -3,6 +3,7 @@
 **State:** Implemented
 **Date:** 2026-11-26
 **Author:** Lambros
+**Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 ## 1. Overview and context
 

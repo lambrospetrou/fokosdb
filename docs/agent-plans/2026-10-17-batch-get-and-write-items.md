@@ -4,6 +4,7 @@
 **Date:** 2026-10-17
 **Author:** Lambros
 **Status:** All milestones are built. Section 1 and the word "today" describe the code before this spec.
+**Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 ## Table of Contents
 

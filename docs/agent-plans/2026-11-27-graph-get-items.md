@@ -4,6 +4,7 @@
 **Date:** 2026-11-27
 **Author:** Lambros Petrou
 **Status:** Nothing is built.
+**Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 References:
 
