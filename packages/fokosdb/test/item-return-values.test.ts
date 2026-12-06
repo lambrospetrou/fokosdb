@@ -22,24 +22,23 @@ describe("returnValues for putItem and deleteItem", () => {
 		expect(del).toEqual({ deleted: true, meta: expect.anything() });
 	});
 
-	it("returns the old item of a put and of a delete across the three data kinds, with its TTL", async () => {
+	const kindCases: Array<{ data: string | Uint8Array | JsonComposite; next: string | Uint8Array | JsonComposite; kind: DataKind }> = [
+		{ data: { n: 1, tags: ["a"] }, next: { n: 2 }, kind: "json" },
+		{ data: "old text", next: "new text", kind: "text" },
+		{ data: new Uint8Array([1, 2, 3]), next: new Uint8Array([4]), kind: "bytes" },
+	];
+
+	it.each(kindCases)("returns the old item of a put and of a delete of $kind data, with its TTL", async ({ data, next, kind }) => {
 		const db = makeDB();
 		const ttlAt = Math.floor(Date.now() / 1000) + 3600;
-		const cases: Array<{ data: string | Uint8Array | JsonComposite; next: string | Uint8Array | JsonComposite; kind: DataKind }> = [
-			{ data: { n: 1, tags: ["a"] }, next: { n: 2 }, kind: "json" },
-			{ data: "old text", next: "new text", kind: "text" },
-			{ data: new Uint8Array([1, 2, 3]), next: new Uint8Array([4]), kind: "bytes" },
-		];
-		for (const { data, next, kind } of cases) {
-			const key = newKey(kind);
-			await db.putItem({ ...key, data, ttlAt });
+		const key = newKey(kind);
+		await db.putItem({ ...key, data, ttlAt });
 
-			const put = await db.putItem({ ...key, data: next, returnValues: "all_old" });
-			expect(put).toEqual({ item: { ...key, kind, data, ttlAt, version: 1 }, version: 2, meta: expect.anything() });
+		const put = await db.putItem({ ...key, data: next, returnValues: "all_old" });
+		expect(put).toEqual({ item: { ...key, kind, data, ttlAt, version: 1 }, version: 2, meta: expect.anything() });
 
-			const del = await db.deleteItem({ ...key, returnValues: "all_old" });
-			expect(del).toEqual({ item: { ...key, kind, data: next, version: 2 }, deleted: true, meta: expect.anything() });
-		}
+		const del = await db.deleteItem({ ...key, returnValues: "all_old" });
+		expect(del).toEqual({ item: { ...key, kind, data: next, version: 2 }, deleted: true, meta: expect.anything() });
 	});
 
 	it("returns no item when no old item existed", async () => {
