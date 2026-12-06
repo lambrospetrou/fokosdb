@@ -226,8 +226,8 @@ the answer `unprocessed` for them.
 
 **`FokosThrottledError` is new.**
 A Durable Object can be overloaded, and then the Workers runtime puts `overloaded: true` on the error.
-The Cloudflare documentation says that a caller must not send the call again at once, because a retry makes the
-overload worse.
+The Cloudflare documentation says that a caller must not retry an overloaded error, because a retry makes the overload
+worse.
 Now `FokosError.wrap` makes that error `foreign_error`, with the origin `internal` and the hint 500, because `wrap`
 gives the origin `service` only when the runtime marker `retryable` is true.
 So a caller sees a defect, but the cause is the load on one partition.
@@ -470,7 +470,9 @@ readonly retryable: boolean;
 ```
 
 The rule of the field is strict, because a caller can send a call again with a generic wrapper.
-The Cloudflare documentation tells callers to retry when `e.retryable` is true.
+The Cloudflare documentation says that the runtime marker `retryable` tells only that the fault is transient.
+The failure can come after the request reached the Durable Object, so the documentation tells a caller to send a
+request again only when the request is idempotent.
 When the same call with no change can apply a write two times, the field must be `false`.
 
 The value comes from these sources, in this order:
