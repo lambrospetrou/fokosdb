@@ -60,7 +60,7 @@ function pageRows(page: unknown): number {
 	return (p.items ?? p.pendingTransactions ?? []).length;
 }
 
-/** The transaction and batch operations that this class logs, and that a test can make answer or fail. */
+/** The transaction, batch, and single-item write operations that this class logs, and that a test can make answer or fail. */
 export type TxOp =
 	| "txReadSnapshot"
 	| "txReadForTransaction"
@@ -69,7 +69,9 @@ export type TxOp =
 	| "txCommit"
 	| "txCancel"
 	| "apiBatchGetItems"
-	| "apiBatchWriteItems";
+	| "apiBatchWriteItems"
+	| "apiPutItem"
+	| "apiDeleteItem";
 export type TxRequest<Op extends TxOp> = Parameters<FokosDBPartitionDO[Op]>[1];
 type TxResponse<Op extends TxOp> = Awaited<ReturnType<FokosDBPartitionDO[Op]>>;
 
@@ -99,6 +101,8 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		txCancel: [],
 		apiBatchGetItems: [],
 		apiBatchWriteItems: [],
+		apiPutItem: [],
+		apiDeleteItem: [],
 	};
 	#txRules: { [Op in TxOp]?: TxResponseRule<Op> } = {};
 	#readGate: (Gate & { parked: boolean }) | null = null;
@@ -172,6 +176,14 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 
 	override apiBatchWriteItems(ctx: FokosDBRouteContext, req: TxRequest<"apiBatchWriteItems">) {
 		return this.#tx("apiBatchWriteItems", req, () => super.apiBatchWriteItems(ctx, req));
+	}
+
+	override apiPutItem(ctx: FokosDBRouteContext, req: TxRequest<"apiPutItem">) {
+		return this.#tx("apiPutItem", req, () => super.apiPutItem(ctx, req));
+	}
+
+	override apiDeleteItem(ctx: FokosDBRouteContext, req: TxRequest<"apiDeleteItem">) {
+		return this.#tx("apiDeleteItem", req, () => super.apiDeleteItem(ctx, req));
 	}
 
 	// The constructor of FokosDBPartitionDO reads both methods below, before the fields of this class exist.

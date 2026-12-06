@@ -237,8 +237,9 @@ The category is in `shared/errors.ts`, because `wrap` is there and the sharding 
 - `FokosError.wrap` makes an error with the runtime marker `overloaded: true` a `FokosThrottledError`. It keeps the
   runtime markers in `attributes`, as it does now, so `isRuntimeRetryableError` and `isRuntimeFault` give the same
   results.
-- Its origin is `service`, and its `retryable` field is `true`. The retries inside the library do not change:
-  `isRuntimeRetryableError` stays false for an overloaded error, so the library does not send the call again at once.
+- Its origin is `service`. Its `retryable` field is the runtime marker `retryable`, as for every runtime error
+  (section 4.2.7). The retries inside the library do not change: `isRuntimeRetryableError` stays false for an
+  overloaded error, so the library does not send the call again at once.
 - The Workers runtime raises `overloaded` before the request runs on the overloaded Durable Object. So the hop where
   the error occurs applied nothing.
 - No object passes an overload error to its caller after its own work applied:
@@ -247,9 +248,8 @@ The category is in `shared/errors.ts`, because `wrap` is there and the sharding 
   - A `group` dispatch puts the error of a remote part in `partition_fanout_failed`.
   - A router forwards a point operation, and a router owns no keys.
 
-  So a `FokosThrottledError` that reaches `client/db.ts` means that nothing applied, and `retryable: true` is correct.
-  A new path that applies work and then forwards an overload error must raise a different error with
-  `retryable: false`.
+  So a `FokosThrottledError` that reaches `client/db.ts` means that nothing applied. A new path that applies work
+  and then forwards an overload error must raise a different error.
 - `undecidedOnRuntimeFault` and `fastPathUndecided` (`client/db.ts`) keep their check of `foreign_error`. A
   `FokosThrottledError` does not become `transaction_undecided`, because its outcome is known: nothing applied.
   The test of `tx-coordinator-fault.test.ts` for `{ overloaded: true }` injects the fault after the work, which the
@@ -465,15 +465,15 @@ An exhaustive switch in the server code still compiles, and it fails when a code
 `FokosError` gets an own field:
 
 ```ts
-/** True when the same call, sent again with no change, is safe and can succeed. */
+/** True when the cause of the error can clear, so that a later attempt of the same call can succeed. */
 readonly retryable: boolean;
 ```
 
-The rule of the field is strict, because a caller can send a call again with a generic wrapper.
+The field has the meaning of the runtime marker `retryable`, which the users of Durable Objects know.
 The Cloudflare documentation says that the runtime marker `retryable` tells only that the fault is transient.
 The failure can come after the request reached the Durable Object, so the documentation tells a caller to send a
 request again only when the request is idempotent.
-When the same call with no change can apply a write two times, the field must be `false`.
+The field does not tell if a second send is safe. The caller decides that from its own request.
 
 The value comes from these sources, in this order:
 
@@ -486,20 +486,19 @@ The defaults:
 | --- | --- |
 | Every `FokosUnavailableError` code | `true` |
 | Every `FokosConflictError` code, except `producer_epoch_fenced` | `true` |
-| `foreign_error` | `false`. A read sets `true` for a runtime fault, as the next list says |
-| Every `FokosThrottledError` code | `true` |
+| `foreign_error` and every `FokosThrottledError` code | The runtime marker `retryable`, as the next list says |
 | Every `FokosTransactionCancelledError` and `FokosTransactionPendingError` code | `false`. The next list says why |
 | `producer_epoch_fenced` | `false`. The receiver fences the same call again, because its stored epoch stays the same |
 | Validation, unprocessable, condition check, and the other internal codes | `false` |
 
 Two cases set the value:
 
-- **A runtime fault (`foreign_error`)**: `FokosError.wrap` gives `false`. A runtime fault can come after the write, for
-  example a lost reply, so the outcome of a write is not known. `classifyBatchFailure` answers it as `unknown`, and
-  `fastPathUndecided` answers `transaction_undecided`. An operation that applies nothing sets `true` when the runtime
-  marker is `retryable` and not `overloaded`: `getItem`, `queryItems`, `scanItems`, `batchGetItems`,
-  `transactGetItems`, and the reads of `db.gsi(indexName)`. `client/db.ts` sets it where it raises the error of each
-  read.
+- **A runtime error (`foreign_error` or `overloaded`)**: `FokosError.wrap` copies the runtime marker `retryable` to
+  the field, and gives `false` when the marker is absent. It does this for a read and for a write. A runtime fault
+  can come after a write, for example a lost reply, so the outcome of the write is not known. The library does not
+  change the marker for that case, because the caller knows if its write is idempotent and the library does not.
+  `classifyBatchFailure` answers a fault of a write as `unknown`, and `fastPathUndecided` answers
+  `transaction_undecided`.
 
 - **A transaction error**: `FokosTransactionCancelledError` and `FokosTransactionPendingError` always have
   `retryable: false`. A transaction is retried only when the library is sure that it is idempotent, and the library
@@ -543,11 +542,13 @@ The field and the runtime marker:
 - `isRuntimeFault` and `isRuntimeRetryableError` are false for a `FokosConflictError` with `retryable: true`.
 - An update that does not apply to the stored item, and an expression that fails on the data of one item, give
   `FokosUnprocessableError`. A batch answers that item as `rejected` and answers the other items.
-- An error with the runtime marker `overloaded: true` becomes `FokosThrottledError` with `retryable: true`.
+- An error with the runtime marker `overloaded: true` becomes `FokosThrottledError`, and its field `retryable` is the
+  runtime marker `retryable`.
 - `FokosTransactionCancelledError` and `FokosTransactionPendingError` have `retryable: false` in each case: with a
   token of the caller, with a token that `client/db.ts` made, and on the fast path.
 - A put and an update whose stored row is over the limit give `item_too_large` in `FokosUnprocessableError`.
-- A runtime fault with the marker `retryable` gives `retryable: true` on a read, and `retryable: false` on a write.
+- A runtime fault with the marker `retryable` gives `retryable: true` on a read and on a write. A write keeps the
+  marker also when the fault comes after the write applied.
 - A batch write answers a routed `partition_misrouted` as `unprocessed`, and a `FokosThrottledError` as `unprocessed`.
 
 ## 5. Alternative options

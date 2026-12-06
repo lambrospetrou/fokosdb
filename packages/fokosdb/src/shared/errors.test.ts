@@ -90,8 +90,8 @@ describe("the code tables", () => {
 		expect(categories.filter((tag) => !tagsOfTables.flat().includes(tag))).toEqual([]);
 	});
 
-	it("give retryable to the unavailable, throttled and conflict codes, except producer_epoch_fenced", () => {
-		const retryableTags = new Set([FokosUnavailableError.tag, FokosThrottledError.tag, FokosConflictError.tag]);
+	it("give retryable to the unavailable and conflict codes, except producer_epoch_fenced", () => {
+		const retryableTags = new Set([FokosUnavailableError.tag, FokosConflictError.tag]);
 		for (const def of ALL_DEFS) {
 			expect(def.retryable, def.code).toBe(retryableTags.has(def.tag) && def.code !== CONFLICT_CODES.producer_epoch_fenced.code);
 		}
@@ -377,20 +377,23 @@ describe("FokosError.wrap", () => {
 		expect(e.attributes).toEqual({ bytes: new Uint8Array([1, 2]), map: new Map([["k", 1]]) });
 	});
 
-	it("gives a foreign error that the runtime marks retryable the service origin, and retryable false", () => {
+	it("gives a foreign error that the runtime marks retryable the service origin, and copies the marker to retryable", () => {
 		const e = FokosError.wrap(Object.assign(new Error("transient"), { retryable: true }));
-		expect([e.code, e.origin, e.httpStatusHint]).toEqual(["foreign_error", "service", 503]);
+		expect([e.code, e.origin, e.httpStatusHint, e.retryable]).toEqual(["foreign_error", "service", 503, true]);
 		expect(e.attributes).toEqual({ retryable: true });
-		// The fault can come after a write applied, so only the caller of a read can set retryable.
-		expect(e.retryable).toBe(false);
 	});
 
-	it("makes an error that the runtime marks overloaded a FokosThrottledError, and keeps the markers", () => {
-		const raw = Object.assign(new Error("overloaded"), { retryable: true, overloaded: true });
+	it("gives retryable false to a foreign error with no runtime marker", () => {
+		const e = FokosError.wrap(new Error("defect"));
+		expect([e.code, e.origin, e.httpStatusHint, e.retryable]).toEqual(["foreign_error", "internal", 500, false]);
+	});
+
+	it.each([true, false])("makes an error that the runtime marks overloaded a FokosThrottledError, and copies retryable %s", (retryable) => {
+		const raw = Object.assign(new Error("overloaded"), { retryable, overloaded: true });
 		const e = FokosError.wrap(raw);
 		expect(FokosThrottledError.is(e)).toBe(true);
-		expect([e.code, e.origin, e.httpStatusHint, e.retryable, e.cause]).toEqual(["overloaded", "service", 429, true, raw]);
-		expect(e.attributes).toEqual({ retryable: true, overloaded: true });
+		expect([e.code, e.origin, e.httpStatusHint, e.retryable, e.cause]).toEqual(["overloaded", "service", 429, retryable, raw]);
+		expect(e.attributes).toEqual({ retryable, overloaded: true });
 		// The runtime helpers read the markers, so they answer as they do for the raw error.
 		expect([isRuntimeRetryableError(e), isRuntimeFault(e)]).toEqual([false, true]);
 	});

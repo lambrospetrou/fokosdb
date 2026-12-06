@@ -29,7 +29,8 @@ api.onError((err, c) => {
 		return err.getResponse();
 	}
 	// Every error that FokosDB raises carries its category, its code, its error_id, an HTTP status hint,
-	// and `retryable`: true when the same request, sent again with no change, is safe and can succeed.
+	// and `retryable`: true when the cause can clear, so that a later attempt can succeed. The caller
+	// decides if its request is safe to send again.
 	if (FokosError.is(err)) {
 		if (err.origin === "internal") {
 			console.error({ message: "FokosDB internal error", error: String(err), errorProps: err });

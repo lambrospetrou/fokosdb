@@ -3,12 +3,12 @@ import { FokosDB } from "../src/client/db.js";
 import { isFokosDBError } from "../src/shared/errors-operations.js";
 import { testCoordinatorRef, testPartitionStub } from "./stub-helpers.js";
 import { openedRpc } from "./partition-do/helpers.js";
-import { FokosConflictError, FokosError, FokosInternalError, FokosUnprocessableError } from "../src/shared/errors.js";
+import { CORE_INTERNAL_CODES, FokosConflictError, FokosError, FokosInternalError, FokosUnprocessableError } from "../src/shared/errors.js";
 import { isFokosAnyError } from "../src/shared/errors-operations.js";
 import { KeyCodec } from "../src/sharding/key-codec.js";
 import type { AdminNamespaceKey, PartitionNamespaceKey, TransactionCoordinatorNamespaceKey } from "../src/shared/partition-context.js";
 import { MAX_ITEM_BYTES } from "../src/shared/transaction-limits.js";
-import { makeDB, partitionRouter } from "./transactions/tx-helpers.js";
+import { controlledPartition, makeDB, partitionRouter } from "./transactions/tx-helpers.js";
 
 /**
  * The errors a partition raises reach the caller of FokosDB as FokosErrors with their codes, and every
@@ -101,6 +101,32 @@ describe("the errors of a partition, through the public API", () => {
 		expect(FokosInternalError.is(err)).toBe(true);
 		expect(err).toMatchObject({ code: "partition_context_mismatch" });
 	});
+
+	// The runtime marks a transient fault `retryable`, also when the request already ran on the Durable
+	// Object. The error copies the marker, and the caller decides if its write is safe to send again.
+	it.each(["putItem", "deleteItem"] as const)(
+		"copies the runtime marker retryable of a transient fault of %s, also after the write applied",
+		async (api) => {
+			const db = makeDB({ controlled: true });
+			const key = { hashKey: `lost-reply-${crypto.randomUUID()}`, sortKey: "s" };
+			await db.putItem({ ...key, data: "v1" });
+			const op = api === "putItem" ? "apiPutItem" : "apiDeleteItem";
+			await controlledPartition(db, key).testTxResponse(op, {
+				error: "Network connection lost.",
+				afterWork: true,
+				fault: { retryable: true },
+				times: 1,
+			});
+
+			const err = await errorOf(() => (api === "putItem" ? db.putItem({ ...key, data: "v2" }) : db.deleteItem(key)));
+
+			expect(FokosError.isCode(err, CORE_INTERNAL_CODES.foreign_error)).toBe(true);
+			expect(err).toMatchObject({ retryable: true, attributes: { retryable: true } });
+			// The write applied before the fault, so a second send applies it again.
+			const { item } = await db.getItem(key);
+			expect(item?.data).toBe(api === "putItem" ? "v2" : undefined);
+		},
+	);
 });
 
 describe("the public methods of FokosDB", () => {

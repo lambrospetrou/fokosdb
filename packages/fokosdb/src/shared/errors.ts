@@ -53,7 +53,7 @@ export function newErrorId(code: FokosCodeDef): string {
 /**
  * Defines the codes of one category, with the origin, the hint and the `retryable` default they have in
  * common. Each key is a code, and each value is its segment. `retryable` defaults to `false`: set `true`
- * only for codes where the same call, sent again with no change, is safe and can succeed.
+ * only for codes whose cause can clear, so that a later attempt of the same call can succeed.
  */
 export function defineCodes<T extends string, S extends Record<string, string>>(
 	tag: T,
@@ -103,7 +103,7 @@ export type FokosErrorOptions = {
 	origin?: FokosErrorOrigin;
 	/** Replaces the default of the code definition. */
 	httpStatusHint?: number;
-	/** Replaces the default of the code definition. `true` only when the same call, sent again with no change, is safe and can succeed. */
+	/** Replaces the default of the code definition. `true` only when the cause of the error can clear, so that a later attempt can succeed. */
 	retryable?: boolean;
 	/** Set only when the error already has an identity, so that it keeps it. The constructor mints one otherwise. */
 	error_id?: string;
@@ -156,9 +156,10 @@ export abstract class FokosError<T extends string = string, C extends string = s
 	readonly origin: FokosErrorOrigin;
 	readonly httpStatusHint: number;
 	/**
-	 * True when the same call, sent again with no change, is safe and can succeed. When the same call can
-	 * apply a write two times, it is `false`. It is not the runtime marker `retryable`, which `wrap` moves
-	 * to `attributes`.
+	 * True when the cause of the error can clear, so that a later attempt of the same call can succeed.
+	 * For an error of the Workers runtime, it is the `retryable` marker of that error, as `wrap` found it.
+	 * It does not tell if a second send is safe: a write can apply before the error. The caller decides
+	 * that from its own request, for example when the request is idempotent.
 	 */
 	readonly retryable: boolean;
 	readonly attributes: Record<string, unknown>;
@@ -219,14 +220,15 @@ export abstract class FokosError<T extends string = string, C extends string = s
 	 *
 	 * The own enumerable properties of an object `e` go into `attributes`, so the runtime markers
 	 * `retryable` and `overloaded` stay reachable. `message`, `stack` and `cause` of a native error are
-	 * not enumerable, so they stay out. The runtime sets `retryable: true` on a fault that clears on its
-	 * own, so that fault gets the origin `service` and the hint 503: it is a service condition, not a
-	 * defect.
+	 * not enumerable, so they stay out. The field `retryable` of the result is the runtime marker
+	 * `retryable`, and `false` when the marker is absent. The runtime sets `retryable: true` on a fault
+	 * that clears on its own, so that fault gets the origin `service` and the hint 503: it is a service
+	 * condition, not a defect.
 	 *
 	 * The runtime sets `overloaded: true` when a Durable Object is overloaded. It raises that error before
 	 * the request runs on the object, so the call applied nothing. `wrap` makes it a
-	 * `FokosThrottledError` with the code `overloaded`. A caller must wait before it sends the call again,
-	 * because a retry at once makes the overload worse.
+	 * `FokosThrottledError` with the code `overloaded`. The Cloudflare documentation says that a caller
+	 * must not retry an overloaded error, because a retry makes the overload worse.
 	 */
 	static wrap(e: unknown): FokosError {
 		if (FokosError.is(e)) {
@@ -243,14 +245,21 @@ export abstract class FokosError<T extends string = string, C extends string = s
 				} catch {}
 			}
 		}
+		const retryable = attributes.retryable === true;
 		if (attributes.overloaded === true) {
-			return new FokosThrottledError(THROTTLED_CODES.overloaded, { message: "Durable Object is overloaded", cause: e, attributes });
+			return new FokosThrottledError(THROTTLED_CODES.overloaded, {
+				message: "Durable Object is overloaded",
+				cause: e,
+				attributes,
+				retryable,
+			});
 		}
 		return new FokosInternalError(CORE_INTERNAL_CODES.foreign_error, {
 			message: "unexpected error occurred",
 			cause: e,
 			attributes,
-			...(attributes.retryable === true ? { origin: "service", httpStatusHint: 503 } : {}),
+			retryable,
+			...(retryable ? { origin: "service", httpStatusHint: 503 } : {}),
 		});
 	}
 
@@ -447,7 +456,7 @@ function setOwn(target: object, key: string | number, value: unknown): void {
  * `overloaded`. It reads the markers on a raw runtime error, and in `attributes` after `wrap` moved them.
  *
  * Each helper that reads a runtime marker checks `FokosError.is(e)` first: the own field `retryable` of
- * a FokosError is not the runtime marker.
+ * a FokosError is not always the runtime marker. A code of the library sets it with no runtime marker.
  */
 export function isRuntimeRetryableError(e: unknown): boolean {
 	const markers = (FokosError.is(e) ? e.attributes : e) as { retryable?: unknown; overloaded?: unknown } | null | undefined;
@@ -616,7 +625,8 @@ export const TRANSACTION_PENDING_CODES = defineCodes("FokosTransactionPendingErr
 	transaction_commit_pending: "3wbgez",
 });
 
-export const THROTTLED_CODES = defineCodes("FokosThrottledError", "service", 429, { overloaded: "sn8jn4" }, { retryable: true });
+/** `FokosError.wrap` raises `overloaded`, with the field `retryable` that the runtime error has. */
+export const THROTTLED_CODES = defineCodes("FokosThrottledError", "service", 429, { overloaded: "sn8jn4" });
 
 export const UNAVAILABLE_CODES = defineCodes(
 	"FokosUnavailableError",

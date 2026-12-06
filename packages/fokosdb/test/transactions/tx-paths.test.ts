@@ -205,7 +205,7 @@ describe("transactions - single-partition fast path", () => {
 		expect(await calls()).toMatchObject({ txReadForTransaction: 0 });
 	});
 
-	it("marks a transient runtime fault of a read as retryable, because a read applies nothing", async () => {
+	it("copies the runtime marker retryable of a transient fault of a read", async () => {
 		const db = sharedDb;
 		const keys = keysInOnePartition(db, 2, "fast-transient");
 		await controlledPartition(db, keys[0]).testTxResponse("txReadSnapshot", {

@@ -639,24 +639,14 @@ function decodeFoundItem(
 	}
 }
 
-/**
- * Runs the body of a public method, and raises any error from it as a FokosError.
- *
- * A `read` applies nothing, so after a transient runtime fault (`foreign_error` with the runtime marker
- * `retryable` and not `overloaded`) the same call is safe and can succeed: the error gets `retryable: true`.
- * For a write, the fault can come after the write applied, so the error keeps `retryable: false`.
- */
-async function withFokosErrors<T>(fn: () => Promise<T>, read = false): Promise<T> {
+/** Runs the body of a public method, and raises any error from it as a FokosError. */
+async function withFokosErrors<T>(fn: () => Promise<T>): Promise<T> {
 	try {
 		return await fn();
 	} catch (e) {
 		// A partition attaches its routing to its error, and the public error names that partition. A
 		// method that has more answers gave the error its `meta` and dropped the routing already.
-		const err = withMetaSoFar(e, NO_META);
-		if (read && FokosError.isCode(err, CORE_INTERNAL_CODES.foreign_error) && isRuntimeRetryableError(err)) {
-			Object.assign(err, { retryable: true });
-		}
-		throw err;
+		throw withMetaSoFar(e, NO_META);
 	}
 }
 
@@ -960,9 +950,9 @@ export class FokosDB implements FokosDBAPI {
 		validateGsiIndexName(indexName);
 		return {
 			queryItems: (async (opts: QueryItemsOptions) =>
-				await withFokosErrors(async () => await this.#queryItems(opts, this.#gsiClient(indexName)), true)) as FokosGsi["queryItems"],
+				await withFokosErrors(async () => await this.#queryItems(opts, this.#gsiClient(indexName)))) as FokosGsi["queryItems"],
 			scanItems: (async (opts: GsiScanItemsOptions) =>
-				await withFokosErrors(async () => await this.#scanItems(opts, this.#gsiClient(indexName)), true)) as FokosGsi["scanItems"],
+				await withFokosErrors(async () => await this.#scanItems(opts, this.#gsiClient(indexName)))) as FokosGsi["scanItems"],
 		};
 	}
 
@@ -998,7 +988,7 @@ export class FokosDB implements FokosDBAPI {
 	async getItem<T = never>(opts: GetItemOptions & { projection?: undefined }): Promise<GetItemResult<T>>;
 	async getItem<T = never>(opts: GetItemOptions): Promise<GetItemResult<T> | GetItemProjectedResult<T>>;
 	async getItem<T = never>(opts: GetItemOptions): Promise<GetItemResult<T> | GetItemProjectedResult<T>> {
-		return (await withFokosErrors(async () => await this.#getItem(opts), true)) as GetItemResult<T> | GetItemProjectedResult<T>;
+		return (await withFokosErrors(async () => await this.#getItem(opts))) as GetItemResult<T> | GetItemProjectedResult<T>;
 	}
 
 	async deleteItem<T = never>(opts: DeleteItemOptions): Promise<DeleteItemResult<T>> {
@@ -1015,21 +1005,21 @@ export class FokosDB implements FokosDBAPI {
 	async transactGetItems<Ts extends readonly unknown[] = never[]>(
 		opts: NoInfer<TransactGetItemsOptions<Ts>>,
 	): Promise<TransactGetItemsResult<Ts>> {
-		return (await withFokosErrors(async () => await this.#transactGetItems(opts), true)) as TransactGetItemsResult<Ts>;
+		return (await withFokosErrors(async () => await this.#transactGetItems(opts))) as TransactGetItemsResult<Ts>;
 	}
 
 	async queryItems<T = never>(opts: QueryItemsProjectedOptions): Promise<QueryItemsProjectedResult<T>>;
 	async queryItems<T = never>(opts: QueryItemsOptions & { projection?: undefined }): Promise<QueryItemsResult<T>>;
 	async queryItems<T = never>(opts: QueryItemsOptions): Promise<QueryItemsResult<T> | QueryItemsProjectedResult<T>>;
 	async queryItems<T = never>(opts: QueryItemsOptions): Promise<QueryItemsResult<T> | QueryItemsProjectedResult<T>> {
-		return (await withFokosErrors(async () => await this.#queryItems(opts), true)) as QueryItemsResult<T> | QueryItemsProjectedResult<T>;
+		return (await withFokosErrors(async () => await this.#queryItems(opts))) as QueryItemsResult<T> | QueryItemsProjectedResult<T>;
 	}
 
 	async scanItems<T = never>(opts: ScanItemsProjectedOptions): Promise<QueryItemsProjectedResult<T>>;
 	async scanItems<T = never>(opts: ScanItemsOptions & { projection?: undefined }): Promise<ScanItemsResult<T>>;
 	async scanItems<T = never>(opts: ScanItemsOptions): Promise<ScanItemsResult<T> | QueryItemsProjectedResult<T>>;
 	async scanItems<T = never>(opts: ScanItemsOptions): Promise<ScanItemsResult<T> | QueryItemsProjectedResult<T>> {
-		return (await withFokosErrors(async () => await this.#scanItems(opts), true)) as ScanItemsResult<T> | QueryItemsProjectedResult<T>;
+		return (await withFokosErrors(async () => await this.#scanItems(opts))) as ScanItemsResult<T> | QueryItemsProjectedResult<T>;
 	}
 
 	/**
@@ -1041,7 +1031,7 @@ export class FokosDB implements FokosDBAPI {
 	 * caller's own statement about what each item holds.
 	 */
 	async batchGetItems<Ts extends readonly unknown[] = never[]>(opts: NoInfer<BatchGetItemsOptions<Ts>>): Promise<BatchGetItemsResult<Ts>> {
-		return (await withFokosErrors(async () => await this.#batchGetItems(opts), true)) as BatchGetItemsResult<Ts>;
+		return (await withFokosErrors(async () => await this.#batchGetItems(opts))) as BatchGetItemsResult<Ts>;
 	}
 
 	/**
