@@ -22,7 +22,13 @@ import {
 	type FokosErrorWire,
 } from "./errors.js";
 import { FOKOS_LIBRARY_CODE_TABLES, isFokosAnyError, type FokosAnyError } from "./errors-operations.js";
-import { FOKOS_SHARDING_CODE_TABLES, SHARDING_INTERNAL_CODES, SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
+import {
+	FOKOS_SHARDING_CODE_TABLES,
+	SHARDING_INTERNAL_CODES,
+	SHARDING_UNAVAILABLE_CODES,
+	isFokosShardingError,
+	type FokosShardingError,
+} from "../sharding/errors.js";
 
 /** Every code of the library, the sharding and the operation tables included, so the uniqueness checks cover them all. */
 const ALL_DEFS: FokosCodeDef[] = FOKOS_LIBRARY_CODE_TABLES.flatMap((table) => Object.values(table));
@@ -238,6 +244,27 @@ describe("isFokosAnyError", () => {
 			}
 			default:
 				throw new Error("unreachable");
+		}
+	});
+});
+
+describe("isFokosShardingError", () => {
+	it("holds for every code of the sharding tables, and for a code of a sharding category that this version does not know", () => {
+		for (const def of FOKOS_SHARDING_CODE_TABLES.flatMap((table) => Object.values(table))) {
+			expect(isFokosShardingError(errorOf(def)), def.code).toBe(true);
+		}
+		const [laterDef] = Object.values(defineCodes("FokosUnavailableError", "service", 503, { later_code: "zzzzzz" }));
+		const later = errorOf(laterDef);
+		for (const e of [later, FokosError.fromWire(FokosError.toWire(later)), Object.assign({}, later)]) {
+			expect(isFokosShardingError(e)).toBe(true);
+		}
+		const typed: FokosShardingError = new FokosUnavailableError(laterDef, { message: "a later code" });
+		expect(typed.code).toBe("later_code");
+	});
+
+	it("does not hold for a category that the sharding layer does not raise", () => {
+		for (const e of [errorOf(CONFLICT_CODES.read_conflict), new Error("partition_migrating"), { code: "partition_migrating" }, undefined]) {
+			expect(isFokosShardingError(e)).toBe(false);
 		}
 	});
 });

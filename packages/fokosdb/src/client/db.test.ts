@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
-import { FokosDB, isFokosDBError } from "./db.js";
+import { FokosDB } from "./db.js";
+import { isFokosDBError } from "../shared/errors-operations.js";
 import { FokosDBStd } from "./fokos-std.js";
 import invariant from "../shared/invariant.js";
 import { FokosDBTransactionCoordinatorDO } from "../server/do-transaction-coordinator.js";

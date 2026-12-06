@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { isFokosDBError, type FokosDB } from "../../src/client/db.js";
+import type { FokosDB } from "../../src/client/db.js";
+import { isFokosDBError } from "../../src/shared/errors-operations.js";
 import { FokosTransactionCancelledError } from "../../src/shared/errors-operations.js";
 import { FokosError, TRANSACTION_PENDING_CODES } from "../../src/shared/errors.js";
 import type { ConditionExpression } from "../../src/shared/types.js";

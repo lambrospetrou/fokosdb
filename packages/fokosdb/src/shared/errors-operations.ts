@@ -25,13 +25,19 @@ import {
 	UNAVAILABLE_CODES,
 	UNPROCESSABLE_CODES,
 	VALIDATION_CODES,
+	defineCategoryGuard,
 	defineCodes,
 	defineErrorGuard,
 	type FokosCodeDef,
 	type FokosCodesOf,
 	type FokosErrorOptions,
 } from "./errors.js";
-import { FOKOS_SHARDING_CODE_TABLES, type FokosShardingError } from "../sharding/errors.js";
+import {
+	FOKOS_SHARDING_CODE_TABLES,
+	SHARDING_UNAVAILABLE_CODES,
+	SHARDING_VALIDATION_CODES,
+	type FokosShardingAnyError,
+} from "../sharding/errors.js";
 import type { ExpressionError, ExpressionErrorCode } from "./expression/errors.js";
 import type { ConditionFailedReason, TransactWriteOperationResult } from "./transaction-api-types.js";
 import type { AnsweredPartitionMeta, FokosMeta } from "./types.js";
@@ -112,7 +118,65 @@ export class FokosTransactionCancelledError<C extends string = string> extends F
 	}
 }
 
-/** Every error the library raises. `_tag` and `code` are literals here, so a switch narrows and stays exhaustive. */
+/**
+ * The error that every FokosDB method raises. The category (`_tag`) tells the action of the caller, and
+ * the set of categories is closed. The code is open: a new code is not a breaking change. Narrow a known
+ * code with `FokosError.isCode` and a definition of `FOKOS_DB_CODES`.
+ *
+ * `meta` names the partitions that answered the request before the error, and the partition that raised
+ * it. It is absent when nothing answered: a validation error before any I/O, or a failure of the RPC
+ * from the Worker to the first partition.
+ */
+export type FokosDBError = (
+	| FokosValidationError<string>
+	| FokosUnprocessableError<string>
+	| FokosConditionCheckError<string>
+	| FokosConflictError<string>
+	| FokosTransactionCancelledError<string>
+	| FokosTransactionPendingError<string>
+	| FokosUnavailableError<string>
+	| FokosThrottledError<string>
+	| FokosInternalError<string>
+) & { readonly meta?: FokosMeta };
+
+/** True for an error of a category of `FokosDBError`, after any number of hops. It does not read the code. */
+export const isFokosDBError = defineCategoryGuard<FokosDBError>(
+	FokosValidationError,
+	FokosUnprocessableError,
+	FokosConditionCheckError,
+	FokosConflictError,
+	FokosTransactionCancelledError,
+	FokosTransactionPendingError,
+	FokosUnavailableError,
+	FokosThrottledError,
+	FokosInternalError,
+);
+
+/**
+ * The codes that a caller of FokosDB can act on, with the sharding codes that a FokosDB method raises to
+ * its caller. Each entry is the definition object of its source table. The internal codes are not here:
+ * a caller reports them all in the same way.
+ */
+export const FOKOS_DB_CODES = {
+	...VALIDATION_CODES,
+	...EXPRESSION_CODES,
+	...UNPROCESSABLE_CODES,
+	...CONDITION_CHECK_CODES,
+	...CONFLICT_CODES,
+	...TRANSACTION_CANCELLED_CODES,
+	...TRANSACTION_PENDING_CODES,
+	...UNAVAILABLE_CODES,
+	...THROTTLED_CODES,
+	key_not_well_formed_utf16: SHARDING_VALIDATION_CODES.key_not_well_formed_utf16,
+	key_encode_empty: SHARDING_VALIDATION_CODES.key_encode_empty,
+	partition_context_options_invalid: SHARDING_VALIDATION_CODES.partition_context_options_invalid,
+	partition_migrating: SHARDING_UNAVAILABLE_CODES.partition_migrating,
+} as const;
+
+/**
+ * Every error the library raises, with each code that this version knows. `_tag` and `code` are
+ * literals here, so a switch narrows and stays exhaustive. For the server code and the tests.
+ */
 export type FokosAnyError =
 	| FokosValidationError<FokosCodesOf<typeof VALIDATION_CODES>>
 	| (FokosValidationError<FokosCodesOf<typeof EXPRESSION_CODES>> & {
@@ -130,7 +194,7 @@ export type FokosAnyError =
 	| FokosThrottledError<FokosCodesOf<typeof THROTTLED_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof INTERNAL_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof CORE_INTERNAL_CODES>>
-	| FokosShardingError;
+	| FokosShardingAnyError;
 
 export type FokosErrorCode = FokosAnyError["code"];
 

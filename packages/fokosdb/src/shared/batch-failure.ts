@@ -56,7 +56,7 @@ export function classifyBatchFailure(error: unknown, opts: { write: boolean; loc
 		return { outcome: "rejected", code: err.code, error_id: err.error_id };
 	}
 	const err = FokosError.wrap(error);
-	const code = err.code as BatchUnprocessedCode;
+	const code = err.code;
 	if (FokosValidationError.is(err) || FokosUnprocessableError.is(err)) {
 		return { outcome: "rejected", code, error_id: err.error_id };
 	}

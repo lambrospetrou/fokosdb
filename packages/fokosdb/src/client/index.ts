@@ -8,8 +8,8 @@
  * the modules it names. Nothing here imports a Durable Object class as a value, which keeps the
  * server implementation out of this bundle.
  */
-export { FokosDB, isFokosDBError } from "./db.js";
-export type { FokosDBError, FokosDBOptions, FokosDBResolvedOptions, FokosDBRetryOptions } from "./db.js";
+export { FokosDB } from "./db.js";
+export type { FokosDBOptions, FokosDBResolvedOptions, FokosDBRetryOptions } from "./db.js";
 export { FokosDBStd } from "./fokos-std.js";
 export { systemPlatform } from "../shared/platform.js";
 export type { FokosPlatform, FokosTimer } from "../shared/platform.js";
@@ -142,5 +142,5 @@ export {
 	FokosInternalError,
 } from "../shared/errors.js";
 export type { FokosErrorOrigin, FokosErrorWire } from "../shared/errors.js";
-export { FokosConditionCheckError, FokosTransactionCancelledError, isFokosAnyError } from "../shared/errors-operations.js";
-export type { FokosAnyError, FokosErrorCode } from "../shared/errors-operations.js";
+export { FOKOS_DB_CODES, FokosConditionCheckError, FokosTransactionCancelledError, isFokosDBError } from "../shared/errors-operations.js";
+export type { FokosDBError } from "../shared/errors-operations.js";

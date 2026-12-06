@@ -4,7 +4,6 @@
  * this module and is never imported back.
  */
 import type { ItemBatcher } from "./batch-api-types.js";
-import type { FokosErrorCode } from "./errors-operations.js";
 import type { ConditionExpression, ProjectionExpression, UpdateExpression } from "./expression/types.js";
 import type {
 	ConditionCheckImage,
@@ -79,9 +78,6 @@ export type PremiseRejectionCode =
 	| "update_ttl_invalid"
 	| "item_too_large";
 
-/** The codes of the errors that stop the partition of an operation from running it. A `failed` result carries one. */
-export type ExecutionFailureCode = Exclude<FokosErrorCode, PremiseRejectionCode>;
-
 export type RejectionReason = RejectionReasonOf<ConditionCheckImage>;
 
 /** The reason `putItem` and `deleteItem` carry when their condition fails. */
@@ -119,7 +115,7 @@ export type TransactWriteOperationResult =
 			partitionIndex?: number;
 			itemOmitted?: "response_too_large";
 	  }
-	| { outcome: "failed"; code: ExecutionFailureCode; error_id: string; partitionIndex?: number };
+	| { outcome: "failed"; code: string; error_id: string; partitionIndex?: number };
 
 // ─── transactWriteItems ───────────────────────────────────────────────────────
 

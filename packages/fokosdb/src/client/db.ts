@@ -82,9 +82,7 @@ import type {
 } from "../shared/batch-api-types.js";
 import { classifyBatchFailure, isRpcTooLarge, type BatchFailureOutcome } from "../shared/batch-failure.js";
 import { fitBatchResponse } from "../shared/batch-response.js";
-import type { FokosErrorCode } from "../shared/errors-operations.js";
 import type {
-	ExecutionFailureCode,
 	FokosDBAPI,
 	RejectionReason,
 	TransactGetItemKey,
@@ -150,9 +148,7 @@ import {
 	FokosConditionCheckError,
 	FokosTransactionCancelledError,
 	TRANSACTION_CANCELLED_CODES,
-	isFokosAnyError,
 	withExpressionErrors,
-	type FokosAnyError,
 } from "../shared/errors-operations.js";
 import invariant from "../shared/invariant.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
@@ -338,18 +334,6 @@ function decodeRejectionReason(reason: RejectionReasonEncoded): RejectionReason 
 		};
 	}
 	return reason as RejectionReason;
-}
-
-/**
- * The error that every FokosDB method raises. `meta` names the partitions that answered the request
- * before the error, and the partition that raised it. It is absent when nothing answered: a validation
- * error before any I/O, or a failure of the RPC from the Worker to the first partition.
- */
-export type FokosDBError = FokosAnyError & { readonly meta?: FokosMeta };
-
-/** True for an error that a FokosDB method raises, after any number of hops. */
-export function isFokosDBError(e: unknown): e is FokosDBError {
-	return isFokosAnyError(e);
 }
 
 /**
@@ -650,7 +634,7 @@ function decodeFoundItem(
 		return { outcome: "ok", partitionIndex, item: { ...keys, ...item, ...decodeItemData(item.kind, item.data) } };
 	} catch (e) {
 		const err = FokosError.wrap(e);
-		return { outcome: "unprocessed", code: err.code as FokosErrorCode, error_id: err.error_id, partitionIndex };
+		return { outcome: "unprocessed", code: err.code, error_id: err.error_id, partitionIndex };
 	}
 }
 
@@ -1303,7 +1287,7 @@ export class FokosDB implements FokosDBAPI {
 					transactionId,
 					results: items.map(() => ({
 						outcome: "failed",
-						code: routed.code as ExecutionFailureCode,
+						code: routed.code,
 						error_id: routed.error_id,
 						partitionIndex: 0,
 					})),
@@ -1882,7 +1866,6 @@ export class FokosDB implements FokosDBAPI {
 						? {
 								outcome: "rejected",
 								...f.fields,
-								code: f.fields.code as FokosErrorCode,
 								error_id: f.fields.error_id ?? defectErrorId("a rejected read has no error_id", { opIndex }),
 							}
 						: { outcome: "unprocessed", ...f.fields };
@@ -1952,7 +1935,7 @@ export class FokosDB implements FokosDBAPI {
 			},
 			failure: (opIndex, f, entry) => {
 				const error_id = f.fields.error_id ?? defectErrorId("a failed write has no error_id", { opIndex });
-				results[opIndex] = { outcome: f.outcome, ...f.fields, code: f.fields.code as FokosErrorCode, error_id };
+				results[opIndex] = { outcome: f.outcome, ...f.fields, error_id };
 				if (entry?.reason) {
 					conditionFailures.push({ opIndex, reason: entry.reason, itemOmitted: entry.itemOmitted });
 				}

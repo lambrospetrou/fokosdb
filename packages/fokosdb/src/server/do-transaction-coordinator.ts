@@ -31,7 +31,6 @@ import { FokosShardingClient, dropCallCost, type FokosRetryPolicy } from "../sha
 import type { PartitionOps } from "./do-partition.js";
 import { DATA_KINDS, type DataKind } from "../shared/types.js";
 import { answerMeta, PartitionMetaJoin } from "../shared/partition-meta.js";
-import type { ExecutionFailureCode } from "../shared/transaction-api-types.js";
 import {
 	COORDINATOR_REF_VERSION,
 	type CoordinatorOperationResultEncoded,
@@ -1433,7 +1432,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 					answered = owned.map((item) => ({
 						outcome: "failed",
 						opIndex: item.op_index,
-						code: failure.code as ExecutionFailureCode,
+						code: failure.code,
 						error_id: failure.error_id,
 					}));
 				}

@@ -78,6 +78,15 @@ export function defineErrorGuard<U extends FokosError>(...tables: ReadonlyArray<
 	return (e: unknown): e is U => FokosError.is(e) && tagOfCode.get(e.code) === e._tag;
 }
 
+/**
+ * Makes the guard for one union of categories. It holds for a FokosError of one of the categories, and
+ * it does not read the code, so it also holds for a code that this version does not know.
+ */
+export function defineCategoryGuard<U extends FokosError>(...categories: ReadonlyArray<{ readonly tag: string }>): (e: unknown) => e is U {
+	const tags = new Set(categories.map((category) => category.tag));
+	return (e: unknown): e is U => FokosError.is(e) && tags.has(e._tag);
+}
+
 /** The options of an error. The code is the first argument of the constructor. */
 export type FokosErrorOptions = {
 	/** A fixed phrase. The constructor puts `fokos/<code>: ` in front of it. The dynamic detail goes in `attributes`. */

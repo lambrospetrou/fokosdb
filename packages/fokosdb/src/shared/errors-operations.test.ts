@@ -1,15 +1,19 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { FokosError, FOKOS_ERROR_CATEGORIES } from "./errors.js";
+import { FOKOS_CODE_TABLES, FOKOS_ERROR_CATEGORIES, FokosError, FokosValidationError, defineCodes } from "./errors.js";
 import {
 	CONDITION_CHECK_CODES,
+	FOKOS_DB_CODES,
 	FOKOS_LIBRARY_CODE_TABLES,
 	FokosConditionCheckError,
 	FokosTransactionCancelledError,
 	TRANSACTION_CANCELLED_CODES,
 	isFokosAnyError,
+	isFokosDBError,
+	type FokosDBError,
 } from "./errors-operations.js";
+import { SHARDING_UNAVAILABLE_CODES, SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
 import type { ConditionCheckImage } from "./types.js";
-import type { ExecutionFailureCode, RejectionReason, TransactWriteOperationResult } from "./transaction-api-types.js";
+import type { RejectionReason, TransactWriteOperationResult } from "./transaction-api-types.js";
 
 const DEFS = FOKOS_LIBRARY_CODE_TABLES.flatMap((table) => Object.values(table));
 
@@ -125,7 +129,7 @@ describe("TransactWriteOperationResult", () => {
 				expectTypeOf(r.reason.conflictingTransactionId).toEqualTypeOf<string>();
 			}
 			if (r.outcome === "failed") {
-				expectTypeOf(r.code).toEqualTypeOf<ExecutionFailureCode>();
+				expectTypeOf(r.code).toEqualTypeOf<string>();
 				expectTypeOf(r.error_id).toEqualTypeOf<string>();
 				// @ts-expect-error a failed entry holds no keys
 				void r.hashKey;
@@ -133,5 +137,102 @@ describe("TransactWriteOperationResult", () => {
 		};
 		read(conditionFailed);
 		read(migrating);
+	});
+});
+
+describe("FokosDBError", () => {
+	// A code that a later version adds, in a category that this version knows.
+	const LATER_CODES = defineCodes("FokosValidationError", "caller", 400, { later_code: "zzzzzz" });
+	const later = new FokosValidationError(LATER_CODES.later_code, { message: "a later code" });
+
+	it("is the type of an error with a code that this version does not know, and a switch on _tag is exhaustive", () => {
+		const e: FokosDBError = later;
+		const action = (err: FokosDBError): string => {
+			switch (err._tag) {
+				case "FokosValidationError":
+				case "FokosUnprocessableError":
+				case "FokosConditionCheckError":
+					return "fix";
+				case "FokosConflictError":
+				case "FokosUnavailableError":
+				case "FokosThrottledError":
+					return "retry";
+				case "FokosTransactionCancelledError":
+				case "FokosTransactionPendingError":
+					return "read";
+				case "FokosInternalError":
+					return "report";
+				default: {
+					const unknownCategory: never = err;
+					return unknownCategory;
+				}
+			}
+		};
+		expect(action(e)).toBe("fix");
+	});
+
+	it("narrows a known code with a definition of FOKOS_DB_CODES", () => {
+		const e: FokosDBError = new FokosValidationError(FOKOS_DB_CODES.hash_key_empty, { message: "hash key is empty" });
+		if (!FokosError.isCode(e, FOKOS_DB_CODES.hash_key_empty)) {
+			throw new Error("unreachable");
+		}
+		expectTypeOf(e.code).toEqualTypeOf<"hash_key_empty">();
+		// @ts-expect-error FOKOS_DB_CODES has no misspelled code
+		void FOKOS_DB_CODES.hash_key_emtpy;
+		expect(FokosError.isCode(later, FOKOS_DB_CODES.hash_key_empty)).toBe(false);
+	});
+
+	it("is claimed by isFokosDBError for a code that this version does not know, also after a wire hop", () => {
+		for (const e of [later, FokosError.fromWire(FokosError.toWire(later)), Object.assign({}, later)]) {
+			expect(isFokosDBError(e)).toBe(true);
+			expect(isFokosAnyError(e)).toBe(false);
+		}
+	});
+
+	it("is not claimed by isFokosDBError for a category that this version does not know", () => {
+		class FokosOtherError<C extends string = string> extends FokosError<"FokosOtherError", C> {
+			static readonly tag = "FokosOtherError";
+		}
+		const [otherDef] = Object.values(defineCodes("FokosOtherError", "caller", 400, { hash_key_empty: "zzzzzy" }));
+		for (const e of [
+			new FokosOtherError(otherDef, { message: "other" }),
+			new Error("hash_key_empty"),
+			{ code: "hash_key_empty" },
+			undefined,
+		]) {
+			expect(isFokosDBError(e)).toBe(false);
+		}
+	});
+
+	it("is claimed by isFokosDBError for every code of the library", () => {
+		for (const def of DEFS) {
+			const Category = FOKOS_ERROR_CATEGORIES.get(def.tag);
+			if (Category) {
+				expect(isFokosDBError(new Category(def, { message: "a fixed phrase" })), def.code).toBe(true);
+			}
+		}
+	});
+});
+
+describe("FOKOS_DB_CODES", () => {
+	const fokosDBTables = [...FOKOS_CODE_TABLES, CONDITION_CHECK_CODES, TRANSACTION_CANCELLED_CODES];
+
+	it("holds each code of FokosDB that is not internal, as the definition object of its source table", () => {
+		const expected = fokosDBTables.flatMap((table) => Object.values(table)).filter((def) => def.origin !== "internal");
+		for (const def of expected) {
+			expect(FOKOS_DB_CODES[def.code as keyof typeof FOKOS_DB_CODES], def.code).toBe(def);
+		}
+		expect(Object.values(FOKOS_DB_CODES).every((def) => def.origin !== "internal")).toBe(true);
+		expect(Object.entries(FOKOS_DB_CODES).every(([code, def]) => def.code === code)).toBe(true);
+	});
+
+	it("holds the sharding codes that a FokosDB caller acts on, and no other sharding code", () => {
+		const sharding = Object.values(FOKOS_DB_CODES).filter((def) => !fokosDBTables.some((table) => Object.values(table).includes(def)));
+		expect(sharding).toEqual([
+			SHARDING_VALIDATION_CODES.key_not_well_formed_utf16,
+			SHARDING_VALIDATION_CODES.key_encode_empty,
+			SHARDING_VALIDATION_CODES.partition_context_options_invalid,
+			SHARDING_UNAVAILABLE_CODES.partition_migrating,
+		]);
 	});
 });

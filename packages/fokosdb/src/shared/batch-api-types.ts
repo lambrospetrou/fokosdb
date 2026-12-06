@@ -4,7 +4,6 @@
  * its own item. Nothing here describes the wire: the partition RPC types live with the item RPC types
  * in `server/do-partition.ts`.
  */
-import type { FokosErrorCode } from "./errors-operations.js";
 import type { ConditionExpression, ProjectionExpression } from "./expression/types.js";
 import type { JsonComposite } from "./json-types.js";
 import type { ConditionFailedReason } from "./transaction-api-types.js";
@@ -31,8 +30,11 @@ export type BatchGetItemsOptions<Ts extends readonly unknown[] = never[]> = {
 	maxResponseBytes?: number;
 };
 
-/** `code` is a FokosDB error code, or `response_too_large` when the item did not fit in `maxResponseBytes`. */
-export type BatchUnprocessedCode = FokosErrorCode | "response_too_large";
+/**
+ * `code` is the code of a FokosDB error, or `response_too_large` when the item did not fit in
+ * `maxResponseBytes`. The set of codes is open: narrow a known error code with `FOKOS_DB_CODES`.
+ */
+export type BatchUnprocessedCode = string;
 
 /**
  * The answer for one key of `batchGetItems`. `partitionIndex` is the index of the partition of the
@@ -47,7 +49,7 @@ export type BatchUnprocessedCode = FokosErrorCode | "response_too_large";
  */
 export type BatchGetItemResult<T = never> =
 	| { outcome: "ok"; partitionIndex: number; item?: ReadResultItem<T> }
-	| { outcome: "rejected"; code: FokosErrorCode; error_id: string; partitionIndex?: number; item?: never }
+	| { outcome: "rejected"; code: string; error_id: string; partitionIndex?: number; item?: never }
 	| { outcome: "unprocessed"; code: BatchUnprocessedCode; error_id?: string; partitionIndex?: number; item?: never };
 
 export type BatchGetItemsResult<Ts extends readonly unknown[] = never[]> = {
@@ -115,14 +117,14 @@ export type BatchWriteItemResult =
 	| { outcome: "ok"; operation: "delete"; deleted: boolean; partitionIndex: number }
 	| {
 			outcome: "rejected";
-			code: FokosErrorCode;
+			code: string;
 			error_id: string;
 			partitionIndex?: number;
 			reason?: ConditionFailedReason;
 			itemOmitted?: "response_too_large";
 	  }
-	| { outcome: "unprocessed"; code: FokosErrorCode; error_id: string; partitionIndex?: number }
-	| { outcome: "unknown"; code: FokosErrorCode; error_id: string; partitionIndex?: number };
+	| { outcome: "unprocessed"; code: string; error_id: string; partitionIndex?: number }
+	| { outcome: "unknown"; code: string; error_id: string; partitionIndex?: number };
 
 export type BatchWriteItemsResult = {
 	/** `results[i]` answers `items[i]` of the request. */

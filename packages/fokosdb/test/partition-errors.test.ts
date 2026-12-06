@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { FokosDB, isFokosDBError } from "../src/client/db.js";
+import { FokosDB } from "../src/client/db.js";
+import { isFokosDBError } from "../src/shared/errors-operations.js";
 import { testCoordinatorRef, testPartitionStub } from "./stub-helpers.js";
 import { openedRpc } from "./partition-do/helpers.js";
 import { FokosConflictError, FokosError, FokosInternalError, FokosUnprocessableError } from "../src/shared/errors.js";

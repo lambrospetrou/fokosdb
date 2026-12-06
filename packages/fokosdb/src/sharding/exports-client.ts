@@ -101,6 +101,7 @@ export {
 	SHARDING_ROUTING_CODES,
 	SHARDING_UNAVAILABLE_CODES,
 	SHARDING_VALIDATION_CODES,
+	isFokosShardingError,
 } from "./errors.js";
 export type { FokosShardingError } from "./errors.js";
 export {

@@ -10,6 +10,7 @@
  */
 import {
 	CORE_INTERNAL_CODES,
+	defineCategoryGuard,
 	defineCodes,
 	type FokosCodesOf,
 	FokosInternalError,
@@ -71,8 +72,26 @@ export const FOKOS_SHARDING_CODE_TABLES = [
 	SHARDING_INTERNAL_CODES,
 ] as const;
 
-/** Every error that the sharding runtime raises. */
+/**
+ * Every error that the sharding runtime raises, with an open code. A new code is not a breaking change.
+ * Narrow a known code with `FokosError.isCode` and a definition of the code tables.
+ */
 export type FokosShardingError =
+	| FokosValidationError<string>
+	| FokosUnavailableError<string>
+	| FokosThrottledError<string>
+	| FokosInternalError<string>;
+
+/** True for an error of a category of `FokosShardingError`, after any number of hops. */
+export const isFokosShardingError = defineCategoryGuard<FokosShardingError>(
+	FokosValidationError,
+	FokosUnavailableError,
+	FokosThrottledError,
+	FokosInternalError,
+);
+
+/** Every error that the sharding runtime raises, with each code that this version knows. For the server code and the tests. */
+export type FokosShardingAnyError =
 	| FokosValidationError<FokosCodesOf<typeof SHARDING_VALIDATION_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof CORE_INTERNAL_CODES>>
 	| FokosThrottledError<FokosCodesOf<typeof THROTTLED_CODES>>
