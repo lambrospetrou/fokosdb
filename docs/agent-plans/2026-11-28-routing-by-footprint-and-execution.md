@@ -1,10 +1,12 @@
 # RFC — Routing by footprint and execution in `FokosShardingRuntime`
 
-**State:** In-progress
+**State:** Implemented
 **Date:** 2026-11-28
 **Author:** Lambros
-**Status:** Milestones 1 to 5 are built (section 3). Milestone 6, the `graphGetItems` step, is not built. The
-extension of section 4.4 is planned, and nothing of it is built. This RFC gives the design that section 8 of
+**Status:** Milestones 1 to 5 are built (section 3). Milestone 6 moved to
+`docs/agent-plans/2026-11-27-graph-get-items.md`, section 4.2.11: a `fan_out` of interval spans comes with its first
+consumer. The `FokosExecutor` interface of section 4.2.5 is optional, and nothing of it is built. The extension of
+section 4.4 is planned, and nothing of it is built. This RFC gives the design that section 8 of
 `docs/agent-plans/2026-11-20-scan-items.md` asks for. It is a breaking change of the host API one time, by decision.
 After it, a new kind of dispatch must be an additive change (section 4.3).
 
@@ -253,7 +255,7 @@ each milestone, with their numbers.
 | 3   | The new descriptor (breaking)     | Built     |
 | 4   | The client (breaking)             | Built     |
 | 5   | Intervals across routingHashes    | Built     |
-| 6   | The first new consumer            | Not built |
+| 6   | The first new consumer            | Moved     |
 
 1. **The executor core.** Inside the runtime: one normalization of spans to storage intervals, one planner for
    points, one `#forwardVisit`, one read-through gate, and the compiled executors of section 4.2.5. The shapes still
@@ -274,6 +276,8 @@ each milestone, with their numbers.
    Durable Object: the client sends one call for each known hash partition, in place of one call for each owned
    slice.
 6. **The first new consumer.** The `graphGetItems` step, with gets and queries in one `fan_out`, proves the design.
+   This milestone moved to `docs/agent-plans/2026-11-27-graph-get-items.md`, section 4.2.11, because `fan_out` gets
+   interval spans only with a consumer.
 
 ### 3.1 What milestone 1 built
 
@@ -677,9 +681,10 @@ type FokosExecutionContext = {
 };
 ```
 
-The context is an internal interface, so it changes no host API and no wire. A second user checks its design best.
-The `continue` executor of the `graphGetItems` step (section 4.3.7) is that user, so the context comes with
-milestone 6.
+The context is an internal interface, so it changes no host API and no wire. It is optional: `EXECUTION_RULES` and
+the private executors already give each guarantee below. A second new executor checks its design best, for example
+the `continue` executor of section 4.3.7. The `graphGetItems` step does not need it: its local continuation runs in a
+synchronous handler with `ownerCheck` (`2026-11-27-graph-get-items.md`, section 4.2.12).
 
 What the contract gives:
 

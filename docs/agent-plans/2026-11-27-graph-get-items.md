@@ -10,10 +10,13 @@ References:
 
 - `docs/agent-plans/2026-10-17-batch-get-and-write-items.md`
 - `docs/agent-plans/2026-11-01-routing-hash.md`
+- `docs/agent-plans/2026-11-28-routing-by-footprint-and-execution.md`, sections 4.2.2, 4.2.4, and 4.2.5
 - `src/client/db.ts`: `#readTransaction`, `#readSnapshotFastPath`, `withMetaSoFar`
 - `src/server/do-partition.ts`: `apiBatchGetItems`, `txReadSnapshot`, `txReadForTransaction`
 - `src/sharding/runtime.ts`: `FokosShardingRuntime.ownerCheck`
-- `src/sharding/client.ts`: `FokosShardingClient.resolveAll`
+- `src/sharding/client.ts`: `FokosShardingClient.plan`, `FokosShardingClient.fanOut`, `itemSpan`
+- `src/sharding/storage-position.ts`: `sortKeysOf`
+- `src/shared/query/sort-key-interval.ts`: `sortKeyStorageInterval`
 - `src/shared/transaction-limits.ts`: `MAX_PAYLOAD_BYTES_PER_BATCH`
 - `src/shared/batch-api-types.ts`: `BatchGetItemResult`, `BatchUnprocessedCode`
 - `src/shared/types.ts`: `QueryItemsPage`
@@ -80,7 +83,7 @@ it can before the graph makes another hop.
    promotion, a range tree holds the hash key. Each range partition holds one contiguous sort-key interval. Thus the
    strongest locality is "same hash key", and then "same sort-key interval".
 2. **Different hash keys can share a leaf partition.** The topology cache of the client knows this.
-   `FokosShardingClient.resolveAll` already groups keys by the partition that it knows.
+   `FokosShardingClient.plan` already groups spans by the partition that it knows.
 3. **A local handler is synchronous.** All the reads of one handler call see one committed state of the partition.
    No other request runs between them.
 4. **A partition knows exactly which keys it owns.** `FokosShardingRuntime.ownerCheck` answers synchronously. It
@@ -92,7 +95,7 @@ it can before the graph makes another hop.
    billing cost.
 7. **Only a partition evaluates expressions.** Expressions travel as trees, and a partition compiles them to SQL. The
    Worker has no expression evaluator.
-8. **A read-only `group` operation can read through to its source during an import.** `apiBatchGetItems` uses
+8. **A read-only `fan_out` operation can read through to its source during an import.** `apiBatchGetItems` uses
    `whileMigrating: "read_source"`.
 
 ### 1.3 Glossary
@@ -154,13 +157,13 @@ it can before the graph makes another hop.
 
 ## 3. Milestones
 
-1. **The API and `apiGraphGetStep`, in waves (section 4.2.11).** The public types, the validation, and the acyclic
-   check. The graph module in `shared/`. The planner and the executor in the Worker. `apiGraphGetStep` runs mixed
-   gets, `forEach` elements, and queries in one RPC for each partition. The Worker runs each `transactGet` on the path
-   of `transactGetItems`. The partition compiles the derived values, `{ ref: "element" }`, `skipIf`, and
-   `skipElementIf` to SQL. The result has `stats`. A read that does not fit in the step answer is `unprocessed`
-   (section 4.2.15). A failure fails the whole graph (section 4.2.13). This milestone delivers the full API with one
-   `L_w` for each level.
+1. **The API and `apiGraphGetStep`, in waves (section 4.2.11).** The runtime change first: `fan_out` plans
+   `interval` spans inside one routingHash. Then the public types, the validation, and the acyclic check. The graph
+   module in `shared/`. The planner and the executor in the Worker. `apiGraphGetStep` runs mixed gets, `forEach`
+   elements, and queries in one RPC for each partition. The Worker runs each `transactGet` on the path of
+   `transactGetItems`. The partition compiles the derived values, `{ ref: "element" }`, `skipIf`, and `skipElementIf`
+   to SQL. The result has `stats`. A read that does not fit in the step answer is `unprocessed` (section 4.2.15). A
+   failure fails the whole graph (section 4.2.13). This milestone delivers the full API with one `L_w` for each level.
 2. **Local continuation (section 4.2.12).** The downstream graph in the step, `ownerCheck`, and the fixpoint. Eager
    scheduling in the Worker. `stats.localReads`. The `localContinuation` option and its property test. This milestone
    removes the `L_w` of each level inside one partition.
@@ -180,7 +183,7 @@ sort-key operand can be a literal, or a derived value: `{ from: "<operation>", p
 The graph is data, so it travels over RPC. The Worker plans it:
 
 1. The Worker validates the graph and finds the dependencies.
-2. The Worker finds the ready set, and groups the reads by partition with `resolveAll`.
+2. The Worker finds the ready set, and groups the reads by partition with `FokosShardingClient.plan`.
 3. The Worker sends one step RPC to each partition. Each step carries the reads, and the expressions of their direct
    dependents.
 4. The partition runs the reads in one synchronous handler call. In the same SQL statement, it computes the derived
@@ -552,13 +555,17 @@ its dependents run.
 
 - The partition reads a query in the same synchronous handler call as the other reads of the step. Every operation
   of a step is local and synchronous in its partition.
-- A query routes by its hash key. When the hash key is promoted, the step item reaches the partition that holds the
-  route override (the partition or an ancestor). That partition first finishes all its local reads of the step in
-  its synchronous handler call. Then it dispatches the query as an ordinary `apiQueryItems` range request, which walks
-  the range tree for the sort-key interval. It adds the result to its part of the step answer. No partition reads
-  keys that it does not own.
+- A query is one `interval` span: `sortKeyStorageInterval(routingHash, hashKey, interval)`, with the sort-key
+  interval of the query (section 4.2.11). The runtime plans it as it plans every span of the step. When the hash key
+  is not promoted, the hash owner of the key reads the query. When the hash key is promoted, the runtime plans the
+  range tree of the key, and sends one sub-request to each range partition that the interval touches. No partition
+  sends a second request of its own, and no partition reads keys that it does not own.
+- Each range partition reads up to `limit` items of its part of the interval. The `merge` of the step puts the parts
+  of one query in the order of the query, and cuts them at `limit`. The range partitions read in parallel, so a query
+  across `n` range partitions reads at most `n × limit` items to return `limit`.
 - When the items of a query do not fit in the step answer, the query is `unprocessed` with `response_too_large`
-  (section 4.2.15). A query never returns a part of its items.
+  (section 4.2.15). When one part of a query is `unprocessed`, the `merge` marks the whole query `unprocessed`. A
+  query never returns a part of its items.
 
 #### 4.2.8 `transactGet`
 
@@ -634,32 +641,57 @@ await db.graphGetItems({
 The graph logic is one pure, synchronous module in `shared/`. It does the validation, the dependencies, the ready
 set, and the binding of derived values. It does no I/O.
 
-- The Worker uses the module with `resolveAll`.
+- The Worker uses the module with `FokosShardingClient.plan` and `fanOut`.
 - From milestone 2, the partition uses the module with `ownerCheck`.
 
 #### 4.2.11 Milestone 1: `apiGraphGetStep` and waves
 
-`apiGraphGetStep` is a new `group` operation in `PartitionOps`:
+`apiGraphGetStep` is a new `fan_out` operation in `PartitionOps`:
 
 | Field | Value |
 | --- | --- |
-| `shape` | `"group"` |
+| `footprint` | one span for each read of the step, in the order of the reads |
+| `execution.kind` | `"fan_out"` |
+| `execution.failurePolicy` | `"fail_fast"` |
 | `readOnly` | `true` |
 | `whileMigrating` | `"read_source"` |
 | `admissionTag` | `"read"` |
-| `failurePolicy` | `"fail_fast"` |
 
-The items of a step are its reads. A query routes by its hash key. When the hash key is promoted, the partition that
-holds the route override dispatches the query as an `apiQueryItems` range request after its local reads (section
-4.2.7).
+**The spans.** A get and a `forEach` element are an `item` span: `itemSpan(key)`. A query is an `interval` span of
+its hash key: `sortKeyStorageInterval(routingHash, hashKey, interval)`, as `queryItems` makes it. One owner gets one
+sub-request with all its spans, gets and queries together. `split` reads the reads of a sub-request by their
+footprint indexes. For a query, `split` reads the sort-key bounds of the clipped interval with `sortKeysOf`. `merge`
+joins the parts of the step answer, and joins the parts of one query as section 4.2.7 gives.
+
+**The runtime change.** This milestone starts with it. Before it, `fan_out` plans the point span kinds only
+(`EXECUTION_RULES` in `sharding/runtime.ts`). The change:
+
+1. `EXECUTION_RULES` gives `fan_out` the `interval` span kind. `#spansOf` refuses an interval across routingHashes in
+   a `fan_out` with `sharding_operation_invalid`. A query is always inside one hash key, so the step never sends one.
+   The plan limit of the routing RFC (section 4.2.4) applies only to an interval across routingHashes, so it gets no
+   code in this change.
+2. The plan of a `fan_out` plans an interval span with the interval planner (`#planInterval`), and the point spans as
+   before. The visits of one target merge into one sub-request (G6 of the routing RFC).
+3. In a sub-request, an interval span has the interval of its visit, clipped to the scope of the target.
+4. A read-through plans each interval span inside the caller slice. A promoted routingHash of a `hash_child` caller
+   slice goes to its range tree, as for a point span.
+5. The miss ladder and the learning work on the visit, so they need no change.
+
+Tests of the runtime change:
+
+- A step with gets and queries of one hash key gets one sub-request on the hash owner.
+- A query of a promoted hash key reaches each range partition that its interval touches, and the merged answer holds
+  the items of the query in order, cut at `limit`.
+- A query of a promoted hash key during an import of its hash partition reads through, and gives the same answer.
+- A `fan_out` with an interval across routingHashes fails with `sharding_operation_invalid`.
 
 The Worker runs the graph in waves:
 
 1. The Worker finds the ready set. The first wave holds each operation with literal values, also when the operation
    is on a later level.
-2. The Worker groups all the ready reads by the partition that `resolveAll` gives. Each partition gets one step with
-   all its ready reads of the wave: gets, `forEach` elements, and queries. Each ready `transactGet` runs on its own
-   path in parallel (section 4.2.8).
+2. The Worker sends the ready reads with `FokosShardingClient.fanOut`: one span for each read, and one step for each
+   entry of `plan(spans)`. Each partition gets one step with all its ready reads of the wave: gets, `forEach`
+   elements, and queries. Each ready `transactGet` runs on its own path in parallel (section 4.2.8).
 3. Each step carries the derived values and the `skipIf` conditions of the direct dependents of its reads. The
    partition computes them in SQL and returns them with its results. The partition does not run a dependent, also
    when it owns the key.
@@ -798,7 +830,7 @@ examples. TODO: measure both.
 | The Worker evaluates no expression. | The partition of `from` computes each derived value (section 4.2.2). |
 | A partition continues only the reads that it owns. | `ownerCheck`, for the keys of its own shard group only. |
 | A partition continues during an import only with keys that it owns. | `read_source` runs the step on the source, and `ownerCheck` decides there. |
-| A wave sends at most one step to each partition. | The Worker groups the ready set of the wave with `resolveAll`. |
+| A wave sends at most one step to each partition. | The Worker groups the ready set of the wave with `FokosShardingClient.plan`. |
 | One step answer stays under the RPC limit. | A read that does not fit is `unprocessed` (section 4.2.15). |
 | A query in a result is complete. | A query that does not fit is `unprocessed` as a whole (section 4.2.7). |
 | The graph is read-only. | `apiGraphGetStep` is `readOnly: true` with the `read` admission tag. |
