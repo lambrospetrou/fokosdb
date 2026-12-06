@@ -69,11 +69,11 @@ In scope:
 - Per-table namespace selection must keep working: `ns`, `nsTx`, `nsMat`, and `nsAdmin` can differ per table today.
 - The jurisdiction of the table must keep working. `namespaceFingerprint` computes the ID on the namespace after
   `jurisdiction()`, and resolution must do the same.
-- The change is breaking: new code does not read the old binding names. A stored record of the old shape is
-  overwritten by the first request that carries the new shape, under the normal `policyVersion` rules.
+- The change is breaking. New code does not read the old binding names, so a deployment must delete the existing
+  namespaces before it deploys the new code.
 - A partition whose storage is cloned into a different namespace, for backup and restore, must converge on the
   fingerprints of the new namespace through the normal policy-overwrite path. Its own namespace must need nothing
-  stored at all.
+  stored at all. Milestone M4 covers it.
 - The client must not import a Durable Object class as a runtime value. The client bundle budget must hold.
 - Resolution must not scan `env` or `ctx.exports` on every request. Each isolate resolves each fingerprint once.
 - The push target binding of `FokosDBMaterializationDO` must resolve through `env` and `ctx.exports` too. It has no
@@ -90,16 +90,24 @@ Out of scope:
 ## 3. Milestones
 
 - **M1 — Namespace fingerprints in the policy.** `FokosDBPolicy` carries `nsFp`, `nsTxFp`, `nsMatFp`, and `nsAdminFp`
-  in place of the binding names. `src/shared/do-stubs.ts` resolves a namespace from a fingerprint by a scan of `env`
-  and `ctx.exports`, with a `resolveNamespace` callback as the escape hatch. `FokosDBOptions` gets `namespaces` and
-  `resolveNamespace`, `FokosTableIdentity` drops the binding names, and `ParticipantCoordinatorAddress`,
-  `TopologyAdminAddress`, `CoordinatorRef`, and the Durable Object classes change to match. The change is breaking:
-  stored binding names are never read.
+  in place of the binding names. `FokosDBOptions` gets `namespaces`, and `FokosTableIdentity` drops the binding
+  names. `src/shared/do-stubs.ts` resolves a namespace from a fingerprint by a scan of `env` and `ctx.exports` of the
+  host. `src/server/admin-outbox.ts` and `src/shared/topology-hooks.ts` get the scan from the host, not from the
+  ambient `env`. `ParticipantCoordinatorAddress`, `TopologyAdminAddress`, and the Durable Object classes change to
+  match. The change is breaking: stored binding names are never read. Section 4.2.6 covers the deployment.
 - **M2 — Push target binding override.** `FokosDBMaterializationDO` gets a protected `fokosPushTargetBinding(target)`
   method. The default reads `env[target.binding]` and then `exports[target.binding]`. `pushTargetStub` takes the
   resolved binding. Section 4.2.8 covers it.
+- **M3 — Resolver callback.** `FokosDBOptions` gets `resolveNamespace`, and each Durable Object class and the
+  `FokosDBTopologyCache` entrypoint get a protected `fokosNamespace(req)` method. Both are the escape hatch for a
+  namespace that the scan cannot find. Build M3 when a deployment needs it. Sections 4.2.2, 4.2.3, and 4.2.4 cover it.
+- **M4 — Restore into a different namespace.** `CoordinatorRef` gets a version 2 with `nsTxFp`. A Durable Object finds
+  its own namespace through the `ctx.id` check. The restore flow writes `__fokos/identity` and `__fokos/policy` of each
+  clone, and a `__fokosdb/restored` marker starts the SQL fixup that clears the fence tables. Section 4.2.9 covers it.
+  TODO: move M4 into the backup RFC, `docs/ideas/2026-11-17-consistent-backup-and-restore.md`. Section 4.2.9 says
+  which parts overlap.
 
-M2 is independent of M1. Either order ships.
+M2 does not need another milestone. M3 and M4 need M1, and they do not need each other.
 
 ## 4. Proposed solution
 
@@ -117,7 +125,7 @@ materialization partition, the topology entrypoint — resolves "the namespace w
 equals the stored fingerprint. A wrong answer cannot match, so a resolution failure is a missing namespace, never a
 wrong namespace.
 
-A `resolveNamespace` callback is the escape hatch. It gets the role, the table name, the shard group, the
+In M3, a `resolveNamespace` callback is the escape hatch. It gets the role, the table name, the shard group, the
 jurisdiction, and the expected fingerprint. It returns a namespace, or `undefined` to fall back to the scan. The
 runtime applies the jurisdiction to the answer and checks the fingerprint, so a callback that returns a wrong
 namespace fails loudly.
@@ -147,12 +155,10 @@ does today. `createTableConfig` computes the fingerprints and puts them in the p
 `ParticipantCoordinatorAddress` carries `nsTxFp` and `jurisdiction`. `TopologyAdminAddress` carries `nsAdminFp`,
 `jurisdiction`, and `name`, so `ctx.props` stays serializable.
 
-`CoordinatorRef` gets a version 2 with `nsTxFp`: the fingerprint of the coordinator's own namespace. A coordinator
-computes it from the namespace that resolves its own object. The recovery path resolves the coordinator namespace
-through `nsTxFp` of the stored policy, and the `nsTxFp` of the reference marks the environment the transaction
-belongs to.
-
 #### 4.2.2 The resolver
+
+M1 builds the scan: steps 2 and 3 of the resolution order below. M3 adds the `FokosNamespaceRequest` type, the
+callback, and step 1.
 
 ```ts
 interface FokosNamespaceRequest {
@@ -213,7 +219,7 @@ export type FokosDBOptions = FokosTableOptions & {
 		materializations?: DurableObjectNamespace;
 		admin?: DurableObjectNamespace;
 	};
-	/** Resolves a namespace that `namespaces` does not give. Undefined falls back to the fingerprint scan. */
+	/** M3. Resolves a namespace that `namespaces` does not give. Undefined falls back to the fingerprint scan. */
 	resolveNamespace?: FokosNamespaceResolver;
 	// ...
 };
@@ -223,6 +229,9 @@ export type FokosDBOptions = FokosTableOptions & {
 once, computes the fingerprint, and puts it in the policy that every request carries. When a request later needs a
 namespace — a stub, a fingerprint for an admin name, a `destroy` walk — the client resolves by fingerprint through
 the same resolver.
+
+Until M3, `namespaces` must give each role that the table uses, because the client has no other source for a
+namespace. The `resolveNamespace` field in the example below comes with M3.
 
 ```ts
 new FokosDB(env, {
@@ -243,7 +252,18 @@ selector.
 
 #### 4.2.4 The Durable Object classes
 
-Each class gets one optional protected method beside `fokosConfig()`:
+A Durable Object resolves a namespace with the scan of section 4.2.2, over its own `this.env` and `this.ctx.exports`.
+A Worker that uses `env` or `ctx.exports` in the common way configures nothing. Inside a Durable Object constructor,
+an RPC, and an alarm, the ambient `exports` and `ctx.exports` give the same namespace values as in the Worker fetch
+context, so the scan works unchanged in every execution context. A namespace through `ctx.exports` supports
+`jurisdiction()` and gives the same fingerprint as the same namespace through `env`. The `FokosDBTopologyCache`
+entrypoint resolves its `nsAdminFp` with the same scan.
+
+`src/server/admin-outbox.ts` and `src/shared/topology-hooks.ts` read the ambient `env` and `exports` today. The
+resolver must be passed to them, because ambient `env` inside a Durable Object module is not necessarily the object's
+`env`.
+
+In M3, each class gets one optional protected method beside `fokosConfig()`:
 
 ```ts
 class MyPartitionDO extends FokosDBPartitionDO {
@@ -253,25 +273,16 @@ class MyPartitionDO extends FokosDBPartitionDO {
 }
 ```
 
-The default implementation returns `undefined`, and the runtime falls back to the scan. A Worker that uses `env` or
-`ctx.exports` in the common way configures nothing. `this` gives the override access to `this.env` and `this.ctx`.
-Inside a Durable Object constructor, an RPC, and an alarm, the ambient `exports` and `ctx.exports` give the same
-namespace values as in the Worker fetch context, so the scan works unchanged in every execution context. A namespace
-through `ctx.exports` supports `jurisdiction()` and gives the same fingerprint as the same namespace through `env`.
-
-The `FokosDBTopologyCache` entrypoint gets the same pattern for its `nsAdminFp` lookup. It is already a class the user
-re-exports, so the override fits.
-
-`src/server/admin-outbox.ts` and `src/shared/topology-hooks.ts` read the ambient `env` and `exports` today. The
-resolver must be passed to them, because ambient `env` inside a Durable Object module is not necessarily the object's
-`env`.
+The default implementation returns `undefined`, and the runtime falls back to the scan. `this` gives the override
+access to `this.env` and `this.ctx`. The `FokosDBTopologyCache` entrypoint gets the same pattern for its `nsAdminFp`
+lookup. It is already a class the user re-exports, so the override fits.
 
 #### 4.2.5 Resolution for each call
 
 | Call | Caller | Fingerprint source |
 | --- | --- | --- |
 | partition → peer partition | partition forwards, repartition | `nsFp` of the stored policy |
-| partition → coordinator | stale transaction recovery | `nsTxFp` of the stored policy; the ref fp is a check |
+| partition → coordinator | stale transaction recovery | `nsTxFp` of the stored policy; from M4, the ref fp is a check |
 | partition → materialization | change export | `nsMatFp` |
 | partition, coordinator → admin | admin outbox, topology cache | `nsAdminFp` |
 | coordinator → peer coordinator | route forwards | `nsTxFp` |
@@ -283,6 +294,49 @@ resolver must be passed to them, because ambient `env` inside a Durable Object m
 A coordinator or a materialization partition can check `nsFp` twice: the stored policy says it, and the object's own
 shard group embeds it. The two must agree at identity load.
 
+#### 4.2.6 Deployment
+
+The change is breaking. New code never reads `ns`, `nsTx`, `nsMat`, or `nsAdmin` strings. A deployment must delete
+the existing namespaces before it deploys the new code, so no Durable Object holds a record of the old shape.
+
+#### 4.2.7 Failure modes
+
+- **Wrong callback answer (M3).** The fingerprint check fails. The request fails with a configuration error. No data
+  moves.
+- **No resolver and no match in `env` or `ctx.exports`.** The scan finds nothing and the request fails with a
+  configuration error. Same effect as a missing binding today.
+- **Wrong fingerprint in a new table config.** The client puts a fingerprint of the wrong namespace in the policy.
+  Requests initialize empty objects in that namespace, the same failure as a wrong binding name today.
+- **A scan that finds a namespace by fingerprint cannot be wrong.** `idFromName` output is scoped by the namespace and
+  the jurisdiction, so a match is the stored namespace.
+
+#### 4.2.8 Push targets (M2)
+
+`PushSinkTargetDefinition.binding` stays a required serializable string in `__fokosdb/mat/targets`. It pins the target
+for the drift check of `fokosTargets()` and carries no identity. `FokosDBMaterializationDO` gets:
+
+```ts
+protected fokosPushTargetBinding(target: PushSinkTargetDefinition): unknown {
+	return (this.env as Record<string, unknown>)[target.binding]
+		?? (exports as Record<string, unknown>)[target.binding];
+}
+```
+
+`pushTargetStub` in `src/shared/do-stubs.ts` takes the resolved binding, applies `objectName` with `getByName`, and
+checks `stub[target.method]`. An override selects by `targetId` or `target` and can return `ctx.exports` values, which
+expose `getByName` and RPC methods by the same rules as a namespace candidate.
+
+There is no fingerprint check: a wrong binding sends batches to a wrong sink, the same blast radius as a wrong `env`
+name today. An unresolvable target fails `checkPushTarget`, and the target runner retries with backoff.
+
+#### 4.2.9 Restore into a different namespace (M4)
+
+The backup RFC, `docs/ideas/2026-11-17-consistent-backup-and-restore.md`, section 4.2.9 (M8 — Restore into a new
+table), specifies the same steps for a restore into a new table name. Its marker is `__fokos/restored`, and its
+runtime rewrites `ref.doName`, `topology.shardGroup`, and `topology.jurisdiction` in `__fokos/identity`. This section
+uses the marker `__fokosdb/restored` and a second rewrite of the same identity fields. TODO: move this section into
+the backup RFC, so one marker and one identity rewrite serve both kinds of restore.
+
 The `nsFp` of a table is derivable at every consumer, so a stored `nsFp` is a cross-check and not the mechanism. A
 partition finds its own namespace through the `ctx.id` check below, a coordinator reads `fp(ns)` from its own group
 name `fokos.tc.<table>.<fp>`, and a materialization partition reads it from `fokos.m.<table>.<fp>`. A partition cloned
@@ -292,27 +346,18 @@ A Durable Object finds its own namespace without a stored value: a candidate whe
 `ns.idFromName(this.ctx.id.name)` equals `this.ctx.id` is the namespace the object lives in. The check is an assert on
 the `nsFp` or `nsTxFp` result, not a lookup mechanism.
 
-#### 4.2.6 Old records and deployment
-
-The change is breaking. New code never reads `ns`, `nsTx`, `nsMat`, or `nsAdmin` strings: not in `__fokos/policy`,
-repartition plan heads, `tc_participants.partition_context_json` rows, or `TopologyAdminAddress` props.
-
-- A stored policy of the old shape has no fingerprints. `structurallyEqual` marks it different, and the first request
-  of the new shape overwrites it under the normal `policyVersion` rules. The old fields are dead weight until then.
-- A call that a Durable Object starts on its own, before any request of the new shape, cannot resolve a foreign
-  namespace. The stale transaction recovery on an alarm is the example. It fails with a configuration error and
-  retries, and the next request ends the wait. The object's own namespace stays resolvable through the `ctx.id`
-  check.
-- `CoordinatorRef` keeps two versions: version 2 rows carry `nsTxFp`, and version 1 rows resolve through the `nsTxFp`
-  of the stored policy.
-- `TopologyAdminAddress` props are caller-computed and cache-held, so new props carry `nsAdminFp` and old props
-  expire.
+`CoordinatorRef` gets a version 2 with `nsTxFp`: the fingerprint of the coordinator's own namespace. A coordinator
+computes it from the namespace that resolves its own object. The recovery path resolves the coordinator namespace
+through `nsTxFp` of the stored policy, and the `nsTxFp` of the reference marks the environment the transaction
+belongs to.
 
 A partition cloned into a different namespace keeps the old stored policy until the first request of the table
 arrives with the new fingerprints and a higher `policyVersion`. Its own namespace needs nothing: the `ctx.id` check
-resolves it, so peer traffic and the admin-name construction work before the stored policy updates. The restore flow
-can also write the new policy into the clone directly, so the calls the object starts on its own work before the
-first request. The shard group of a partition, `fokos.p.<table>`, embeds no fingerprint, so its identity and its
+resolves it, so peer traffic and the admin-name construction work before the stored policy updates. A call that the
+clone starts on its own before that request cannot resolve a foreign namespace. The stale transaction recovery on an
+alarm is the example. It fails with a configuration error and retries, and the next request ends the wait. The
+restore flow can also write the new policy into the clone directly, so the calls the object starts on its own work
+before the first request. The shard group of a partition, `fokos.p.<table>`, embeds no fingerprint, so its identity and its
 routingHash seed stay valid in the new namespace. The same holds for a GSI partition.
 
 A coordinator or a materialization partition needs a name of the new shard group, `fokos.tc.<table>.<fp>` or
@@ -330,8 +375,8 @@ The full inventory of what each Durable Object stores against namespace identity
 | `__fokos/identity` (coordinator, materialization) | `topology.shardGroup`, `ref.doName` with `fp(ns)` | The identity check rejects the new name | The restore flow writes the KV record with the new group name |
 | `__fokos/identity.routingHashSeed` (all) | seed of the group kind (`fokos.tc`, `fokos.m`, `fokos.p`) | Nothing: the scope strips the fingerprint | Nothing |
 | `__fokos/policy` (all) | `nsFp`, `nsTxFp`, `nsMatFp`, `nsAdminFp` | Old fingerprints | First request overwrites, or the restore flow writes the record |
-| `pending_tx_info.coordinator_json` (partition) | `CoordinatorRef` v2 `nsTxFp`; v1 `doName` with `fp(ns)` | The reference marks the transaction foreign; recovery skips it | Nothing, or a row rewrite |
-| `tc_participants.partition_context_json` (coordinator) | Route contexts with old fingerprints | Refreshed by transactions; `fp(ns)` derivable from the own group name | Nothing |
+| `pending_tx_info.coordinator_json` (partition) | `CoordinatorRef` v2 `nsTxFp` | The reference marks the transaction foreign; recovery skips it | Nothing, or a row rewrite |
+| `tc_participants` (coordinator) | `partition_id` and `group_idx` only; the coordinator builds the route context from its own identity and policy | The participants follow the rewritten identity and the new policy | Nothing |
 | Repartition plan heads (all) | Queue-time policy and target contexts | An in-flight repartition keeps the old fingerprints | Finish or abandon before the snapshot |
 | `producer_fences`, `ancestor_fences` (materialization store) | Hex DO IDs of source-environment producers | Dead references | Cleared on first activation behind the restore marker; see below |
 | `producer_fences`, `ancestor_fences` (partition store) | Hex partition DO IDs of source-environment producers | Dead references | Cleared on first activation behind the restore marker; see below |
@@ -359,35 +404,6 @@ The marker must gate all work: a request, an alarm, or an export worker that run
 fence row that a later fixup would then delete. One marker item covers every SQL fixup of the restore flow on that
 DO, so the same gate serves any further cleanup the restore needs.
 
-#### 4.2.7 Failure modes
-
-- **Wrong callback answer.** The fingerprint check fails. The request fails with a configuration error. No data moves.
-- **No resolver and no match in `env` or `ctx.exports`.** The scan finds nothing and the request fails with a
-  configuration error. Same effect as a missing binding today.
-- **Wrong fingerprint in a new table config.** The client puts a fingerprint of the wrong namespace in the policy.
-  Requests initialize empty objects in that namespace, the same failure as a wrong binding name today.
-- **A scan that finds a namespace by fingerprint cannot be wrong.** `idFromName` output is scoped by the namespace and
-  the jurisdiction, so a match is the stored namespace.
-
-#### 4.2.8 Push targets (M2)
-
-`PushSinkTargetDefinition.binding` stays a required serializable string in `__fokosdb/mat/targets`. It pins the target
-for the drift check of `fokosTargets()` and carries no identity. `FokosDBMaterializationDO` gets:
-
-```ts
-protected fokosPushTargetBinding(target: PushSinkTargetDefinition): unknown {
-	return (this.env as Record<string, unknown>)[target.binding]
-		?? (exports as Record<string, unknown>)[target.binding];
-}
-```
-
-`pushTargetStub` in `src/shared/do-stubs.ts` takes the resolved binding, applies `objectName` with `getByName`, and
-checks `stub[target.method]`. An override selects by `targetId` or `target` and can return `ctx.exports` values, which
-expose `getByName` and RPC methods by the same rules as a namespace candidate.
-
-There is no fingerprint check: a wrong binding sends batches to a wrong sink, the same blast radius as a wrong `env`
-name today. An unresolvable target fails `checkPushTarget`, and the target runner retries with backoff.
-
 ## 5. Alternative options
 
 - **Keep the binding strings, add a `key → namespace` map.** One host callback maps the stored string to a namespace
@@ -400,9 +416,9 @@ name today. An unresolvable target fails `checkPushTarget`, and the target runne
   misroute writes data.
 - **`env[binding] ?? exports[binding]` with the same name.** Rejected: it cannot find a namespace whose `env` and
   `ctx.exports` names differ, and it keeps `keyof Env` in the public types.
-- **Scan-only resolution with no callback.** The measured scan cost is small, but a Worker can hold a namespace that a
-  scan cannot see, for example a binding to another Worker's class under a name the resolver must not touch. The
-  callback is cheap to keep.
+- **Scan-only resolution with no callback.** M1 ships the scan alone. The measured scan cost is small, but a Worker
+  can hold a namespace that a scan cannot see, for example a binding to another Worker's class under a name the
+  resolver must not touch. M3 adds the callback for that case.
 
 ## 6. Frequently asked questions
 
@@ -446,6 +462,8 @@ callback authoritative instead would remove the fingerprint check, which is what
 - `src/server/materialization/do-materialization.ts` — `fokosTargets()` and the stored target list.
 - `src/server/topology-entrypoint.ts` — the `TopologyAdminAddress` props flow.
 - `docs/agent-plans/2026-10-31-namespace-fingerprints-in-do-names.md` — why the fingerprint is in the object names.
+- `docs/ideas/2026-11-17-consistent-backup-and-restore.md` — restore into a new table, section 4.2.9 (M8). M4 moves
+  there.
 - [ctx.exports — Cloudflare Workers docs](https://developers.cloudflare.com/workers/runtime-apis/context/#exports)
 
 ## 8. Appendix: measured cost
