@@ -1138,11 +1138,13 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 					if (res?.outcome !== "rejected" || res.reason.code !== "condition_failed") {
 						continue;
 					}
+					const kind = DATA_KINDS[img.image_kind];
+					invariant(kind !== undefined, "fokos/tc: unknown tc_results.image_kind code");
 					res.reason.item = {
 						hashKey: res.reason.hashKey,
 						...(res.reason.sortKey !== undefined ? { sortKey: res.reason.sortKey } : {}),
 						data: img.image_data instanceof ArrayBuffer ? new Uint8Array(img.image_data) : img.image_data,
-						kind: DATA_KINDS[img.image_kind],
+						kind,
 						version: img.image_version,
 						...(img.image_ttl_epoch_utc_seconds != null ? { ttlAt: img.image_ttl_epoch_utc_seconds } : {}),
 					};
