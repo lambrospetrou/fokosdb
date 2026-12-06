@@ -9,7 +9,8 @@ import { acceptAnyClockSkew, controlledCoordinator, controlledPartition, type Ke
  * A runtime fault on the hop from `db.ts` to the coordinator hides the outcome of the transaction:
  * the coordinator can have stored it, and then the `tx_recovery` job finishes it. `transactWriteItems`
  * answers `transaction_undecided` with the token, and a replay of the token returns the final outcome.
- * The error has `retryable: false`: only a replay of the token is safe, and the caller decides on it. A foreign error with no runtime marker stays `foreign_error`.
+ * The error has `retryable: false`: only a replay of the token is safe, and the caller decides on it.
+ * A foreign error with no runtime marker stays `foreign_error`.
  */
 describe("transactions - a runtime fault on the hop to the coordinator", () => {
 	const putAll = (keys: Key[], data: string) => keys.map((key) => ({ ...key, operation: "put" as const, data }));

@@ -156,17 +156,22 @@ export const isFokosDBError = defineCategoryGuard<FokosDBError>(
 	FokosInternalError,
 );
 
+// Only a test RPC raises `test_rpc_disabled`, and only partitions and materialization objects exchange
+// `producer_epoch_fenced`. No FokosDB method raises them to its caller.
+const { test_rpc_disabled: _testRpcDisabled, ...CALLER_VALIDATION_CODES } = VALIDATION_CODES;
+const { producer_epoch_fenced: _producerEpochFenced, ...CALLER_CONFLICT_CODES } = CONFLICT_CODES;
+
 /**
  * The codes that a caller of FokosDB can act on, with the sharding codes that a FokosDB method raises to
  * its caller. Each entry is the definition object of its source table. The internal codes are not here:
  * a caller reports them all in the same way.
  */
 export const FOKOS_DB_CODES = {
-	...VALIDATION_CODES,
+	...CALLER_VALIDATION_CODES,
 	...EXPRESSION_CODES,
 	...UNPROCESSABLE_CODES,
 	...CONDITION_CHECK_CODES,
-	...CONFLICT_CODES,
+	...CALLER_CONFLICT_CODES,
 	...TRANSACTION_CANCELLED_CODES,
 	...TRANSACTION_PENDING_CODES,
 	...UNAVAILABLE_CODES,

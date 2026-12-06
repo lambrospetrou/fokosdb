@@ -1,5 +1,14 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { FOKOS_CODE_TABLES, FOKOS_ERROR_CATEGORIES, FokosError, FokosValidationError, defineCodes } from "./errors.js";
+import {
+	CONFLICT_CODES,
+	FOKOS_CODE_TABLES,
+	FOKOS_ERROR_CATEGORIES,
+	FokosError,
+	FokosValidationError,
+	VALIDATION_CODES,
+	defineCodes,
+	type FokosCodeDef,
+} from "./errors.js";
 import {
 	CONDITION_CHECK_CODES,
 	FOKOS_DB_CODES,
@@ -113,7 +122,7 @@ describe("FokosTransactionCancelledError", () => {
 		expect(cancelled([conditionFailed]).retryable).toBe(false);
 	});
 
-		it("keeps its results in fromWire from an error that crossed a hop, as the generic class of its category", () => {
+	it("keeps its results in fromWire from an error that crossed a hop, as the generic class of its category", () => {
 		const e = cancelled([conditionFailed, migrating]);
 		const copy = Object.assign(new Error(e.message), e);
 		const back = FokosError.fromWire(copy);
@@ -223,10 +232,16 @@ describe("FokosDBError", () => {
 describe("FOKOS_DB_CODES", () => {
 	const fokosDBTables = [...FOKOS_CODE_TABLES, CONDITION_CHECK_CODES, TRANSACTION_CANCELLED_CODES];
 
-	it("holds each code of FokosDB that is not internal, as the definition object of its source table", () => {
-		const expected = fokosDBTables.flatMap((table) => Object.values(table)).filter((def) => def.origin !== "internal");
+	it("holds each code of FokosDB that a caller can get, as the definition object of its source table", () => {
+		const notToCaller: FokosCodeDef[] = [VALIDATION_CODES.test_rpc_disabled, CONFLICT_CODES.producer_epoch_fenced];
+		const expected = fokosDBTables
+			.flatMap((table) => Object.values(table))
+			.filter((def) => def.origin !== "internal" && !notToCaller.includes(def));
 		for (const def of expected) {
 			expect(FOKOS_DB_CODES[def.code as keyof typeof FOKOS_DB_CODES], def.code).toBe(def);
+		}
+		for (const def of notToCaller) {
+			expect(Object.hasOwn(FOKOS_DB_CODES, def.code), def.code).toBe(false);
 		}
 		expect(Object.values(FOKOS_DB_CODES).every((def) => def.origin !== "internal")).toBe(true);
 		expect(Object.entries(FOKOS_DB_CODES).every(([code, def]) => def.code === code)).toBe(true);

@@ -103,8 +103,10 @@ export type ConditionFailedReason = Extract<RejectionReason, { code: "condition_
  * outcome codes never depend on that spread.
  *
  * `partitionIndex` is the index of the partition that rejected the operation, or that raised the error
- * of a `failed` entry, in `meta.partitions` of the error. It is absent when the request that answers did not get that answer: a replay of the token, or
- * a participant that did not answer.
+ * of a `failed` entry, in `meta.partitions` of the error. It is absent when the request that answers did
+ * not get that answer: a replay of the token, or a participant that did not answer. A `failed` entry
+ * has it only on the single-partition fast path: the coordinator does not store the partition that
+ * raised an error.
  */
 export type TransactWriteOperationResult =
 	| { outcome: "passed" }

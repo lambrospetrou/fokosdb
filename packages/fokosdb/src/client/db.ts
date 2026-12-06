@@ -437,11 +437,12 @@ function withReplayToken(err: FokosError, idempotencyToken: string): FokosError 
 }
 
 /**
- * A runtime fault on the hop to the coordinator (a lost reply, an overload, or a reset of the
- * coordinator) does not tell whether the coordinator stored the transaction. When it did, the
- * `tx_recovery` job finishes the transaction. So the answer is `transaction_undecided`: a replay of
- * `idempotencyToken` returns the final outcome. The error carries the token, because the caller has
- * no other copy of a token that `db.ts` made. A foreign error with no runtime marker stays as it is.
+ * A runtime fault on the hop to the coordinator (a lost reply, or a reset of the coordinator) does not
+ * tell whether the coordinator stored the transaction. When it did, the `tx_recovery` job finishes the
+ * transaction. So the answer is `transaction_undecided`: a replay of `idempotencyToken` returns the
+ * final outcome. The error carries the token, because the caller has no other copy of a token that
+ * `db.ts` made. A foreign error with no runtime marker stays as it is. An overloaded coordinator
+ * refuses the call before the work, so its error is a `FokosThrottledError` and stays as it is.
  */
 function undecidedOnRuntimeFault(err: FokosError, idempotencyToken: string): FokosError {
 	if (!FokosError.isCode(err, CORE_INTERNAL_CODES.foreign_error) || !isRuntimeFault(err)) {
