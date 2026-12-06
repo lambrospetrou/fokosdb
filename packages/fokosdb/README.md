@@ -149,11 +149,13 @@ The jurisdiction restricts all partition and transaction coordinator objects of 
 
 ### A base seed for the routing of a deployment
 
-FokosDB puts each key in a partition by a hash of the key. By default, every deployment uses the
-same public seeds for this hash. Thus, a caller who can choose the keys of a table can build one set
-of keys that makes a lopsided partition tree in the tables of every deployment that uses the default.
+FokosDB puts each key in a partition by a hash of the key. All tables, indexes, and internal shard
+groups of a deployment use one seed for this hash, so one key has the same hash in each of them. By
+default, every deployment uses the same public seed. Thus, a caller who can choose the keys of a
+table can build one set of keys that makes a lopsided partition tree in the tables of every
+deployment that uses the default.
 
-`routingHashBaseSeed` gives a deployment its own seeds. It is not a secret and it does not protect
+`routingHashBaseSeed` gives a deployment its own seed. It is not a secret and it does not protect
 data. Give the same value to every `FokosDB` client and to every Durable Object class of the deployment:
 
 ```ts

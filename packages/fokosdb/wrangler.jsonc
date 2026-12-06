@@ -45,6 +45,10 @@
 			"new_sqlite_classes": ["SnapshotPartitionDO", "SnapshotStoreDO"],
 			"tag": "v5",
 		},
+		{
+			"new_sqlite_classes": ["KeyAlignedGsiMaterializationDO"],
+			"tag": "v6",
+		},
 	],
 	"durable_objects": {
 		"bindings": [
@@ -111,6 +115,10 @@
 			{
 				"class_name": "SnapshotStoreDO",
 				"name": "SNAPSHOT_STORE_DO",
+			},
+			{
+				"class_name": "KeyAlignedGsiMaterializationDO",
+				"name": "KEY_ALIGNED_GSI_MATERIALIZATION_DO",
 			},
 		],
 	},

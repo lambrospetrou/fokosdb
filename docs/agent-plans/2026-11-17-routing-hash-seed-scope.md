@@ -83,7 +83,7 @@ resource, and each table splits by its own data.
 - G2. Two tables get the same seed for each kind of group. Two namespaces get the same coordinator seed and the same
   materialization seed (M1).
 - G3. The groups of one table keep four different seeds, and two GSIs of one table with different index names keep
-  different seeds (M1).
+  different seeds (M1). Replaced by `docs/agent-plans/2026-11-26-shared-routing-hash-seed.md`.
 - G4. The client, the router, the runtime and the identity check derive the same seed with no data in a request
   (M1, M2).
 - G5. An operator can give a deployment its own base seed, `routingHashBaseSeed`. Without it, the base seed stays the

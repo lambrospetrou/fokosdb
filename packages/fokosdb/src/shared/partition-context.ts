@@ -14,13 +14,7 @@ import type { FokosDBTransactionCoordinatorDO } from "../server/do-transaction-c
 import type { FokosDBMaterializationDO } from "../server/materialization/do-materialization.js";
 import type { FokosDBAutoAdminDO } from "../server/do-auto-admin.js";
 import type { FokosRangeConfig, FokosRouteContext, FokosTopology } from "../sharding/route-context.js";
-import {
-	GOLDEN_RATIO_BIGINT,
-	hash64,
-	routingHashSeedOf,
-	type RoutingHash,
-	type RoutingHashSeedResolver,
-} from "../sharding/hash-primitives.js";
+import { GOLDEN_RATIO_BIGINT, hash64, type RoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import { validatePolicyVersion, validateRangeConfig, validateTopology } from "../sharding/route-context.js";
 import { FokosValidationError, VALIDATION_CODES } from "./errors.js";
 import { SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
@@ -227,45 +221,28 @@ export function gsiTableConfig(table: FokosDBTableConfig, indexName: string): Fo
 const GSI_SHARD_GROUP_PREFIX = `${RESERVED_SHARD_GROUP_PREFIX}gsiv1.`;
 
 /**
- * The seed scope of a FokosDB shard group: the part of its name that its routingHash seed comes
- * from. The scope has the kind of the group, and the index name for a GSI. It has no table name and
- * no namespace fingerprint, so the stored routingHashes of a table stay valid in another table or in
- * another namespace.
- *
- * | Shard group | Seed scope |
- * | --- | --- |
- * | `fokos.p.<tableName>` | `fokos.p` |
- * | `fokos.tc.<tableName>.<fp>` | `fokos.tc` |
- * | `fokos.m.<tableName>.<fp>` | `fokos.m` |
- * | `fokos.gsiv1.<n>.<tableName>.<indexName>` | `fokos.gsiv1.<length of indexName>.<indexName>` |
- *
- * Every stored routingHash depends on the scope, so the scope of a shard group must never change.
- * Throws for a shard group of an unknown format.
+ * Throws when `shardGroup` is not the name of a FokosDB shard group. The formats are
+ * `fokos.p.<tableName>`, `fokos.tc.<tableName>.<fp>`, `fokos.m.<tableName>.<fp>`, and
+ * `fokos.gsiv1.<n>.<tableName>.<indexName>`, with `<n>` the length of the table name.
  */
-export function fokosDBSeedScopeOf(shardGroup: string): string {
-	if (shardGroup.startsWith(PARTITION_SHARD_GROUP_PREFIX)) {
-		return PARTITION_SEED_SCOPE;
-	}
-	if (shardGroup.startsWith(COORDINATOR_SHARD_GROUP_PREFIX)) {
-		return COORDINATOR_SEED_SCOPE;
-	}
-	if (shardGroup.startsWith(MATERIALIZATION_SHARD_GROUP_PREFIX)) {
-		return MATERIALIZATION_SEED_SCOPE;
+export function assertFokosDBShardGroup(shardGroup: string): void {
+	if (
+		shardGroup.startsWith(PARTITION_SHARD_GROUP_PREFIX) ||
+		shardGroup.startsWith(COORDINATOR_SHARD_GROUP_PREFIX) ||
+		shardGroup.startsWith(MATERIALIZATION_SHARD_GROUP_PREFIX)
+	) {
+		return;
 	}
 	invariant(shardGroup.startsWith(GSI_SHARD_GROUP_PREFIX), () => `fokos/partition-context: "${shardGroup}" is not a FokosDB shard group`);
-	const start = gsiIndexNameStart(shardGroup);
-	return `${GSI_SHARD_GROUP_PREFIX}${shardGroup.length - start}.${shardGroup.slice(start)}`;
+	assertGsiShardGroup(shardGroup);
 }
 
-const PARTITION_SEED_SCOPE = `${RESERVED_SHARD_GROUP_PREFIX}p`;
-const COORDINATOR_SEED_SCOPE = `${RESERVED_SHARD_GROUP_PREFIX}tc`;
-const MATERIALIZATION_SEED_SCOPE = `${RESERVED_SHARD_GROUP_PREFIX}m`;
 /**
- * The index of the index name in `fokos.gsiv1.<n>.<tableName>.<indexName>`, with `<n>` the length
- * of the table name. It reads the characters in place, so it allocates nothing: a one-character
- * ASCII string comes from the shared table of the engine.
+ * Throws when `shardGroup` does not have an index name after `fokos.gsiv1.<n>.<tableName>.`. It
+ * reads the characters in place, so it allocates nothing: a one-character ASCII string comes from
+ * the shared table of the engine.
  */
-function gsiIndexNameStart(shardGroup: string): number {
+function assertGsiShardGroup(shardGroup: string): void {
 	const digits = GSI_SHARD_GROUP_PREFIX.length;
 	const dot = shardGroup.indexOf(".", digits);
 	let valid = dot > digits;
@@ -281,31 +258,26 @@ function gsiIndexNameStart(shardGroup: string): number {
 		valid && start < shardGroup.length && shardGroup[start - 1] === ".",
 		() => `fokos/partition-context: "${shardGroup}" is not the shard group of a GSI`,
 	);
-	return start;
 }
 
-const PARTITION_SEED = routingHashSeedOf(PARTITION_SEED_SCOPE);
-const COORDINATOR_SEED = routingHashSeedOf(COORDINATOR_SEED_SCOPE);
-const MATERIALIZATION_SEED = routingHashSeedOf(MATERIALIZATION_SEED_SCOPE);
+/** A routingHash seed as a resolver returns it: 16 lowercase hex characters. */
+function seedHex(seed: bigint): string {
+	return seed.toString(16).padStart(16, "0");
+}
+
+const DEFAULT_SEED = seedHex(GOLDEN_RATIO_BIGINT);
 
 /**
- * The routingHash seed resolver of FokosDB with no `routingHashBaseSeed`: the seed of a shard group
- * comes from its seed scope (`fokosDBSeedScopeOf`) and the default base seed. The seeds of the
- * partition, coordinator, and materialization scopes are computed once, so only a GSI group
- * allocates: its scope and its seed.
+ * The routingHash seed resolver of FokosDB with no `routingHashBaseSeed`. Every FokosDB shard group
+ * gets the same seed, `GOLDEN_RATIO_BIGINT`. Thus one key has the same routingHash in the partition,
+ * coordinator, materialization, and GSI groups. The partition, materialization, and GSI groups of a
+ * table have the same topology, so the key also has the same position in each of their trees.
+ * Throws for a shard group of an unknown format. Every stored routingHash depends on the seed, so
+ * it must never change.
  */
 export const fokosDBRoutingHashSeedResolver: RoutingHashSeedResolver = (shardGroup) => {
-	const scope = fokosDBSeedScopeOf(shardGroup);
-	switch (scope) {
-		case PARTITION_SEED_SCOPE:
-			return PARTITION_SEED;
-		case COORDINATOR_SEED_SCOPE:
-			return COORDINATOR_SEED;
-		case MATERIALIZATION_SEED_SCOPE:
-			return MATERIALIZATION_SEED;
-		default:
-			return routingHashSeedOf(scope);
-	}
+	assertFokosDBShardGroup(shardGroup);
+	return DEFAULT_SEED;
 };
 
 /** The resolver of each `routingHashBaseSeed`, so the clients of all requests share one seed cache. */
@@ -314,9 +286,11 @@ const BASE_SEED_RESOLVERS_MAX = 16;
 
 /**
  * The routingHash seed resolver of FokosDB for a deployment. With no `routingHashBaseSeed`, it is
- * `fokosDBRoutingHashSeedResolver`. With a value, the base seed is `hash64(routingHashBaseSeed)`, and
- * the seed of a shard group is `routingHashSeedOf(fokosDBSeedScopeOf(shardGroup), baseSeed)`. Every
- * stored routingHash depends on the value, so it must never change in a deployment.
+ * `fokosDBRoutingHashSeedResolver`. With a value, every FokosDB shard group gets the same seed,
+ * `hash64(routingHashBaseSeed, GOLDEN_RATIO_BIGINT)`. The seed has no table name and no namespace
+ * fingerprint, so the stored routingHashes of a table stay valid in another table or in another
+ * namespace of the deployment. Throws for a shard group of an unknown format. Every stored
+ * routingHash depends on the value, so it must never change in a deployment.
  */
 export function fokosDBRoutingHashSeedResolverOf(routingHashBaseSeed: string | undefined): RoutingHashSeedResolver {
 	if (routingHashBaseSeed === undefined) {
@@ -324,8 +298,11 @@ export function fokosDBRoutingHashSeedResolverOf(routingHashBaseSeed: string | u
 	}
 	let resolver = baseSeedResolvers.get(routingHashBaseSeed);
 	if (resolver === undefined) {
-		const baseSeed = hash64(routingHashBaseSeed, GOLDEN_RATIO_BIGINT);
-		resolver = (shardGroup) => routingHashSeedOf(fokosDBSeedScopeOf(shardGroup), baseSeed);
+		const seed = seedHex(hash64(routingHashBaseSeed, GOLDEN_RATIO_BIGINT));
+		resolver = (shardGroup) => {
+			assertFokosDBShardGroup(shardGroup);
+			return seed;
+		};
 		// The oldest resolver goes. A deployment has one value, so this happens only on a misuse.
 		if (baseSeedResolvers.size >= BASE_SEED_RESOLVERS_MAX) {
 			baseSeedResolvers.delete(baseSeedResolvers.keys().next().value!);

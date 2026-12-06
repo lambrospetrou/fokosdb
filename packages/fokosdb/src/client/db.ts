@@ -725,12 +725,12 @@ export type FokosDBOptions = FokosTableOptions & {
 	topologyRefreshTimeoutMs?: number;
 
 	/**
-	 * The base seed of the routingHashes of the deployment. It changes the seed of each shard group, so
-	 * a set of keys that someone built for the default seeds does not fit this deployment. It is not a
-	 * secret and it does not protect data. Every client and every Durable Object class of the
-	 * deployment (`fokosConfig()`) must give the same value, or none. Every stored routingHash depends
-	 * on it, so it must never change: a deployment that wants another value starts on new namespaces or
-	 * will get new DOs for the new seed and manual data transfer would be required.
+	 * The base seed of the routingHashes of the deployment. Every shard group of the deployment uses the
+	 * seed that comes from this value. It is not a secret and it does not protect data. Every client and every
+	 * Durable Object class of the deployment (`fokosConfig()`) must give the same value, or none. Every
+	 * stored routingHash depends on it, so it must never change: a deployment that wants another value
+	 * starts on new namespaces or will get new DOs for the new seed and manual data transfer would be
+	 * required.
 	 * It must not be an empty string. Default: none.
 	 */
 	routingHashBaseSeed?: string;

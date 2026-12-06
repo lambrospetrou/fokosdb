@@ -185,8 +185,8 @@ export function countDistinctPartitions(db: FokosDB, keys: Array<{ hashKey: stri
 
 /**
  * Return `count` keys that resolve to DISTINCT partitions, so a transaction over them fans out. With
- * more than one table, the keys are on distinct partitions in each table: each table has its own seed,
- * so the same keys can be laid out differently in two tables.
+ * more than one table, the keys are on distinct partitions in each table. All tables use the same
+ * seed, but two tables can have a different `rootTreesN`, so one key can be in a different root in each.
  */
 export function keysAcrossPartitions(db: FokosDB | FokosDB[], count: number, prefix: string): Key[] {
 	const dbs = Array.isArray(db) ? db : [db];

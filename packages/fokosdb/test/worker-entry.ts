@@ -21,8 +21,8 @@ export { FokosDBTransactionCoordinatorDO } from "../src/server/do-transaction-co
 export { FokosDBMaterializationDO } from "../src/server/materialization/do-materialization.js";
 // A materialization class with a push target, and the push target that it sends to.
 export { PushMaterializationDO, PushSinkDO } from "./materialization-do/push-target-host.js";
-// A materialization class with GSI targets.
-export { GsiMaterializationDO } from "./materialization-do/gsi-target-host.js";
+// Materialization classes with GSI targets.
+export { GsiMaterializationDO, KeyAlignedGsiMaterializationDO } from "./materialization-do/gsi-target-host.js";
 export { FokosDBAutoAdminDO } from "../src/server/do-auto-admin.js";
 export { FokosDBTopologyCache } from "../src/server/topology-entrypoint.js";
 

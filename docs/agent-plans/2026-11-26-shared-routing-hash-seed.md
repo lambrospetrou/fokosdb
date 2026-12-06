@@ -1,10 +1,11 @@
 # RFC — One routingHash seed for the built-in shard groups
 
-**State:** Draft
+**State:** Implemented
 **Date:** 2026-11-26
 **Author:** Lambros Petrou
 
-**Status:** Not built. This spec changes the decision of `docs/agent-plans/2026-11-17-routing-hash-seed-scope.md`.
+**Status:** All milestones are built. Section 1 and the word "today" describe the code before this spec. This spec
+changes the decision of `docs/agent-plans/2026-11-17-routing-hash-seed-scope.md`.
 
 ## Table of contents
 

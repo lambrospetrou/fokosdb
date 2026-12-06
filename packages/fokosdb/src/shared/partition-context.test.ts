@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+	assertFokosDBShardGroup,
 	baseTableName,
 	coordinatorShardGroup,
 	createTableConfig,
 	fokosDBRoutingHashSeedResolver,
 	fokosDBRoutingHashSeedResolverOf,
-	fokosDBSeedScopeOf,
 	gsiShardGroup,
 	gsiTableConfig,
 	isValidRoutingHashBaseSeed,
@@ -17,7 +17,7 @@ import {
 	type FokosTableOptions,
 } from "./partition-context.js";
 import { structurallyEqual } from "../sharding/route-context.js";
-import { asRoutingHash, GOLDEN_RATIO_BIGINT, hash64, routingHashSeedOf } from "../sharding/hash-primitives.js";
+import { asRoutingHash, GOLDEN_RATIO_BIGINT, hash64 } from "../sharding/hash-primitives.js";
 import { FokosRouter } from "../sharding/router.js";
 import { invariantFailure } from "../../test/errors-matchers.js";
 import { KeyCodec } from "../sharding/key-codec.js";
@@ -140,7 +140,7 @@ describe("createTableConfig — the shard groups of a table", () => {
 		expect(groups).toEqual(["fokos.gsiv1.3.a.b.c", "fokos.gsiv1.1.a.b.c"]);
 	});
 
-	it("gives the partition, coordinator, materialization, and GSI groups of one table four different seeds", () => {
+	it("gives the partition, coordinator, materialization, and GSI groups of one table the same seed", () => {
 		const cfg = createTableConfig(makeOpts({ tableName: "orders", nsMat: "MATERIALIZATION_DO", captureChanges: true }));
 		const groups = [
 			cfg.topology.shardGroup,
@@ -148,7 +148,10 @@ describe("createTableConfig — the shard groups of a table", () => {
 			materializationTableConfig(cfg, FP).topology.shardGroup,
 			gsiTableConfig(cfg, "byStatus").topology.shardGroup,
 		];
-		expect(new Set(groups.map((group) => fokosDBRoutingHashSeedResolver(group))).size).toBe(4);
+		expect(new Set(groups).size).toBe(4);
+		for (const resolver of [fokosDBRoutingHashSeedResolver, fokosDBRoutingHashSeedResolverOf("deployment-a")]) {
+			expect(new Set(groups.map((group) => resolver(group))).size).toBe(1);
+		}
 	});
 
 	it("reads the table name of a materialization group with a fingerprint", () => {
@@ -186,69 +189,48 @@ describe("createTableConfig — the shard groups of a table", () => {
 	});
 });
 
-describe("fokosDBSeedScopeOf", () => {
+describe("fokosDBRoutingHashSeedResolver", () => {
 	const FP_A = "a".repeat(43);
 	const FP_B = "b".repeat(43);
-	const groupsOf = (tableName: string, fp: string) => {
+	const KINDS = ["p", "tc", "m", "gsi"] as const;
+	const groupsOf = (tableName: string, fp: string, indexName = "byStatus") => {
 		const cfg = createTableConfig(makeOpts({ tableName }));
 		return {
 			p: cfg.topology.shardGroup,
 			tc: coordinatorShardGroup(cfg.topology, fp),
 			m: materializationShardGroup(cfg.topology, fp),
-			gsi: gsiShardGroup(cfg.topology, "byStatus"),
+			gsi: gsiShardGroup(cfg.topology, indexName),
 		};
 	};
 
-	it("pins the seed scope of each kind of shard group", () => {
+	it("pins the seed of every group with no routingHashBaseSeed", () => {
 		const groups = groupsOf("orders", FP_A);
-		expect(fokosDBSeedScopeOf(groups.p)).toBe("fokos.p");
-		expect(fokosDBSeedScopeOf(groups.tc)).toBe("fokos.tc");
-		expect(fokosDBSeedScopeOf(groups.m)).toBe("fokos.m");
-		expect(fokosDBSeedScopeOf(groups.gsi)).toBe("fokos.gsiv1.8.byStatus");
-		// A dot in the table name or in the index name does not move the index name.
-		expect(fokosDBSeedScopeOf(gsiShardGroup(createTableConfig(makeOpts({ tableName: "a.b" })).topology, "c"))).toBe("fokos.gsiv1.1.c");
-		expect(fokosDBSeedScopeOf(gsiShardGroup(createTableConfig(makeOpts({ tableName: "a" })).topology, "b.c"))).toBe("fokos.gsiv1.3.b.c");
-	});
-
-	it("pins the seed of each seed scope", () => {
-		const groups = groupsOf("orders", FP_A);
-		expect(fokosDBRoutingHashSeedResolver(groups.p)).toBe("592ff9f0c00ea9c3");
-		expect(fokosDBRoutingHashSeedResolver(groups.tc)).toBe("17f7bf58eb10db2a");
-		expect(fokosDBRoutingHashSeedResolver(groups.m)).toBe("fa2a455af9df18bf");
-		expect(fokosDBRoutingHashSeedResolver(groups.gsi)).toBe("f423259f28661323");
-		for (const kind of ["p", "tc", "m", "gsi"] as const) {
-			expect(fokosDBRoutingHashSeedResolver(groups[kind])).toBe(routingHashSeedOf(fokosDBSeedScopeOf(groups[kind])));
+		for (const kind of KINDS) {
+			expect(fokosDBRoutingHashSeedResolver(groups[kind])).toBe("000000009e3779b1");
 		}
+		expect(fokosDBRoutingHashSeedResolver(groups.p)).toBe(GOLDEN_RATIO_BIGINT.toString(16).padStart(16, "0"));
 	});
 
-	it("pins the seed of each seed scope with a routingHashBaseSeed", () => {
+	it("pins the seed of every group with a routingHashBaseSeed", () => {
 		const groups = groupsOf("orders", FP_A);
 		const resolver = fokosDBRoutingHashSeedResolverOf("deployment-a");
-		expect(resolver(groups.p)).toBe("3a71e027910afedb");
-		expect(resolver(groups.tc)).toBe("42030ea8d880ad62");
-		expect(resolver(groups.m)).toBe("7588a568d55b65d1");
-		expect(resolver(groups.gsi)).toBe("c4022c9871ff24f1");
-		const baseSeed = hash64("deployment-a", GOLDEN_RATIO_BIGINT);
-		for (const kind of ["p", "tc", "m", "gsi"] as const) {
-			expect(resolver(groups[kind])).toBe(routingHashSeedOf(fokosDBSeedScopeOf(groups[kind]), baseSeed));
+		for (const kind of KINDS) {
+			expect(resolver(groups[kind])).toBe("756f40baa2e05d98");
 		}
+		expect(resolver(groups.p)).toBe(hash64("deployment-a", GOLDEN_RATIO_BIGINT).toString(16).padStart(16, "0"));
 	});
 
-	it("keeps the seeds with no routingHashBaseSeed, and gives other seeds for each value", () => {
+	it("keeps the seed with no routingHashBaseSeed, and gives another seed for each value", () => {
 		expect(fokosDBRoutingHashSeedResolverOf(undefined)).toBe(fokosDBRoutingHashSeedResolver);
 		// One resolver for each value, so the clients of all requests share one seed cache.
 		expect(fokosDBRoutingHashSeedResolverOf("deployment-a")).toBe(fokosDBRoutingHashSeedResolverOf("deployment-a"));
 		const groups = groupsOf("orders", FP_A);
-		const restored = groupsOf("orders-restored", FP_B);
 		const a = fokosDBRoutingHashSeedResolverOf("deployment-a");
 		const b = fokosDBRoutingHashSeedResolverOf("deployment-b");
-		for (const kind of ["p", "tc", "m", "gsi"] as const) {
+		for (const kind of KINDS) {
 			expect(a(groups[kind])).not.toBe(fokosDBRoutingHashSeedResolver(groups[kind]));
 			expect(a(groups[kind])).not.toBe(b(groups[kind]));
-			// A restore into another table or namespace of the deployment keeps the seeds.
-			expect(a(restored[kind])).toBe(a(groups[kind]));
 		}
-		expect(new Set((["p", "tc", "m", "gsi"] as const).map((kind) => a(groups[kind]))).size).toBe(4);
 	});
 
 	it("accepts no routingHashBaseSeed or a string that is not empty", () => {
@@ -259,32 +241,30 @@ describe("fokosDBSeedScopeOf", () => {
 		expect(isValidRoutingHashBaseSeed(null)).toBe(false);
 	});
 
-	it("gives two tables the same seed for each kind of group", () => {
+	it("gives other tables, namespaces, and GSIs the same seed", () => {
 		const a = groupsOf("orders", FP_A);
-		const b = groupsOf("orders-restored", FP_A);
-		for (const kind of ["p", "tc", "m", "gsi"] as const) {
+		// A restore into another table or namespace of the deployment keeps the seed.
+		const b = groupsOf("orders-restored", FP_B, "byOwner");
+		const resolver = fokosDBRoutingHashSeedResolverOf("deployment-a");
+		for (const kind of KINDS) {
 			expect(a[kind]).not.toBe(b[kind]);
 			expect(fokosDBRoutingHashSeedResolver(a[kind])).toBe(fokosDBRoutingHashSeedResolver(b[kind]));
+			expect(resolver(a[kind])).toBe(resolver(b[kind]));
 		}
 	});
 
-	it("gives two namespaces the same coordinator seed and the same materialization seed", () => {
-		const a = groupsOf("orders", FP_A);
-		const b = groupsOf("orders", FP_B);
-		expect(a.tc).not.toBe(b.tc);
-		expect(fokosDBRoutingHashSeedResolver(a.tc)).toBe(fokosDBRoutingHashSeedResolver(b.tc));
-		expect(a.m).not.toBe(b.m);
-		expect(fokosDBRoutingHashSeedResolver(a.m)).toBe(fokosDBRoutingHashSeedResolver(b.m));
-	});
-
-	it("gives two GSIs of one table with different index names different seeds", () => {
-		const cfg = createTableConfig(makeOpts({ tableName: "orders" }));
-		expect(fokosDBRoutingHashSeedResolver(gsiShardGroup(cfg.topology, "byStatus"))).not.toBe(
-			fokosDBRoutingHashSeedResolver(gsiShardGroup(cfg.topology, "byOwner")),
-		);
+	it("accepts a dot in the table name or in the index name of a GSI group", () => {
+		for (const [tableName, indexName] of [
+			["a.b", "c"],
+			["a", "b.c"],
+		]) {
+			const group = gsiShardGroup(createTableConfig(makeOpts({ tableName })).topology, indexName);
+			expect(fokosDBRoutingHashSeedResolver(group)).toBe("000000009e3779b1");
+		}
 	});
 
 	it("throws for a shard group of an unknown format", () => {
+		const withBaseSeed = fokosDBRoutingHashSeedResolverOf("deployment-a");
 		for (const group of [
 			"orders",
 			"fokos.",
@@ -297,7 +277,9 @@ describe("fokosDBSeedScopeOf", () => {
 			"fokos.gsiv1.6orders.i",
 			"fokos.gsiv1.99999999999999999999.orders.i",
 		]) {
-			expect(() => fokosDBSeedScopeOf(group), group).toThrow(invariantFailure(/shard group/));
+			expect(() => assertFokosDBShardGroup(group), group).toThrow(invariantFailure(/shard group/));
+			expect(() => fokosDBRoutingHashSeedResolver(group), group).toThrow(invariantFailure(/shard group/));
+			expect(() => withBaseSeed(group), group).toThrow(invariantFailure(/shard group/));
 		}
 	});
 });

@@ -19,3 +19,13 @@ export class GsiMaterializationDO extends FokosDBMaterializationDO {
 		];
 	}
 }
+
+/**
+ * A materialization class with one key-aligned GSI target over json items: `byKey` has the hash key
+ * of the base item as its hash key, and no sort key.
+ */
+export class KeyAlignedGsiMaterializationDO extends FokosDBMaterializationDO {
+	protected override fokosTargets(): readonly FokosTargetDefinition[] {
+		return [{ kind: "gsi", targetId: "byKey", hashKey: { ref: "hashKey" } }];
+	}
+}
