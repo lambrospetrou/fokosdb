@@ -757,6 +757,13 @@ The last host step of each marker writes `__fokos/backup/last_restore = restoreI
 
 #### 4.2.9 M8 — Restore into a new table
 
+**A restore into other namespaces.** M4 of `docs/ideas/2026-11-21-runtime-namespace-resolution.md`, its section 4.2.9,
+specifies the restore of a table into other Durable Object namespaces: `CoordinatorRef` version 2 with `nsTxFp`, the
+`ctx.id` check, the rewrite of `__fokos/identity` and `__fokos/policy` in each clone, a `__fokosdb/restored` marker
+for the SQL fixup that clears the fence tables, and the `resolveNamespace` option of the client. It overlaps with this
+section: this section also uses a restore marker, `__fokos/restored`, and also rewrites `__fokos/identity`. TODO: merge
+that M4 into this milestone, so one marker and one identity rewrite serve both kinds of restore.
+
 **The target.** `restoreToNewTable({ to, tableName })` needs a table that no client used. The job checks each root of
 each shard group of the target with `fokosStatus`, and refuses `restore_target_not_empty` when one has an identity.
 The target must have the same `rootTreesN`, `hashSplitN`, `coordinatorRootsN` and GSIs as the source, and the job
@@ -1275,6 +1282,7 @@ References:
 - `docs/agent-plans/2026-09-26-configuration-surface.md`
 - `docs/agent-plans/2026-10-17-coalesced-materialization-and-gsis.md`
 - `docs/agent-plans/2026-10-31-alarm-job-and-init-failure-safety.md`
+- `docs/ideas/2026-11-21-runtime-namespace-resolution.md`, M4 and section 4.2.9
 - `docs/research/atc22-elhemali-dynamodb.md`, Section 5.5
 - [SQLite storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)
 - [Durable Object state, `abort()`](https://developers.cloudflare.com/durable-objects/api/state/)

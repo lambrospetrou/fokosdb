@@ -103,8 +103,8 @@ export type TargetRunnerDeps = {
 	/** The `DurableObjectId` of this partition, in hex. */
 	producerId: () => string;
 	/**
-	 * Throws when this instance cannot call a push target, for example when the Worker env has no
-	 * binding of that name. The Worker env does not change during the life of an instance.
+	 * Throws when this instance cannot call a push target, for example when neither env nor ctx.exports
+	 * has a binding of that name. The binding does not change during the life of an instance.
 	 */
 	checkPushTarget: (target: PushSinkTargetDefinition) => void;
 	/** Sends one batch to a push target, and returns the answer of the target as it is. */

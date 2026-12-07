@@ -87,7 +87,7 @@ describe("FokosDBMaterializationDO — the check of the stored target list", () 
 				message: "fokos/mat: a stored target is not valid",
 				targetId: "missing",
 				kind: "push_sink",
-				attributes: { detail: expect.stringContaining("has no binding NO_SUCH_BINDING") },
+				attributes: { detail: expect.stringContaining("has no push target binding NO_SUCH_BINDING in env or ctx.exports") },
 			}),
 			expect.objectContaining({
 				message: "fokos/mat: a stored target is not valid",

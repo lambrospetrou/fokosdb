@@ -1,5 +1,6 @@
 /**
- * The target definitions of `FokosDBMaterializationDO` and the wire types of a push target.
+ * The target definitions of `FokosDBMaterializationDO`, the wire types of a push target, and the lookup
+ * of the stub of a push target.
  */
 import type { ExpressionValue, ProjectionExpression } from "../../shared/expression/types.js";
 import invariant from "../../shared/invariant.js";
@@ -18,7 +19,11 @@ export type GsiTargetDefinition = {
 export type PushSinkTargetDefinition = {
 	kind: "push_sink";
 	targetId: string;
-	/** Name of the Worker env binding: a service binding (`WorkerEntrypoint`) or a `DurableObjectNamespace`. */
+	/**
+	 * The name of a service binding (`WorkerEntrypoint`) or of a `DurableObjectNamespace`. By default, the
+	 * materialization Durable Object reads `env[binding]` first, and then `ctx.exports[binding]`. When both
+	 * have the name, it uses the one of `env` and logs a warning. `fokosPushTargetBinding()` can change it.
+	 */
 	binding: string;
 	/** RPC method name that receives a `PushTargetBatch`. */
 	method: string;
@@ -114,4 +119,56 @@ export function validateTargets(targets: readonly FokosTargetDefinition[]): void
 				invariant(false, () => `fokos/mat: the target kind ${String((target as { kind?: unknown }).kind)} is not known`);
 		}
 	}
+}
+
+const warnedPushBindings = new Set<string>();
+
+/**
+ * The default object of the push target binding `binding`. The order is fixed: first `env[binding]`,
+ * then `exports[binding]`, which is the `ctx.exports` of the Durable Object. When both have the name,
+ * it uses the value of `env` and logs a warning one time for each name in the isolate.
+ */
+export function pushTargetBinding(env: object, exports: object | undefined, binding: string): unknown {
+	const fromEnv = (env as Record<string, unknown>)[binding];
+	const fromExports = (exports as Record<string, unknown> | undefined)?.[binding];
+	if (fromEnv !== undefined && fromExports !== undefined && !warnedPushBindings.has(binding)) {
+		warnedPushBindings.add(binding);
+		console.warn({
+			message: "fokos/mat: env and ctx.exports both have the push target binding, and FokosDB uses the one of env",
+			binding,
+		});
+	}
+	return fromEnv ?? fromExports;
+}
+
+/**
+ * The stub of a push target, from `bound`, the object of the binding of `target`: a service binding,
+ * or the Durable Object `objectName` of a namespace. A push target is not a FokosDB class, so no
+ * jurisdiction and no location hint of the table apply.
+ *
+ * Throws when `bound` is not an object or a function (a `ctx.exports` value is a function), or when
+ * the stub has no function `method`. Each property of a stub is a function, so the check finds only a
+ * binding of the wrong kind, for example a namespace with no `objectName`. A method that the target
+ * does not implement fails at the call.
+ */
+export function pushTargetStub(
+	bound: unknown,
+	target: { binding: string; method: string; objectName?: string },
+): Record<string, (batch: unknown) => Promise<unknown>> {
+	invariant(
+		(typeof bound === "object" && bound !== null) || typeof bound === "function",
+		() =>
+			`fokos/mat: the Worker has no push target binding ${target.binding} in env or ctx.exports, or fokosPushTargetBinding() returned no object`,
+	);
+	let stub: unknown = bound;
+	if (target.objectName !== undefined) {
+		const ns = bound as Partial<DurableObjectNamespace>;
+		invariant(typeof ns.getByName === "function", () => `fokos/mat: the binding ${target.binding} is not a Durable Object namespace`);
+		stub = ns.getByName(target.objectName);
+	}
+	invariant(
+		typeof (stub as Record<string, unknown>)[target.method] === "function",
+		() => `fokos/mat: the binding ${target.binding} has no method ${target.method}`,
+	);
+	return stub as Record<string, (batch: unknown) => Promise<unknown>>;
 }

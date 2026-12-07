@@ -4,7 +4,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
 import { MaterializationStore } from "../../src/server/materialization/materialization-store.js";
 import { isMissingRpcMethod } from "../../src/server/materialization/target-runner.js";
-import { validateTargets, type FokosTargetDefinition, type PushSinkTargetDefinition } from "../../src/server/materialization/targets.js";
+import {
+	pushTargetBinding,
+	validateTargets,
+	type FokosTargetDefinition,
+	type PushSinkTargetDefinition,
+} from "../../src/server/materialization/targets.js";
 import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
 import { captureConsoleError, kb, makeStub, materializationOf, TARGET_WAIT } from "../partition-do/helpers.js";
 import type { ExpressionValue } from "../../src/shared/expression/types.js";
@@ -59,6 +64,38 @@ describe("FokosDBMaterializationDO — push targets", () => {
 			targets: [{ target_id: "sink", kind: "push_sink", epoch: 1, is_batch_open: 0 }],
 			storedTargets: [{ kind: "push_sink", targetId: "sink", binding: "PUSH_SINK_DO", method: "push", objectName: "sink" }],
 		});
+	});
+
+	it("sends each change to a push target that only ctx.exports has, and asks for its binding one time", async () => {
+		const { ctx, rpc } = makeStub({ captureChanges: true });
+		// The Worker exports the class `PushSinkDO`, and env binds it only as `PUSH_SINK_DO`.
+		expect((env as unknown as Record<string, unknown>).PushSinkDO).toBeUndefined();
+		const mat = await withStoredTarget(ctx, { binding: "PushSinkDO", method: "push", objectName: "sink" });
+		const producerId = mat.id.toString();
+		// Count the calls of the override on this instance.
+		await runInDurableObject(mat, (instance: FokosDBMaterializationDO) => {
+			const counted = instance as unknown as { fokosPushTargetBinding: (target: unknown) => unknown; bindingCalls: number };
+			const original = counted.fokosPushTargetBinding.bind(instance);
+			counted.bindingCalls = 0;
+			counted.fokosPushTargetBinding = (target) => {
+				counted.bindingCalls++;
+				return original(target);
+			};
+		});
+
+		await rpc.apiPutItem(ctx, { hashKey: kb("a"), sortKey: kb("s"), data: "one", kind: "text" });
+		await vi.waitFor(
+			async () => expect((await latestPushes(producerId)).a).toMatchObject({ hashKey: "a", revision: 1, deleted: false }),
+			TARGET_WAIT,
+		);
+		await rpc.apiPutItem(ctx, { hashKey: kb("b"), sortKey: kb("s"), data: "two", kind: "text" });
+		await vi.waitFor(async () => expect((await latestPushes(producerId)).b).toMatchObject({ hashKey: "b", revision: 1 }), TARGET_WAIT);
+		// The check and each push use the answer of the first call.
+		const calls = await runInDurableObject(
+			mat,
+			(instance: FokosDBMaterializationDO) => (instance as unknown as { bindingCalls: number }).bindingCalls,
+		);
+		expect(calls).toBe(1);
 	});
 
 	it("a push target whose binding is not in env is stopped with one log, and the partition keeps each change", async () => {
@@ -169,5 +206,35 @@ describe("validateTargets", () => {
 	it("rejects a push projection, which is not supported yet", () => {
 		const projected = { ...push("p"), projection: [] } as FokosTargetDefinition;
 		expect(failure([projected])).toMatch(/projection/);
+	});
+});
+
+describe("pushTargetBinding", () => {
+	it("reads env first, then ctx.exports, and gives undefined when neither has the name", () => {
+		const fromEnv = { from: "env" };
+		const fromExports = { from: "exports" };
+		expect(pushTargetBinding({ ENV_ONLY: fromEnv }, { OTHER: fromExports }, "ENV_ONLY")).toBe(fromEnv);
+		expect(pushTargetBinding({ OTHER: fromEnv }, { ExportOnly: fromExports }, "ExportOnly")).toBe(fromExports);
+		expect(pushTargetBinding({}, undefined, "Missing")).toBeUndefined();
+	});
+
+	it("uses env when both have the name, and warns one time for each name", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const fromEnv = { from: "env" };
+			const both = () => pushTargetBinding({ BothSink: fromEnv }, { BothSink: { from: "exports" } }, "BothSink");
+			expect(both()).toBe(fromEnv);
+			expect(both()).toBe(fromEnv);
+			expect(warn.mock.calls).toEqual([
+				[
+					{
+						message: "fokos/mat: env and ctx.exports both have the push target binding, and FokosDB uses the one of env",
+						binding: "BothSink",
+					},
+				],
+			]);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });

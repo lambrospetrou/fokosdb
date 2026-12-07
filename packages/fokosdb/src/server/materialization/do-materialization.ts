@@ -14,7 +14,7 @@ import type { FokosEnvelope, FokosLifecycle, FokosLocalCall, FokosOperations, Fo
 import type { FokosShardingAction, FokosShardingActions, FokosShardingRpc } from "../../sharding/repartition-types.js";
 import { promotedRoutingHashOf } from "../../sharding/repartition-slice.js";
 import { identityDepth } from "../../sharding/partition-id.js";
-import { materializationStubByName, partitionStubByName, pushTargetStub } from "../../shared/do-stubs.js";
+import { materializationStubByName, partitionStubByName } from "../../shared/do-stubs.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../../shared/namespaces.js";
 import { hostNamespaceResolver } from "../host-namespaces.js";
 import { resolveLimits } from "../../shared/transaction-limits.js";
@@ -40,7 +40,13 @@ import { MaterializationCleanup } from "./materialization-cleanup.js";
 import { MaterializationMigrationHost } from "./materialization-migration-host.js";
 import { maxSplitBytes, promotionFloor, SplitPlanner } from "../../shared/partition/split-planner.js";
 import { TargetRunner } from "./target-runner.js";
-import { validateTargets, type FokosTargetDefinition } from "./targets.js";
+import {
+	pushTargetBinding,
+	pushTargetStub,
+	validateTargets,
+	type FokosTargetDefinition,
+	type PushSinkTargetDefinition,
+} from "./targets.js";
 
 export type { LatestImage } from "./materialization-store.js";
 export type {
@@ -119,6 +125,12 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	 * the next step checks it again.
 	 */
 	readonly #gsiPlans = new Map<string, GsiPlans>();
+	/**
+	 * The object of the binding of each push target, by `targetId`, from `fokosPushTargetBinding()`. The
+	 * stored target list does not change, so the instance asks one time for each target. When the answer
+	 * is undefined, the next call asks again.
+	 */
+	readonly #pushBindings = new Map<string, unknown>();
 	/** The stored target list, read one time for each instance. */
 	#targetList: readonly FokosTargetDefinition[] | undefined;
 	/**
@@ -186,9 +198,9 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 			locationHint: () => this.fokos.policy().locationHint,
 			producerId: () => this.ctx.id.toString(),
 			checkPushTarget: (target) => {
-				pushTargetStub(this.env, target);
+				pushTargetStub(this.#pushBinding(target), target);
 			},
-			push: async (target, batch) => await pushTargetStub(this.env, target)[target.method](batch),
+			push: async (target, batch) => await pushTargetStub(this.#pushBinding(target), target)[target.method](batch),
 			config: () => this.config().targetRunner,
 			scheduleRetry: (runAt) => {
 				this.fokos.scheduleJob(JOB_TARGET_PUSH, runAt).catch((error: unknown) => {
@@ -251,7 +263,7 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 					if (target.kind === "gsi") {
 						this.#gsiPlans.set(target.targetId, checkGsiPlans(this.#store, target));
 					} else {
-						pushTargetStub(this.env, target);
+						pushTargetStub(this.#pushBinding(target), target);
 					}
 				} catch (error) {
 					valid = false;
@@ -598,6 +610,16 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 		return { actorId: this.ctx.id.toString(), ...(identity.kind === "hash" ? { hashDepth: depth } : { rangeDepth: depth }) };
 	}
 
+	/** The object of the binding of `target`, from `#pushBindings`, or from `fokosPushTargetBinding()` the first time. */
+	#pushBinding(target: PushSinkTargetDefinition): unknown {
+		let bound = this.#pushBindings.get(target.targetId);
+		if (bound === undefined) {
+			bound = this.fokosPushTargetBinding(target);
+			this.#pushBindings.set(target.targetId, bound);
+		}
+		return bound;
+	}
+
 	//////////////////////////////
 	// User overridable methods.
 	//////////////////////////////
@@ -609,6 +631,17 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	 */
 	protected fokosTargets(): readonly FokosTargetDefinition[] {
 		return [];
+	}
+
+	/**
+	 * Override to give the object of the binding of a push target, for example a service binding with
+	 * another name. The default reads `this.env[target.binding]` first, and then
+	 * `this.ctx.exports[target.binding]`. When both have the name, the default uses the one of
+	 * `this.env` and logs a warning. The instance calls it one time for each push target, and keeps the
+	 * answer for its life.
+	 */
+	protected fokosPushTargetBinding(target: PushSinkTargetDefinition): unknown {
+		return pushTargetBinding(this.env, this.ctx.exports, target.binding);
 	}
 
 	/**
