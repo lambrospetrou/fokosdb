@@ -14,8 +14,8 @@ import {
 	MAX_PARTITION_VISITS_PER_PAGE,
 	MAX_RESPONSE_BYTES_PER_PAGE,
 } from "../shared/query/page-budget.js";
-import type { PartitionNamespaceKey } from "../shared/partition-context.js";
-import { namespaceFingerprint } from "../shared/do-stubs.js";
+import { testNamespaces, type PartitionNamespaceKey } from "../../test/namespaces.js";
+import { namespaceFingerprint } from "../shared/namespaces.js";
 import { FokosShardingClient } from "../sharding/client.js";
 import type { FokosOperationSpec } from "../sharding/runtime-types.js";
 import { MAX_ITEM_BYTES, MAX_ITEMS_PER_REQUEST } from "../shared/transaction-limits.js";
@@ -1238,6 +1238,20 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 		});
 	});
 
+	describe("FokosDB — the namespaces option", () => {
+		it("keeps the namespaces of the constructor when the caller changes its options object later", async () => {
+			const namespaces = { ...testNamespaces(ns) };
+			const db = new FokosDB({ table: { name: `test.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 }, namespaces });
+			await db.putItem({ hashKey: "k", data: "v" });
+
+			namespaces.partitions = ns === "PARTITION_DO" ? env.CUSTOM_PARTITION_DO : env.PARTITION_DO;
+
+			expect(Object.isFrozen(db.options().namespaces)).toBe(true);
+			expect(db.options().namespaces.partitions).toBe(env[ns]);
+			expect((await db.getItem({ hashKey: "k" })).item?.data).toBe("v");
+		});
+	});
+
 	describe("FokosDB — transaction coordinator pool", () => {
 		it("derives two coordinator roots per root partition", () => {
 			expect(makeDBFor(ns, { rootTreesN: 1 }).options().table.coordinatorRootsN).toBe(2);
@@ -1269,7 +1283,7 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 				await expect(db.destroy()).resolves.toEqual({ ok: true });
 				const table = db.options().table.name;
 				expect(walked).toEqual([
-					{ shardGroup: `fokos.tc.${table}.${namespaceFingerprint(env, ns, undefined)}`, rootTreesN: 4 },
+					{ shardGroup: `fokos.tc.${table}.${namespaceFingerprint(env[ns], undefined)}`, rootTreesN: 4 },
 					{ shardGroup: `fokos.p.${table}`, rootTreesN: 2 },
 				]);
 			} finally {
@@ -1709,12 +1723,11 @@ function makeDBFor(ns: PartitionNamespaceKey, options?: { rootTreesN?: number; c
 	return new FokosDB({
 		table: {
 			name: tableName,
-			ns,
-			nsTx: "TRANSACTION_COORDINATOR_DO",
 			rootTreesN: options?.rootTreesN ?? 1,
 			hashSplitN: 2,
 			coordinatorRootsN: options?.coordinatorRootsN,
 		},
+		namespaces: testNamespaces(ns),
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: options?.maxSizeMb ?? 500 },
 		rangeSplitConditions: { maxSizeMb: 500 },

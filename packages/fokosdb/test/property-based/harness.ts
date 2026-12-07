@@ -27,7 +27,6 @@
 // sized and how a failure replays.
 import { isDeepStrictEqual } from "node:util";
 import { runInDurableObject } from "cloudflare:test";
-import { env } from "cloudflare:workers";
 import fc from "fast-check";
 import { expect } from "vitest";
 import { FokosDB } from "../../src/client/db.js";
@@ -49,6 +48,7 @@ import { MAX_HASH_KEY_BYTES, MAX_SORT_KEY_BYTES } from "../../src/shared/transac
 import type { TransactGetItemResult, TransactWriteItem, TransactWriteOperationResult } from "../../src/shared/transaction-api-types.js";
 import type { DeleteItemResult, PutItemResult, ReadItem } from "../../src/shared/types.js";
 import { testControlledPartitionStub } from "../stub-helpers.js";
+import { testNamespaces } from "../namespaces.js";
 import { controlledCoordinator, partitionRouter } from "../transactions/tx-helpers.js";
 
 // ─── The size of a run ────────────────────────────────────────────────────────
@@ -93,12 +93,13 @@ export function makeTestDB(opts?: { hashSplitMaxSizeMb?: number; rangeSplitMaxSi
 	return new FokosDB({
 		table: {
 			name: `test.pbt.${crypto.randomUUID()}`,
-			ns: opts?.controlled ? "CONTROLLED_PARTITION_DO" : "PARTITION_DO",
-			nsTx: opts?.controlled ? "CONTROLLED_TRANSACTION_COORDINATOR_DO" : "TRANSACTION_COORDINATOR_DO",
 			rootTreesN: 3,
 			hashSplitN: 2,
 			coordinatorRootsN: opts?.controlled ? 1 : undefined,
 		},
+		namespaces: opts?.controlled
+			? testNamespaces("CONTROLLED_PARTITION_DO", "CONTROLLED_TRANSACTION_COORDINATOR_DO")
+			: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO"),
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: opts?.hashSplitMaxSizeMb ?? 500 },
 		rangeSplitConditions: { maxSizeMb: opts?.rangeSplitMaxSizeMb ?? 500 },
@@ -313,7 +314,7 @@ async function untilUnlocked<T>(db: FokosDB, fn: () => Promise<T>): Promise<{ va
  */
 async function describeLock(db: FokosDB, e: unknown): Promise<string> {
 	try {
-		const { ns, nsTx } = db.options().table;
+		const { partitions, transactionCoordinators } = db.options().namespaces;
 		const { attributes, meta } = e as { attributes: { transactionId: string }; meta?: { servedByActorName?: string } };
 		const { transactionId } = attributes;
 		const partitionName = meta?.servedByActorName;
@@ -328,7 +329,7 @@ async function describeLock(db: FokosDB, e: unknown): Promise<string> {
 					Object.entries(queries).map(([name, sql]) => [name, state.storage.sql.exec(sql, transactionId).toArray()]),
 				),
 			}));
-		const partition = await read(env[ns].getByName(partitionName), {
+		const partition = await read(partitions.getByName(partitionName), {
 			transaction: `SELECT transaction_ts, created_at, guarded_at, next_recovery_at, coordinator_json FROM pending_tx_info WHERE transaction_id = ?`,
 			lockRows: `SELECT COUNT(*) AS n FROM pending_transactions WHERE transaction_id = ?`,
 		});
@@ -336,7 +337,7 @@ async function describeLock(db: FokosDB, e: unknown): Promise<string> {
 		const [info] = partition.rows.transaction as { coordinator_json: string }[];
 		if (info) {
 			const coordinatorName = (JSON.parse(info.coordinator_json) as { doName: string }).doName;
-			const coordinator = await read(env[nsTx].getByName(coordinatorName), {
+			const coordinator = await read(transactionCoordinators.getByName(coordinatorName), {
 				transaction: `SELECT state, created_at, completed_at, next_recovery_at FROM tc_state WHERE transaction_id = ?`,
 				participants: `SELECT participant_idx, partition_id, prepare_outcome, commit_outcome, cancel_outcome, error_json FROM tc_participants WHERE transaction_id = ?`,
 			});

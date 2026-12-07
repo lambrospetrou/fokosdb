@@ -32,15 +32,17 @@ export function makeFokosDB(env: Env, tableName: string, partitionOptions?: Part
 	return new FokosDB({
 		table: {
 			name: tableName,
-			ns: "CUSTOM_PARTITION_DO",
-			nsTx: "TRANSACTION_COORDINATOR_DO",
 			rootTreesN: partitionOptions?.rootTreesN ?? DEFAULT_PARTITION_OPTIONS.rootTreesN,
 			hashSplitN: partitionOptions?.hashSplitN ?? DEFAULT_PARTITION_OPTIONS.hashSplitN,
 		},
 		rangeSplitN: partitionOptions?.rangeSplitN ?? DEFAULT_PARTITION_OPTIONS.rangeSplitN,
 		hashSplitConditions: partitionOptions?.hashSplitConditions ?? DEFAULT_PARTITION_OPTIONS.hashSplitConditions,
 		rangeSplitConditions: partitionOptions?.rangeSplitConditions ?? DEFAULT_PARTITION_OPTIONS.rangeSplitConditions,
-		nsAdmin: "FOKOS_ADMIN_DO",
+		namespaces: {
+			partitions: env.CUSTOM_PARTITION_DO,
+			transactionCoordinators: env.TRANSACTION_COORDINATOR_DO,
+			admin: env.FOKOS_ADMIN_DO,
+		},
 		topologyEntrypoint: "FokosDBTopologyCache",
 	});
 }

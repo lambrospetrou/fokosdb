@@ -15,6 +15,8 @@ import type { FokosShardingAction, FokosShardingActions, FokosShardingRpc } from
 import { promotedRoutingHashOf } from "../../sharding/repartition-slice.js";
 import { identityDepth } from "../../sharding/partition-id.js";
 import { materializationStubByName, partitionStubByName, pushTargetStub } from "../../shared/do-stubs.js";
+import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../../shared/namespaces.js";
+import { hostNamespaceResolver } from "../host-namespaces.js";
 import { resolveLimits } from "../../shared/transaction-limits.js";
 import { GsiWriter } from "./gsi-writer.js";
 import { checkGsiPlans, desiredGsiEntry, type GsiPlans } from "./gsi-target.js";
@@ -125,6 +127,8 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	 */
 	#initError?: unknown;
 	readonly #platform: FokosPlatform;
+	/** Finds the namespaces of the table by their fingerprints. */
+	readonly #namespaces: FokosNamespaceResolver;
 
 	/**
 	 * The routingHash seed resolver of this class, from `routingHashBaseSeed` of `fokosConfig()`. It
@@ -136,6 +140,7 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		this.#platform = this.fokosPlatform(ctx);
+		this.#namespaces = hostNamespaceResolver(env, ctx.exports, (req) => this.fokosNamespace(req));
 		this.#store = new MaterializationStore(ctx.storage, {
 			promotionFloor: () => promotionFloor(this.fokos.identity(), this.fokos.policy(), this.config()),
 			isRangeLeaf: () => this.fokos.identity().kind === "range",
@@ -163,7 +168,7 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 				const { topology, rangeConfig, policy, policyVersion } = this.fokos.routeContext();
 				return { topology, rangeConfig, policy, policyVersion };
 			},
-			stub: (routeCtx, doName) => partitionStubByName(env, routeCtx, doName),
+			stub: (routeCtx, doName) => partitionStubByName(this.#namespaces, routeCtx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
 		});
@@ -204,7 +209,7 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 		// The runtime runs the sharding migrations in its own blockConcurrencyWhile, before the host's.
 		this.fokos = new FokosShardingRuntime<FokosDBPolicy, MaterializationOps>({
 			ctx,
-			stub: (routeCtx, doName) => materializationStubByName(env, routeCtx, doName),
+			stub: (routeCtx, doName) => materializationStubByName(this.#namespaces, routeCtx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			hooks: this.hooks(),
 			operations: this.operations(),
@@ -604,6 +609,14 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	 */
 	protected fokosTargets(): readonly FokosTargetDefinition[] {
 		return [];
+	}
+
+	/**
+	 * Override to give the namespace of a request directly. The rules of
+	 * `FokosDBPartitionDO.fokosNamespace` apply.
+	 */
+	protected fokosNamespace(_req: FokosNamespaceRequest): AnyDurableObjectNamespace | undefined {
+		return undefined;
 	}
 
 	/**

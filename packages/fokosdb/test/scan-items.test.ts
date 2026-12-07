@@ -16,6 +16,7 @@ import { kb } from "./partition-do/helpers.js";
 import { TestPartition } from "./partition-do/partition-harness.js";
 import { testRoutingHashSeedResolver } from "./routing-hash.js";
 import { makeDB, partitionRouter } from "./transactions/tx-helpers.js";
+import { testNamespaces } from "./namespaces.js";
 
 type Key = [string, string];
 
@@ -183,7 +184,8 @@ describe("FokosDB scanItems", () => {
 
 	it("reads a promoted key from its range tree once, also when the tree splits between two pages", async () => {
 		const db = new FokosDB({
-			table: { name: `scan.${crypto.randomUUID()}`, ns: "PARTITION_DO", nsTx: "TRANSACTION_COORDINATOR_DO", rootTreesN: 1, hashSplitN: 2 },
+			table: { name: `scan.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
+			namespaces: testNamespaces(),
 			rangeSplitN: 2,
 			rangeSplitConditions: { maxSizeMb: 1 },
 		});

@@ -3,6 +3,7 @@
  * makes one set of objects the way a request does. `client-creation.workerd-bench.ts` times the cases in
  * workerd, and `client-creation-alloc.mjs` counts their heap bytes in Node.
  */
+import { env } from "cloudflare:workers";
 import { FokosDB } from "../../src/client/db.js";
 import { createTableConfig, type FokosDBPolicy } from "../../src/shared/partition-context.js";
 import { FokosShardingClient } from "../../src/sharding/client.js";
@@ -14,7 +15,8 @@ import { itemSpan } from "../../src/sharding/storage-position.js";
 
 // The table options of examples/http-api/src/shared.ts.
 const TABLE_OPTIONS = {
-	table: { name: "bench", ns: "CUSTOM_PARTITION_DO", nsTx: "TRANSACTION_COORDINATOR_DO", rootTreesN: 10, hashSplitN: 4 },
+	table: { name: "bench", rootTreesN: 10, hashSplitN: 4 },
+	namespaces: { partitions: env.CUSTOM_PARTITION_DO, transactionCoordinators: env.TRANSACTION_COORDINATOR_DO },
 	rangeSplitN: 4,
 	hashSplitConditions: { maxSizeMb: 500 },
 	rangeSplitConditions: { maxSizeMb: 500 },

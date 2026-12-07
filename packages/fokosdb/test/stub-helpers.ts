@@ -5,15 +5,14 @@
 import { env } from "cloudflare:workers";
 import type { FokosDBPartitionDO } from "../src/server/do-partition.js";
 import type { FokosDBTransactionCoordinatorDO } from "../src/server/do-transaction-coordinator.js";
-import { tableFingerprint } from "../src/shared/do-stubs.js";
 import {
 	coordinatorShardGroup,
 	createTableConfig,
 	type FokosDBRouteContext,
 	type FokosDBTableConfig,
-	type PartitionNamespaceKey,
-	type TransactionCoordinatorNamespaceKey,
 } from "../src/shared/partition-context.js";
+import { testNamespaces, testResolver, type PartitionNamespaceKey, type TransactionCoordinatorNamespaceKey } from "./namespaces.js";
+import { partitionStubByName } from "../src/shared/do-stubs.js";
 import { FokosRouter } from "../src/sharding/router.js";
 import { COORDINATOR_REF_VERSION, type CoordinatorRef } from "../src/shared/transaction-wire-types.js";
 import type { ControlledPartitionDO } from "./controlled-partition-do.js";
@@ -27,6 +26,11 @@ export function testPartitionStub(
 ): DurableObjectStub<FokosDBPartitionDO> {
 	const namespace: DurableObjectNamespace<FokosDBPartitionDO> = env[ns];
 	return typeof nameOrId === "string" ? namespace.getByName(nameOrId) : namespace.get(nameOrId);
+}
+
+/** The stub of the partition of `ctx`, in the namespace that the policy of `ctx` names. */
+export function testPartitionStubOf(ctx: FokosDBRouteContext): DurableObjectStub<FokosDBPartitionDO> {
+	return partitionStubByName(testResolver, ctx, ctx.doName);
 }
 
 /** A partition of `ControlledPartitionDO`, with the RPCs of its test controls. */
@@ -49,7 +53,8 @@ export function testControlledCoordinatorStub(doName: string): DurableObjectStub
  */
 export function testCoordinatorTable(nsTx: TransactionCoordinatorNamespaceKey = "TRANSACTION_COORDINATOR_DO"): FokosDBTableConfig {
 	return createTableConfig({
-		table: { name: `tc-test.${crypto.randomUUID()}`, ns: "PARTITION_DO", nsTx, rootTreesN: 1, hashSplitN: 2 },
+		table: { name: `tc-test.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
+		namespaces: testNamespaces("PARTITION_DO", nsTx),
 		hashSplitConditions: { maxSizeMb: 100 },
 	});
 }
@@ -62,7 +67,7 @@ export function testCoordinatorContext(
 	nsTx: TransactionCoordinatorNamespaceKey = "TRANSACTION_COORDINATOR_DO",
 	table: FokosDBTableConfig = testCoordinatorTable(nsTx),
 ): FokosDBRouteContext {
-	const shardGroup = coordinatorShardGroup(table.topology, tableFingerprint(env, table));
+	const shardGroup = coordinatorShardGroup(table.topology, table.policy.nsFp);
 	return new FokosRouter(
 		{ ...table.topology, shardGroup },
 		table.rangeConfig,

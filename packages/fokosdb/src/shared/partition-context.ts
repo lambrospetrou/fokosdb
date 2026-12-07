@@ -3,12 +3,10 @@
  * function that validates the options of a table.
  *
  * The sharding code treats the policy as an opaque value. Everything FokosDB-specific that a request
- * must carry is here: the two namespace bindings, the location hint, and the split thresholds.
+ * must carry is here: the namespace fingerprints, the location hint, and the split thresholds.
  */
 // Type-only imports: the emit erases them, so this module carries no runtime dependency on the
-// Durable Object implementations. The namespace-key filter below needs them to match by class
-// identity. A structural alternative collapses to `any` when TypeScript resolves it mid-cycle from
-// do-partition.ts itself.
+// Durable Object implementations. The namespace types below need them to match by class identity.
 import type { FokosDBPartitionDO } from "../server/do-partition.js";
 import type { FokosDBTransactionCoordinatorDO } from "../server/do-transaction-coordinator.js";
 import type { FokosDBMaterializationDO } from "../server/materialization/do-materialization.js";
@@ -19,6 +17,7 @@ import { validatePolicyVersion, validateRangeConfig, validateTopology } from "..
 import { FokosValidationError, VALIDATION_CODES } from "./errors.js";
 import { SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
 import invariant from "./invariant.js";
+import { isDurableObjectNamespace, NAMESPACE_FINGERPRINT_LENGTH, namespaceFingerprint, type FokosNamespaceRole } from "./namespaces.js";
 import { resolveLimits, type FokosDBLimitOverrides, type FokosDBLimits } from "./transaction-limits.js";
 
 export type SplitConditions = {
@@ -26,33 +25,55 @@ export type SplitConditions = {
 	maxSizeMb?: number;
 };
 
-export type PartitionNamespaceKey = {
-	[K in keyof Env]: Env[K] extends DurableObjectNamespace<FokosDBPartitionDO> ? K : never;
-}[keyof Env];
+const NAMESPACE_ROLES = ["partitions", "transactionCoordinators", "materializations", "admin"] as const;
 
-export type TransactionCoordinatorNamespaceKey = {
-	[K in keyof Env]: Env[K] extends DurableObjectNamespace<FokosDBTransactionCoordinatorDO> ? K : never;
-}[keyof Env];
+/** The policy field that holds the fingerprint of the namespace of each role. */
+export const NAMESPACE_FINGERPRINT_FIELDS = {
+	partitions: "nsFp",
+	transactionCoordinators: "nsTxFp",
+	materializations: "nsMatFp",
+	admin: "nsAdminFp",
+} as const satisfies Record<FokosNamespaceRole, keyof FokosDBPolicy>;
 
-export type MaterializationNamespaceKey = {
-	[K in keyof Env]: Env[K] extends DurableObjectNamespace<FokosDBMaterializationDO> ? K : never;
-}[keyof Env];
-
-export type AdminNamespaceKey = {
-	[K in keyof Env]: Env[K] extends DurableObjectNamespace<FokosDBAutoAdminDO> ? K : never;
-}[keyof Env];
+/**
+ * The Durable Object namespaces of a table, from `env` or from `ctx.exports`. The binding names do not
+ * matter: FokosDB stores the fingerprint of each namespace, and each Durable Object finds the
+ * namespace with that fingerprint in its own `env` or `ctx.exports`.
+ *
+ * Give the top-level namespace, as `env` or `ctx.exports` has it. Do not give the result of
+ * `jurisdiction()`: `table.jurisdiction` selects the jurisdiction, and FokosDB applies it.
+ *
+ * Correct: `{ partitions: env.PARTITION_DO }` with `table: { jurisdiction: "eu", ... }`.
+ * Incorrect: `{ partitions: env.PARTITION_DO.jurisdiction("eu") }`. The client can write to the
+ * Durable Objects of this namespace, but the Durable Objects do not find it in `env` or `ctx.exports`,
+ * so each call from one Durable Object to another fails.
+ */
+export type FokosDBNamespaces = {
+	readonly partitions: DurableObjectNamespace<FokosDBPartitionDO>;
+	readonly transactionCoordinators: DurableObjectNamespace<FokosDBTransactionCoordinatorDO>;
+	/** Required when `captureChanges` is true. */
+	readonly materializations?: DurableObjectNamespace<FokosDBMaterializationDO>;
+	/**
+	 * With it, each partition and coordinator reports its completed repartitions to the admin Durable
+	 * Object of its shard group, `topologyAdminName(shardGroup)`, and `destroy` resets the topology. Keep
+	 * the same namespace for the life of the table. Required when `topologyEntrypoint` is set.
+	 */
+	readonly admin?: DurableObjectNamespace<FokosDBAutoAdminDO>;
+};
 
 /**
  * What FokosDB needs on every partition and coordinator, beside the topology. Only a request with a
- * higher `policyVersion` replaces it. The exception is `ns`, `nsTx` and `nsMat`: a change to those
+ * higher `policyVersion` replaces it. The exception is `nsFp`, `nsTxFp` and `nsMatFp`: a change to those
  * selects another Durable Object namespace, which an object inside the old namespace cannot detect,
  * so a shard group must keep them for life.
  */
 export type FokosDBPolicy = {
-	ns: PartitionNamespaceKey;
-	nsTx: TransactionCoordinatorNamespaceKey;
-	/** The binding of the `FokosDBMaterializationDO` namespace. Present when the table has one. Never change it. */
-	nsMat?: MaterializationNamespaceKey;
+	/** The fingerprint of the `FokosDBPartitionDO` namespace. */
+	nsFp: string;
+	/** The fingerprint of the `FokosDBTransactionCoordinatorDO` namespace. */
+	nsTxFp: string;
+	/** The fingerprint of the `FokosDBMaterializationDO` namespace. Present when the table has one. Never change it. */
+	nsMatFp?: string;
 	/**
 	 * The location hint for the Durable Objects of this table. It is best-effort placement advice for
 	 * the first time each object spawns. It is not part of the identity of an object.
@@ -70,9 +91,9 @@ export type FokosDBPolicy = {
 	 * without capture sends no extra bytes.
 	 */
 	captureChanges?: true;
-	/** The binding of the `FokosDBAutoAdminDO` namespace. Absent: no partition or coordinator reports its repartitions. */
-	nsAdmin?: AdminNamespaceKey;
-	/** The export name of the `FokosDBTopologyCache` entrypoint. Absent: no caller reads the topology. Needs `nsAdmin`. */
+	/** The fingerprint of the `FokosDBAutoAdminDO` namespace. Absent: no partition or coordinator reports its repartitions. */
+	nsAdminFp?: string;
+	/** The export name of the `FokosDBTopologyCache` entrypoint. Absent: no caller reads the topology. Needs `nsAdminFp`. */
 	topologyEntrypoint?: string;
 };
 
@@ -85,20 +106,14 @@ export type FokosDBRouteContext = FokosRouteContext<FokosDBPolicy>;
  */
 export const RESERVED_SHARD_GROUP_PREFIX = "fokos.";
 
-/**
- * The length of a namespace fingerprint: the base64url form, with no padding, of the 32 bytes of a
- * Durable Object ID. The alphabet has no "." and no "~".
- */
-export const NAMESPACE_FINGERPRINT_LENGTH = 43;
-
 const PARTITION_SHARD_GROUP_PREFIX = `${RESERVED_SHARD_GROUP_PREFIX}p.`;
 const COORDINATOR_SHARD_GROUP_PREFIX = `${RESERVED_SHARD_GROUP_PREFIX}tc.`;
 const MATERIALIZATION_SHARD_GROUP_PREFIX = `${RESERVED_SHARD_GROUP_PREFIX}m.`;
 
 /**
  * The coordinator group of a table, `fokos.tc.<tableName>.<fp>`, from the partition group of the table.
- * `fp` is the fingerprint of the `ns` namespace of the table. Two tables with the same name on two `ns`
- * namespaces thus get different coordinators, also when they share one `nsTx` namespace.
+ * `fp` is the fingerprint of the partition namespace of the table, `nsFp`. Two tables with the same name in
+ * two partition namespaces thus get different coordinators, also when they share one coordinator namespace.
  */
 export function coordinatorShardGroup(topology: FokosTopology, fp: string): string {
 	return `${COORDINATOR_SHARD_GROUP_PREFIX}${tableNameOf(topology)}.${checkedFingerprint(fp)}`;
@@ -121,7 +136,7 @@ export function partitionShardGroupOfCoordinator(coordinatorGroup: string): stri
 
 /**
  * The materialization group of a table, `fokos.m.<tableName>.<fp>`, from the partition group of the
- * table. `fp` is the fingerprint of the `ns` namespace of the table, as in `coordinatorShardGroup`.
+ * table. `fp` is the fingerprint of the partition namespace of the table, as in `coordinatorShardGroup`.
  */
 export function materializationShardGroup(topology: FokosTopology, fp: string): string {
 	return `${MATERIALIZATION_SHARD_GROUP_PREFIX}${tableNameOf(topology)}.${checkedFingerprint(fp)}`;
@@ -210,7 +225,7 @@ export function gsiLimits(base: FokosDBLimits): FokosDBLimits {
  * no materialization group.
  */
 export function gsiTableConfig(table: FokosDBTableConfig, indexName: string): FokosDBTableConfig {
-	const { captureChanges: _capture, nsMat: _nsMat, ...policy } = table.policy;
+	const { captureChanges: _capture, nsMatFp: _nsMatFp, ...policy } = table.policy;
 	return {
 		...table,
 		topology: { ...table.topology, shardGroup: gsiShardGroup(table.topology, indexName) },
@@ -324,6 +339,20 @@ export function baseTableName(topology: FokosTopology): string {
 		: tableNameOf(topology);
 }
 
+/** The table name, from a partition, coordinator, materialization, or GSI shard group of the table. */
+export function tableNameOfShardGroup(shardGroup: string): string {
+	if (shardGroup.startsWith(COORDINATOR_SHARD_GROUP_PREFIX)) {
+		return shardGroup.slice(COORDINATOR_SHARD_GROUP_PREFIX.length, -(NAMESPACE_FINGERPRINT_LENGTH + 1));
+	}
+	if (isGsiShardGroup(shardGroup)) {
+		// `fokos.gsiv1.<n>.<tableName>.<indexName>`, with `<n>` the length of the table name.
+		const dot = shardGroup.indexOf(".", GSI_SHARD_GROUP_PREFIX.length);
+		const start = dot + 1;
+		return shardGroup.slice(start, start + Number(shardGroup.slice(GSI_SHARD_GROUP_PREFIX.length, dot)));
+	}
+	return baseTableName({ shardGroup } as FokosTopology);
+}
+
 function tableNameOf(topology: FokosTopology): string {
 	invariant(
 		topology.shardGroup.startsWith(PARTITION_SHARD_GROUP_PREFIX),
@@ -347,20 +376,15 @@ export type FokosDBTableConfig = {
  * The identity of a table. FokosDB derives the Durable Object names of the table from these values,
  * so they must never change after the table has data.
  *
- * A change to `name`, `ns`, `nsTx` or `jurisdiction` sends every request to other, empty Durable
- * Objects. A change to `rootTreesN`, `hashSplitN` or `coordinatorRootsN` makes the existing partitions
- * or coordinators reject each request with `partition_context_mismatch`. In each case the data of the
+ * A change to `name`, `jurisdiction`, or the `partitions` or `transactionCoordinators` namespace of
+ * `FokosTableOptions.namespaces` sends every request to other, empty Durable Objects. A change to
+ * `rootTreesN`, `hashSplitN` or `coordinatorRootsN` makes the existing partitions or coordinators
+ * reject each request with `partition_context_mismatch`. In each case the data of the
  * table does not change, but the client can no longer reach it.
  */
 export type FokosTableIdentity = {
 	/** The name of the table. It must not start with `"fokos."`. */
 	readonly name: string;
-	/** The binding of the `FokosDBPartitionDO` namespace. */
-	readonly ns: PartitionNamespaceKey;
-	/** The binding of the `FokosDBTransactionCoordinatorDO` namespace. */
-	readonly nsTx: TransactionCoordinatorNamespaceKey;
-	/** The binding of the `FokosDBMaterializationDO` namespace. Required when `captureChanges` is true. */
-	readonly nsMat?: MaterializationNamespaceKey;
 	/** The number of root partitions, from 1 to 65,000. A hash of the hash key selects one. */
 	readonly rootTreesN: number;
 	/** The number of children of each hash split, from 2 to 255. */
@@ -385,6 +409,14 @@ export type FokosTableOptions = {
 	 * The identity of the table. Never change these values after the table has data.
 	 **/
 	table: FokosTableIdentity;
+
+	/**
+	 * WARNING:: DO NOT EVER change a namespace after the table has data. Another namespace holds other,
+	 * empty Durable Objects. A new binding name for the same namespace is safe.
+	 *
+	 * The Durable Object namespaces of the table.
+	 */
+	namespaces: FokosDBNamespaces;
 
 	/**
 	 * The location hint for the Durable Objects of this table. It is best-effort placement advice for
@@ -417,17 +449,10 @@ export type FokosTableOptions = {
 	 */
 	captureChanges?: boolean;
 	/**
-	 * The binding of the `FokosDBAutoAdminDO` namespace, for example `"FOKOS_ADMIN_DO"`. With it, each
-	 * partition and coordinator reports its completed repartitions to the admin Durable Object of its
-	 * shard group, `topologyAdminName(shardGroup)`, and `destroy` resets the topology. Keep the same
-	 * value for the life of the table.
-	 */
-	nsAdmin?: AdminNamespaceKey;
-	/**
 	 * The export name of the `FokosDBTopologyCache` entrypoint, for example `"FokosDBTopologyCache"`. The
 	 * Worker must re-export the entrypoint from its main module, and use a compatibility date of
 	 * 2025-11-17 or later (or the `enable_ctx_exports` compatibility flag). With it, the clients, the partitions and the coordinators read the encoded
-	 * topology of the table, and send each request to the deepest known partition. It needs `nsAdmin`.
+	 * topology of the table, and send each request to the deepest known partition. It needs `namespaces.admin`.
 	 */
 	topologyEntrypoint?: string;
 	/**
@@ -468,8 +493,18 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	if (opts.captureChanges !== undefined && typeof opts.captureChanges !== "boolean") {
 		throw invalid("captureChanges", opts.captureChanges, "captureChanges must be a boolean");
 	}
-	if (opts.captureChanges === true && !table.nsMat) {
-		throw invalid("table.nsMat", table.nsMat, "table.nsMat must be provided when captureChanges is true");
+	const { namespaces } = opts;
+	for (const role of NAMESPACE_ROLES) {
+		const ns: unknown = namespaces?.[role];
+		const required = role === "partitions" || role === "transactionCoordinators";
+		if ((ns !== undefined || required) && !isDurableObjectNamespace(ns)) {
+			// The error holds the type tag, for example "[object Fetcher]". The value itself cannot cross RPC,
+			// and `String(ns)` throws for an object with no prototype.
+			throw invalid(`namespaces.${role}`, Object.prototype.toString.call(ns), `namespaces.${role} must be a Durable Object namespace`);
+		}
+	}
+	if (opts.captureChanges === true && namespaces.materializations === undefined) {
+		throw invalid("namespaces.materializations", undefined, "namespaces.materializations must be provided when captureChanges is true");
 	}
 	const topology: FokosTopology = {
 		shardGroup: `${PARTITION_SHARD_GROUP_PREFIX}${table.name}`,
@@ -501,20 +536,21 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	if (limits !== undefined) {
 		resolveLimits(limits);
 	}
-	if (opts.topologyEntrypoint !== undefined && opts.nsAdmin === undefined) {
-		throw invalid("topologyEntrypoint", opts.topologyEntrypoint, "topologyEntrypoint needs nsAdmin");
+	if (opts.topologyEntrypoint !== undefined && namespaces.admin === undefined) {
+		throw invalid("topologyEntrypoint", opts.topologyEntrypoint, "topologyEntrypoint needs namespaces.admin");
 	}
 
+	const { jurisdiction } = table;
 	const policy: FokosDBPolicy = {
-		ns: table.ns,
-		nsTx: table.nsTx,
-		...(table.nsMat === undefined ? {} : { nsMat: table.nsMat }),
+		nsFp: namespaceFingerprint(namespaces.partitions, jurisdiction),
+		nsTxFp: namespaceFingerprint(namespaces.transactionCoordinators, jurisdiction),
+		...(namespaces.materializations === undefined ? {} : { nsMatFp: namespaceFingerprint(namespaces.materializations, jurisdiction) }),
 		hashSplitConditions,
 		rangeSplitConditions,
 		...(opts.locationHint === undefined ? {} : { locationHint: opts.locationHint }),
 		...(limits === undefined ? {} : { limits }),
 		...(opts.captureChanges === true ? { captureChanges: true as const } : {}),
-		...(opts.nsAdmin === undefined ? {} : { nsAdmin: opts.nsAdmin }),
+		...(namespaces.admin === undefined ? {} : { nsAdminFp: namespaceFingerprint(namespaces.admin, jurisdiction) }),
 		...(opts.topologyEntrypoint === undefined ? {} : { topologyEntrypoint: opts.topologyEntrypoint }),
 	};
 	const policyVersion = opts.policyVersion ?? 0;

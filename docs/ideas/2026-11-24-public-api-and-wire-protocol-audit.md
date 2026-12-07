@@ -111,8 +111,10 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
 
 ### 2.4 Client-Server Wire Protocol and Configuration Issues
 
-18. **Caller `env` binding names on the wire and module-global `cloudflare:workers` imports** (`client/db.ts`, `shared/partition-context.ts`, `shared/do-stubs.ts`, `server/admin-outbox.ts`, `shared/topology-hooks.ts`).
+18. (DONE) **Caller `env` binding names on the wire and module-global `cloudflare:workers` imports** (`client/db.ts`, `shared/partition-context.ts`, `shared/do-stubs.ts`, `server/admin-outbox.ts`, `shared/topology-hooks.ts`).
     `new FokosDB(options)` reads module-global `env`, `exports`, and `waitUntil`. `FokosDBPolicy` carries caller `env` property names (`ns`, `nsTx`, `nsMat`, `nsAdmin`) on every RPC and persists them in storage. Server Durable Objects look up those exact names on their own `env`, which fails across separate Worker scripts with different binding names or `ctx.exports`-only Workers. `admin-outbox.ts` and `topology-hooks.ts` also read module-global `env` instead of `this.env`.
+
+    M1 of [the runtime namespace resolution RFC](2026-11-21-runtime-namespace-resolution.md) fixes it. `new FokosDB(options)` takes the namespace objects in `options.namespaces`, and the policy carries their fingerprints (`nsFp`, `nsTxFp`, `nsMatFp`, `nsAdminFp`). Each Durable Object and the `FokosDBTopologyCache` entrypoint find the namespace with that fingerprint in their own `env` and `ctx.exports`, and `admin-outbox.ts` and `topology-hooks.ts` get that resolver. No code reads the module-global `env`. The client still reads the module-global `exports`, for the `topologyEntrypoint` export name, and `waitUntil`: both are the same in each Worker script.
 
 19. (DONE) **Equal `policyVersion` overwrites stored policy on the request path** (`sharding/runtime.ts`).
     When `routeCtx.policyVersion === stored.policyVersion` and the policy differs, `#ensureIdentity` overwrites `__fokos/policy` synchronously. Two Workers at the same `policyVersion` (default `0`) with different options rewrite SQLite on alternating requests and can turn `captureChanges` off.

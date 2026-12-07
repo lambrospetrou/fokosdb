@@ -126,7 +126,7 @@ export class WorkloadRunnerDO extends DurableObject<Env> {
 		const metrics = this.#metrics();
 		try {
 			const start = Date.now();
-			await makeFokosDB(this.#names).destroy();
+			await makeFokosDB(this.env, this.#names).destroy();
 			this.ctx.storage.kv.delete(`seeded:${name}`);
 			this.#tracker?.reset();
 			metrics.point("cleanup", [Date.now() - start]);
@@ -187,7 +187,7 @@ export class WorkloadRunnerDO extends DurableObject<Env> {
 		const resolved = resolveParams(workload.defaults, params);
 		const counts = { ops: 0, errors: 0 };
 		const scope: RunScope = {
-			db: makeFokosDB(this.#names),
+			db: makeFokosDB(this.env, this.#names),
 			names: this.#names,
 			params: resolved,
 			kv: this.ctx.storage.kv,

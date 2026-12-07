@@ -7,8 +7,15 @@
  */
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { topologyAdminStub, type TopologyAdminAddress } from "../shared/do-stubs.js";
-import { routingHashTopologyAdminName, NAMESPACE_FINGERPRINT_LENGTH, topologyAdminName } from "../shared/partition-context.js";
+import {
+	NAMESPACE_FINGERPRINT_LENGTH,
+	type AnyDurableObjectNamespace,
+	type FokosNamespaceRequest,
+	type FokosNamespaceResolver,
+} from "../shared/namespaces.js";
+import { routingHashTopologyAdminName, topologyAdminName } from "../shared/partition-context.js";
 import { fokosTopologyEntrypointFetch } from "../sharding/topology-keeper.js";
+import { hostNamespaceResolver } from "./host-namespaces.js";
 
 /** `max-age` of a topology answer, in seconds. */
 const TOPOLOGY_MAX_AGE_S = 10;
@@ -18,6 +25,17 @@ const TOPOLOGY_STALE_WHILE_REVALIDATE_S = 600;
 const ROUTING_HASH_NAME_SUFFIX_LENGTH = 20;
 
 export class FokosDBTopologyCache extends WorkerEntrypoint<Env, TopologyAdminAddress> {
+	/** Finds the admin namespace by its fingerprint. */
+	readonly #namespaces: FokosNamespaceResolver = hostNamespaceResolver(this.env, this.ctx.exports, (req) => this.fokosNamespace(req));
+
+	/**
+	 * Override to give the admin namespace directly. The rules of `FokosDBPartitionDO.fokosNamespace`
+	 * apply.
+	 */
+	protected fokosNamespace(_req: FokosNamespaceRequest): AnyDurableObjectNamespace | undefined {
+		return undefined;
+	}
+
 	async fetch(request: Request): Promise<Response> {
 		const address = this.ctx.props;
 		return await fokosTopologyEntrypointFetch(request, {
@@ -31,7 +49,7 @@ export class FokosDBTopologyCache extends WorkerEntrypoint<Env, TopologyAdminAdd
 				if (name !== address.name) {
 					throw new Error(`the topology that the request reads does not belong to the admin Durable Object ${address.name}`);
 				}
-				return topologyAdminStub(this.env, address);
+				return topologyAdminStub(this.#namespaces, address, shardGroup);
 			},
 			maxAgeS: TOPOLOGY_MAX_AGE_S,
 			staleWhileRevalidateS: TOPOLOGY_STALE_WHILE_REVALIDATE_S,

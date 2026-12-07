@@ -2,7 +2,9 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { expect, vi } from "vitest";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
-import { testControlledPartitionStub, testPartitionStub } from "../stub-helpers.js";
+import { testControlledPartitionStub, testPartitionStubOf } from "../stub-helpers.js";
+import { env } from "cloudflare:workers";
+import { namespaceFingerprint } from "../../src/shared/namespaces.js";
 import type { ControlledPartitionDO } from "../controlled-partition-do.js";
 import type { GetItemRpcRequest, PutItemRpcRequest } from "../../src/server/do-partition.js";
 import { DEFAULT_PARTITION_CONFIG } from "../../src/server/host-config.js";
@@ -89,7 +91,7 @@ export class TestPartition {
 
 	private constructor(ctx: FokosDBRouteContext, stub?: DurableObjectStub<FokosDBPartitionDO>, rangeHashKey: string | null = null) {
 		this.ctx = ctx;
-		this.stub = stub ?? testPartitionStub(ctx.doName, ctx.policy.ns);
+		this.stub = stub ?? testPartitionStubOf(ctx);
 		this.rpc = openedRpc(this.stub);
 		this.rangeHashKey = rangeHashKey;
 	}
@@ -105,7 +107,7 @@ export class TestPartition {
 
 	/** The test controls of this partition. The partition must be in the `CONTROLLED_NS` namespace. */
 	get controlled(): DurableObjectStub<ControlledPartitionDO> {
-		if (this.ctx.policy.ns !== CONTROLLED_NS) {
+		if (this.ctx.policy.nsFp !== namespaceFingerprint(env[CONTROLLED_NS], undefined)) {
 			throw new Error(
 				`${this.doName}: a test control needs a partition in ${CONTROLLED_NS}; create the partition with { ns: CONTROLLED_NS }`,
 			);

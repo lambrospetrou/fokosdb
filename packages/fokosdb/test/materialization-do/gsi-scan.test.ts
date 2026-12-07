@@ -2,17 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import { FokosDB } from "../../src/client/db.js";
 import type { GsiScanItemsOptions } from "../../src/shared/types.js";
 import { TARGET_WAIT } from "../partition-do/helpers.js";
+import { testNamespaces } from "../namespaces.js";
 
 function makeDB() {
 	return new FokosDB({
 		table: {
 			name: `gsiscan.${crypto.randomUUID()}`,
-			ns: "PARTITION_DO",
-			nsTx: "TRANSACTION_COORDINATOR_DO",
-			nsMat: "GSI_MATERIALIZATION_DO",
 			rootTreesN: 2,
 			hashSplitN: 2,
 		},
+		namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO"),
 		captureChanges: true,
 	});
 }

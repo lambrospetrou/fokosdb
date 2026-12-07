@@ -39,14 +39,14 @@ This is a pnpm workspace. Run the scripts of the root `package.json` from the re
 - **`FokosDBPartitionDO`** — one DO for each partition. It holds items in SQLite, serves single-item operations, is a participant in 2PC, and splits when it grows past its size cap.
 - **`FokosDBTransactionCoordinatorDO`** — drives 2PC for a write transaction. The idempotency token routes to it. Coordinators also split when they grow.
 - **`FokosDBMaterializationDO`** — keeps the latest image of each changed item of a table, and sends the changes to its GSIs and push targets. A partition exports its committed changes to it in the background, so a GSI is eventually consistent with its base table.
-- **`FokosDBAutoAdminDO`** — holds the topology of each shard group of a table, for example its partitions or its coordinators. The `nsAdmin` table option names its binding.
+- **`FokosDBAutoAdminDO`** — holds the topology of each shard group of a table, for example its partitions or its coordinators. The `namespaces.admin` option of the table gives its namespace.
 - **`FokosDBTopologyCache`** — a cached Worker entrypoint that serves the topology of a shard group from its admin DO, so that callers do not all read the admin DO. The `topologyEntrypoint` table option names it.
 - **`FokosDB`** — the client. It sends a single-partition operation to its partition, a multi-partition write to a coordinator, and drives a multi-partition read itself.
 - **`FokosShardingRuntime`** — the sharding library that the partition, coordinator, and materialization DOs host. It owns identity, routing, route caches, repartition, and the alarm. The host class owns its schema and its operations.
 
 Invariants:
 
-- **`PartitionContext` travels in every RPC**, because Workers RPC cannot configure a DO when it starts. Get a DO namespace or stub only through `shared/do-stubs.ts`, because it applies the jurisdiction.
+- **`PartitionContext` travels in every RPC**, because Workers RPC cannot configure a DO when it starts. Get a DO namespace or stub only through `shared/do-stubs.ts`, because it applies the jurisdiction. The policy holds a fingerprint of each namespace, not a binding name, and a DO finds the namespace in its `env` or `ctx.exports` through `server/host-namespaces.ts`.
 - **The DO name is the address of the data.** Never change its encoding.
 - **`hashSplitN` and `rootTreesN` must never change after initialization.** A change breaks routing and loses data.
 - A partition ID is opaque. Read it only through `PartitionIdHelper`.

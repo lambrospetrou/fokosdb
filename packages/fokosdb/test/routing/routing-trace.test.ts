@@ -13,7 +13,8 @@ import { describe, expect, it, vi } from "vitest";
 import { FokosDB, type FokosDBOptions } from "../../src/client/db.js";
 import type { FokosMeta } from "../../src/shared/types.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
-import { namespaceFingerprint } from "../../src/shared/do-stubs.js";
+import { namespaceFingerprint } from "../../src/shared/namespaces.js";
+import { testNamespaces } from "../namespaces.js";
 import { topologyAdminName } from "../../src/shared/partition-context.js";
 import { parseHashBody } from "../../src/sharding/topology-codec.js";
 import type { FokosTopologyRead } from "../../src/sharding/topology-keeper.js";
@@ -47,7 +48,7 @@ function recordStubs(): { calls: string[]; stop: () => void } {
 
 /** The number of hash partitions that the admin of the shard group knows. */
 async function servedBitCount(shardGroup: string): Promise<number> {
-	const admin = env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(env, "PARTITION_DO", undefined)));
+	const admin = env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(env.PARTITION_DO, undefined)));
 	const read = (await admin.getTopology(shardGroup)) as FokosTopologyRead;
 	return "body" in read ? parseHashBody((read as { body: Uint8Array }).body).bitCount : 0;
 }
@@ -89,11 +90,11 @@ describe("the route of each operation through a partition tree", () => {
 			rangeSplitN: 2,
 			hashSplitConditions: { maxSizeMb: 1 },
 			rangeSplitConditions: { maxSizeMb: 1 },
-			nsAdmin: "FOKOS_ADMIN_DO" as const,
+			namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", undefined, true),
 			topologyEntrypoint: "FokosDBTopologyCache",
 		};
 		const options = (extra: Partial<FokosDBOptions>): FokosDBOptions => ({
-			table: { name: tableName, ns: "PARTITION_DO", nsTx: "TRANSACTION_COORDINATOR_DO", rootTreesN: 1, hashSplitN: 2 },
+			table: { name: tableName, rootTreesN: 1, hashSplitN: 2 },
 			...shared,
 			...extra,
 		});

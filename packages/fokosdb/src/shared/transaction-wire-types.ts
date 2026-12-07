@@ -69,7 +69,7 @@ export const COORDINATOR_REF_VERSION = 1;
  * `recoverTransactionForParticipant` with it. A new field needs no schema change. A change that an
  * older reader cannot read increments `v`.
  *
- * The reference has no namespace and no jurisdiction. The coordinators of a table use the `nsTx`
+ * The reference has no namespace and no jurisdiction. The coordinators of a table use the `nsTxFp`
  * namespace and the jurisdiction of the table, so the partition uses its own values. The coordinator
  * loads its route context from its own storage.
  */

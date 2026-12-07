@@ -2,7 +2,6 @@
  * Measures the storage and the SQLite row writes of GSI materialization in workerd.
  * `pnpm bench:workerd` runs it. The numbers are from the local runtime, not from production.
  */
-import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
 import { partitionStubByName } from "../../src/shared/do-stubs.js";
@@ -12,6 +11,7 @@ import { FokosRouter } from "../../src/sharding/router.js";
 import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { kb, makeStub, materializationOf } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import { testResolver } from "../namespaces.js";
 
 const ROWS = 20_000;
 
@@ -41,7 +41,7 @@ function gsiRoot(base: FokosDBRouteContext, indexName: string, hashKey: string) 
 		table.policyVersion,
 		testRoutingHashSeedResolver,
 	).rootContext(kb(hashKey));
-	return { ctx, stub: partitionStubByName(env, ctx, ctx.doName) };
+	return { ctx, stub: partitionStubByName(testResolver, ctx, ctx.doName) };
 }
 
 it("row sizes", async () => {

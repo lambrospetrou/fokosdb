@@ -4,7 +4,8 @@
 **Date:** 2026-11-21
 **Author:** Lambros Petrou
 
-**Status:** Design only. Nothing is built.
+**Status:** M1 is built, with the `fokosNamespace()` override of M3. M2, the `resolveNamespace` option of M3, and M4
+are not built.
 
 ## Table of contents
 
@@ -46,13 +47,15 @@ Two limits follow from the `env` name.
   names in `env` and camelCase export names. A lookup that tries `env[name]` and then `exports[name]` cannot find a
   namespace whose two names differ.
 
-A local experiment in workerd measured the `ctx.exports` namespace API. The values are function-typed
-`LoopbackServiceStub` objects with `idFromName`, `getByName`, `get`, and `jurisdiction`. Exports that are not Durable
-Object namespaces expose the same method names, so a resolver must call `idFromName("fokos.fingerprint")` and require a
-synchronous 64-hex result. The same class gives the same namespace fingerprint through `env` and through
-`ctx.exports`, and two `env` bindings to one class give the same fingerprint. A namespace through `ctx.exports`
-supports `jurisdiction()` and gives the same fingerprint as the same namespace through `env`. Section 8 lists the
-measured costs.
+A local experiment in workerd measured the `ctx.exports` namespace API. A Durable Object namespace in `ctx.exports`
+has `idFromName`, `getByName`, `get`, and `jurisdiction`. A service binding in `env` and a `WorkerEntrypoint` export
+in `ctx.exports` answer every property name with an RPC method, so a call to `idFromName` on them sends a real RPC.
+Thus a resolver must not call a method on a value before it knows that the value is a namespace. The type tag of the
+value, `Object.prototype.toString`, tells it without a property read: `[object DurableObjectNamespace]` in `env` and
+`[object LoopbackDurableObjectNamespace]` in `ctx.exports`. The same class gives the same namespace fingerprint
+through `env` and through `ctx.exports`, and two `env` bindings to one class give the same fingerprint. A namespace
+through `ctx.exports` supports `jurisdiction()` and gives the same fingerprint as the same namespace through `env`.
+Section 8 lists the measured costs.
 
 ## 2. Goals and requirements
 
@@ -75,7 +78,8 @@ In scope:
   fingerprints of the new namespace through the normal policy-overwrite path. Its own namespace must need nothing
   stored at all. Milestone M4 covers it.
 - The client must not import a Durable Object class as a runtime value. The client bundle budget must hold.
-- Resolution must not scan `env` or `ctx.exports` on every request. Each isolate resolves each fingerprint once.
+- Resolution must not scan `env` or `ctx.exports` on every request. Each isolate resolves each fingerprint once, and
+  computes the fingerprint of each namespace object once.
 - The push target binding of `FokosDBMaterializationDO` must resolve through `env` and `ctx.exports` too. It has no
   fingerprint and no identity rules, so it gets a different mechanism, in milestone M2.
 
@@ -90,17 +94,20 @@ Out of scope:
 ## 3. Milestones
 
 - **M1 — Namespace fingerprints in the policy.** `FokosDBPolicy` carries `nsFp`, `nsTxFp`, `nsMatFp`, and `nsAdminFp`
-  in place of the binding names. `FokosDBOptions` gets `namespaces`, and `FokosTableIdentity` drops the binding
-  names. `src/shared/do-stubs.ts` resolves a namespace from a fingerprint by a scan of `env` and `ctx.exports` of the
-  host. `src/server/admin-outbox.ts` and `src/shared/topology-hooks.ts` get the scan from the host, not from the
-  ambient `env`. `ParticipantCoordinatorAddress`, `TopologyAdminAddress`, and the Durable Object classes change to
-  match. The change is breaking: stored binding names are never read. Section 4.2.6 covers the deployment.
+  in place of the binding names. `FokosTableOptions` gets a required `namespaces`, and `FokosTableIdentity` drops the
+  binding names. `src/shared/do-stubs.ts` gets each namespace from a resolver. `src/server/host-namespaces.ts` builds
+  the resolver of a Durable Object or of the topology entrypoint: a scan of `env` and `ctx.exports` of the host.
+  `src/server/admin-outbox.ts` and `src/shared/topology-hooks.ts` get the resolver from the host, not from the ambient
+  `env`. `ParticipantCoordinatorAddress`, `TopologyAdminAddress`, and the Durable Object classes change to match.
+  M1 also builds the `fokosNamespace(req)` override of M3, because a subclass is the only place to add it later. The
+  change is breaking: stored binding names are never read. Section 4.2.6 covers the deployment.
 - **M2 — Push target binding override.** `FokosDBMaterializationDO` gets a protected `fokosPushTargetBinding(target)`
   method. The default reads `env[target.binding]` and then `exports[target.binding]`. `pushTargetStub` takes the
   resolved binding. Section 4.2.8 covers it.
 - **M3 — Resolver callback.** `FokosDBOptions` gets `resolveNamespace`, and each Durable Object class and the
   `FokosDBTopologyCache` entrypoint get a protected `fokosNamespace(req)` method. Both are the escape hatch for a
-  namespace that the scan cannot find. Build M3 when a deployment needs it. Sections 4.2.2, 4.2.3, and 4.2.4 cover it.
+  namespace that the scan cannot find. M1 builds `fokosNamespace(req)`. Build `resolveNamespace` when a deployment
+  needs it. Sections 4.2.2, 4.2.3, and 4.2.4 cover it.
 - **M4 — Restore into a different namespace.** `CoordinatorRef` gets a version 2 with `nsTxFp`. A Durable Object finds
   its own namespace through the `ctx.id` check. The restore flow writes `__fokos/identity` and `__fokos/policy` of each
   clone, and a `__fokosdb/restored` marker starts the SQL fixup that clears the fence tables. Section 4.2.9 covers it.
@@ -121,9 +128,9 @@ same namespace.
 The change replaces each stored binding name with the stored fingerprint of that namespace. The client computes the
 fingerprints from the namespace objects it is configured with. Each host — the client, a partition, a coordinator, a
 materialization partition, the topology entrypoint — resolves "the namespace whose fingerprint matches" by a scan of
-`env` and `ctx.exports`. A candidate matches when `idFromName("fokos.fingerprint")` on it, after `jurisdiction()`,
-equals the stored fingerprint. A wrong answer cannot match, so a resolution failure is a missing namespace, never a
-wrong namespace.
+`env` and `ctx.exports`. A candidate is a value with a namespace type tag. It matches when
+`idFromName("fokos.fingerprint")` on it, after `jurisdiction()`, equals the stored fingerprint. A wrong answer cannot
+match, so a resolution failure is a missing namespace, never a wrong namespace.
 
 In M3, a `resolveNamespace` callback is the escape hatch. It gets the role, the table name, the shard group, the
 jurisdiction, and the expected fingerprint. It returns a namespace, or `undefined` to fall back to the scan. The
@@ -157,20 +164,29 @@ does today. `createTableConfig` computes the fingerprints and puts them in the p
 
 #### 4.2.2 The resolver
 
-M1 builds the scan: steps 2 and 3 of the resolution order below. M3 adds the `FokosNamespaceRequest` type, the
-callback, and step 1.
+M1 builds the `FokosNamespaceRequest` type, the resolution order below, and step 1 for the `fokosNamespace(req)`
+override of a Durable Object class. M3 adds step 1 for the `resolveNamespace` option of the client.
 
 ```ts
-interface FokosNamespaceRequest {
-	role: "partitions" | "transactionCoordinators" | "materializations" | "admin";
-	tableName: string;
-	shardGroup: string;
-	jurisdiction?: DurableObjectJurisdiction;
-	fingerprint?: string;
-}
+type FokosNamespaceRequest = {
+	readonly role: "partitions" | "transactionCoordinators" | "materializations" | "admin";
+	readonly tableName: string;
+	readonly shardGroup: string;
+	readonly jurisdiction?: DurableObjectJurisdiction;
+	readonly fingerprint: string;
+};
 
-type FokosNamespaceResolver = (req: FokosNamespaceRequest) => DurableObjectNamespace | undefined;
+/** Gives the namespace of a role and a fingerprint, with no jurisdiction applied, or throws. */
+type FokosNamespaceResolver = (
+	role: FokosNamespaceRole,
+	fingerprint: string,
+	shardGroup: string,
+	jurisdiction: DurableObjectJurisdiction | undefined,
+) => DurableObjectNamespace;
 ```
+
+The internal resolver takes the fields as arguments, so a call with a fingerprint in the cache makes no object. The
+host resolver builds a `FokosNamespaceRequest` only for the override, on a cache miss.
 
 - `role` names the namespace to resolve.
 - `tableName` and `shardGroup` identify the table. `shardGroup` carries the index name for a GSI partition group
@@ -179,8 +195,8 @@ type FokosNamespaceResolver = (req: FokosNamespaceRequest) => DurableObjectNames
   from the admin name `fokos.topo.<group>~<fp>` in its `ctx.props`.
 - `jurisdiction` is the jurisdiction of the table. The runtime applies it to the returned namespace. The callback
   returns the base namespace.
-- `fingerprint` is the expected value, present when the caller knows it. It is absent on the client produce path,
-  where the returned namespace generates the fingerprint.
+- `fingerprint` is the expected value. The client computes the fingerprints from `namespaces`, so it never asks for a
+  namespace without a fingerprint.
 
 The request must not carry the Durable Object name of the target, the route context, or `env`. A name would let a
 callback give different partitions of one table different namespaces, which breaks the identity rule. `env` is
@@ -195,15 +211,24 @@ Every call site knows every field:
 
 Resolution order for one fingerprint:
 
-1. Call the configured `resolveNamespace`. When it returns a namespace, apply `jurisdiction` and require
-   `idFromName("fokos.fingerprint")` to equal the expected fingerprint. A mismatch throws a configuration error.
-2. When the callback is absent or returns `undefined`, scan `env` values and `ctx.exports` values. A candidate is a
-   value on which `idFromName("fokos.fingerprint")` returns a 64-hex ID synchronously. The match applies
-   `jurisdiction` to the candidate and compares the fingerprint. The scan must call `idFromName`: method presence is
-   not a check, because exports that are not namespaces expose the same names.
-3. When nothing matches, throw a configuration error that names the role, the shard group, and the fingerprint.
+1. Call the override: `fokosNamespace(req)` on a Durable Object class, and from M3 `resolveNamespace` on the client.
+   When it returns a namespace, require the namespace type tag, apply `jurisdiction`, and require
+   `idFromName("fokos.fingerprint")` to equal the expected fingerprint. A mismatch throws an `invariant_failed` error.
+2. When the override returns `undefined`, scan `env` values and then `ctx.exports` values with `for...in`. A candidate
+   is a value with the type tag `[object DurableObjectNamespace]` or `[object LoopbackDurableObjectNamespace]`. The
+   match applies `jurisdiction` to the candidate and compares the fingerprint. The scan reads no property of a value
+   without the tag, so it sends no RPC to a service binding or to an entrypoint.
+3. When nothing matches, throw an `invariant_failed` error that names the role, the table, the shard group, and the
+   fingerprint.
 
-Each isolate caches the result by fingerprint, like the `fingerprints` map in `src/shared/do-stubs.ts` today.
+The type tags are internal names of workerd, not a public API. If workerd renames one, the scan finds nothing and
+step 3 throws: the failure is loud and never selects a wrong namespace. The tests of `src/server/host-namespaces.ts`
+find such a rename, and the `fokosNamespace(req)` override works around it.
+
+Each isolate caches the result by fingerprint, in `src/server/host-namespaces.ts`. A fingerprint names one namespace,
+so the answer of one host is correct for every host of the isolate, also for a new `FokosDBTopologyCache` instance of
+each call. Each isolate also caches the fingerprint of each namespace object and jurisdiction in
+`namespaceFingerprint` of `src/shared/namespaces.ts`.
 
 #### 4.2.3 Client configuration
 
@@ -211,15 +236,21 @@ Each isolate caches the result by fingerprint, like the `fingerprints` map in `s
 per-table by construction. `FokosDBOptions` gets two fields:
 
 ```ts
-export type FokosDBOptions = FokosTableOptions & {
+export type FokosTableOptions = {
 	/** The Durable Object namespaces of the table, one per role. */
-	namespaces?: {
-		partitions?: DurableObjectNamespace;
-		transactionCoordinators?: DurableObjectNamespace;
-		materializations?: DurableObjectNamespace;
-		admin?: DurableObjectNamespace;
+	namespaces: {
+		partitions: DurableObjectNamespace<FokosDBPartitionDO>;
+		transactionCoordinators: DurableObjectNamespace<FokosDBTransactionCoordinatorDO>;
+		/** Required when `captureChanges` is true. */
+		materializations?: DurableObjectNamespace<FokosDBMaterializationDO>;
+		/** Required with `topologyEntrypoint`. */
+		admin?: DurableObjectNamespace<FokosDBAutoAdminDO>;
 	};
-	/** M3. Resolves a namespace that `namespaces` does not give. Undefined falls back to the fingerprint scan. */
+	// ...
+};
+
+export type FokosDBOptions = FokosTableOptions & {
+	/** M3. Resolves a namespace that `namespaces` does not give. Undefined falls back to `namespaces`. */
 	resolveNamespace?: FokosNamespaceResolver;
 	// ...
 };
@@ -230,11 +261,13 @@ once, computes the fingerprint, and puts it in the policy that every request car
 namespace — a stub, a fingerprint for an admin name, a `destroy` walk — the client resolves by fingerprint through
 the same resolver.
 
-Until M3, `namespaces` must give each role that the table uses, because the client has no other source for a
-namespace. The `resolveNamespace` field in the example below comes with M3.
+`namespaces` must give each role that the table uses, because the client has no other source for a namespace. The
+client checks the type tag of each value, so a binding of another kind fails in the constructor. The client never
+scans `env` or `ctx.exports`. The `resolveNamespace` field in the example below comes with M3.
 
 ```ts
-new FokosDB(env, {
+new FokosDB({
+	table: { name: "sessions", rootTreesN: 10, hashSplitN: 4 },
 	namespaces: {
 		partitions: ctx.exports.PartitionDO,
 		transactionCoordinators: ctx.exports.TransactionCoordinatorDO,
@@ -247,8 +280,8 @@ new FokosDB(env, {
 });
 ```
 
-The `PartitionNamespaceKey` type family leaves the public API. `DataNamespaceKey` becomes a role or a fingerprint
-selector.
+The `PartitionNamespaceKey` type family leaves the public API. `DataNamespaceKey` becomes the name of a fingerprint
+field of the policy: `"nsFp"`, `"nsTxFp"`, or `"nsMatFp"`.
 
 #### 4.2.4 The Durable Object classes
 
@@ -263,12 +296,12 @@ entrypoint resolves its `nsAdminFp` with the same scan.
 resolver must be passed to them, because ambient `env` inside a Durable Object module is not necessarily the object's
 `env`.
 
-In M3, each class gets one optional protected method beside `fokosConfig()`:
+Each class gets one optional protected method beside `fokosConfig()`. M1 builds it:
 
 ```ts
 class MyPartitionDO extends FokosDBPartitionDO {
 	protected override fokosNamespace(req: FokosNamespaceRequest): DurableObjectNamespace | undefined {
-		return this.ctx.exports.PartitionDO;
+		return req.role === "partitions" ? this.ctx.exports.MyPartitionDO : undefined;
 	}
 }
 ```
@@ -301,7 +334,7 @@ the existing namespaces before it deploys the new code, so no Durable Object hol
 
 #### 4.2.7 Failure modes
 
-- **Wrong callback answer (M3).** The fingerprint check fails. The request fails with a configuration error. No data
+- **Wrong override answer.** The fingerprint check fails. The request fails with an `invariant_failed` error. No data
   moves.
 - **No resolver and no match in `env` or `ctx.exports`.** The scan finds nothing and the request fails with a
   configuration error. Same effect as a missing binding today.
@@ -416,9 +449,11 @@ DO, so the same gate serves any further cleanup the restore needs.
   misroute writes data.
 - **`env[binding] ?? exports[binding]` with the same name.** Rejected: it cannot find a namespace whose `env` and
   `ctx.exports` names differ, and it keeps `keyof Env` in the public types.
-- **Scan-only resolution with no callback.** M1 ships the scan alone. The measured scan cost is small, but a Worker
-  can hold a namespace that a scan cannot see, for example a binding to another Worker's class under a name the
-  resolver must not touch. M3 adds the callback for that case.
+- **Scan-only resolution with no callback.** The measured scan cost is small, but a Worker can hold a namespace that
+  a scan cannot see, for example a binding to another Worker's class under a name the resolver must not touch. M1
+  adds the `fokosNamespace(req)` override for that case, and M3 adds `resolveNamespace` on the client.
+- **Scan with a call to `idFromName` on each value.** Rejected: a service binding and an entrypoint export answer every
+  method name with an RPC, so the call sends a request to another Worker. The type tag filter reads no property.
 
 ## 6. Frequently asked questions
 
@@ -503,6 +538,9 @@ read dominates. In the full scan all styles are equal, because the `idFromName` 
 no array and is never slower.
 
 ### 8.4 Consequence
+
+These numbers call `idFromName` on each candidate. The scan of M1 calls it only on a value with a namespace type
+tag, so a value of another kind costs only the tag read.
 
 A scan of 2000 candidates costs about 9–11 ms once per unknown fingerprint per isolate, then the cache serves it. A
 Worker with fewer than 10 namespaces resolves in tens of microseconds. The candidate count, not the loop style, is

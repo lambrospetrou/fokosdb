@@ -76,7 +76,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		const parentState = await partition.status();
 		expect(["split_started", "split_completed"]).toContain(parentState.splitStatus?.status);
 		expect(parentState.partitionContext).toMatchObject({
-			policy: { ns: "PARTITION_DO" },
+			policy: { nsFp: ctx.policy.nsFp },
 			topology: { shardGroup: ctx.topology.shardGroup },
 		});
 
@@ -87,7 +87,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 			const childState = await openedRpc(testPartitionStub(name)).status({ ...ctx, doName: name, partitionId: partitionIdOpaque });
 
 			expect(childState.partitionContext).toMatchObject({
-				policy: { ns: "PARTITION_DO" },
+				policy: { nsFp: ctx.policy.nsFp },
 				topology: { shardGroup: ctx.topology.shardGroup },
 				doName: name,
 			});

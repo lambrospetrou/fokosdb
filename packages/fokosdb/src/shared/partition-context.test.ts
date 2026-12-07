@@ -1,3 +1,4 @@
+import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import {
 	assertFokosDBShardGroup,
@@ -12,6 +13,7 @@ import {
 	materializationShardGroup,
 	materializationTableConfig,
 	routingHashTopologyAdminName,
+	tableNameOfShardGroup,
 	topologyAdminName,
 	type FokosTableIdentity,
 	type FokosTableOptions,
@@ -22,21 +24,23 @@ import { FokosRouter } from "../sharding/router.js";
 import { invariantFailure } from "../../test/errors-matchers.js";
 import { KeyCodec } from "../sharding/key-codec.js";
 import { testRoutingHashSeedResolver } from "../../test/routing-hash.js";
+import { testNamespaces, withJurisdictions, type MaterializationNamespaceKey } from "../../test/namespaces.js";
+import { namespaceFingerprint } from "./namespaces.js";
 
-type FlatOptions = Partial<Omit<FokosTableIdentity, "name"> & Omit<FokosTableOptions, "table"> & { tableName: string }>;
+type FlatOptions = Partial<
+	Omit<FokosTableIdentity, "name"> & Omit<FokosTableOptions, "table"> & { tableName: string; nsMat: MaterializationNamespaceKey }
+>;
 
 function makeOpts(overrides?: FlatOptions): FokosTableOptions {
-	const { tableName, ns, nsTx, nsMat, rootTreesN, hashSplitN, jurisdiction, ...rest } = overrides ?? {};
+	const { tableName, nsMat, rootTreesN, hashSplitN, jurisdiction, namespaces, ...rest } = overrides ?? {};
 	return {
 		table: {
 			name: tableName ?? "testdb",
-			ns: ns ?? "PARTITION_DO",
-			nsTx: nsTx ?? "TRANSACTION_COORDINATOR_DO",
 			rootTreesN: rootTreesN ?? 1,
 			hashSplitN: hashSplitN ?? 4,
 			...(jurisdiction === undefined ? {} : { jurisdiction }),
-			...(nsMat === undefined ? {} : { nsMat }),
 		},
+		namespaces: namespaces ?? testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", nsMat),
 		hashSplitConditions: { maxSizeMb: 100 },
 		...rest,
 	};
@@ -73,12 +77,16 @@ describe("createTableConfig — rangeAncestorsConfig", () => {
 
 describe("createTableConfig — the split of one table configuration", () => {
 	it("puts the immutable fields in the topology and the FokosDB fields in the policy", () => {
-		const cfg = createTableConfig(makeOpts({ jurisdiction: "eu", locationHint: "weur" }));
+		const namespaces = {
+			partitions: withJurisdictions(env.PARTITION_DO),
+			transactionCoordinators: withJurisdictions(env.TRANSACTION_COORDINATOR_DO),
+		};
+		const cfg = createTableConfig(makeOpts({ jurisdiction: "eu", locationHint: "weur", namespaces }));
 		expect(cfg.topology).toEqual({ shardGroup: "fokos.p.testdb", rootTreesN: 1, hashSplitN: 4, jurisdiction: "eu" });
 		expect(cfg.rangeConfig).toEqual({ rangeSplitN: 4, rangeAncestors: { fromRoot: 0, fromLeaf: 3 } });
 		expect(cfg.policy).toEqual({
-			ns: "PARTITION_DO",
-			nsTx: "TRANSACTION_COORDINATOR_DO",
+			nsFp: namespaceFingerprint(namespaces.partitions, "eu"),
+			nsTxFp: namespaceFingerprint(namespaces.transactionCoordinators, "eu"),
 			locationHint: "weur",
 			hashSplitConditions: { maxSizeMb: 100 },
 			rangeSplitConditions: { maxSizeMb: 500 },
@@ -89,6 +97,58 @@ describe("createTableConfig — the split of one table configuration", () => {
 		const cfg = createTableConfig(makeOpts());
 		expect("jurisdiction" in cfg.topology).toBe(false);
 		expect("locationHint" in cfg.policy).toBe(false);
+	});
+});
+
+describe("createTableConfig — the namespaces of a table", () => {
+	it("stores the same fingerprint for a namespace from env and from ctx.exports", () => {
+		const fromEnv = createTableConfig(makeOpts());
+		const fromExports = createTableConfig(
+			makeOpts({
+				namespaces: { partitions: exports.FokosDBPartitionDO, transactionCoordinators: exports.FokosDBTransactionCoordinatorDO },
+			}),
+		);
+		expect(fromExports.policy).toEqual(fromEnv.policy);
+	});
+
+	it("stores the fingerprint of each namespace, also of the optional ones", () => {
+		const cfg = createTableConfig(
+			makeOpts({ namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "MATERIALIZATION_DO", true) }),
+		);
+		expect(cfg.policy).toMatchObject({
+			nsFp: namespaceFingerprint(env.PARTITION_DO, undefined),
+			nsTxFp: namespaceFingerprint(env.TRANSACTION_COORDINATOR_DO, undefined),
+			nsMatFp: namespaceFingerprint(env.MATERIALIZATION_DO, undefined),
+			nsAdminFp: namespaceFingerprint(env.FOKOS_ADMIN_DO, undefined),
+		});
+		expect(new Set([cfg.policy.nsFp, cfg.policy.nsTxFp, cfg.policy.nsMatFp, cfg.policy.nsAdminFp]).size).toBe(4);
+	});
+
+	it("rejects a value that is not a Durable Object namespace, and sends no RPC to find out", () => {
+		const reject = (namespaces: unknown) => () =>
+			createTableConfig(makeOpts({ namespaces: namespaces as FokosTableOptions["namespaces"] }));
+		expect(reject({ transactionCoordinators: env.TRANSACTION_COORDINATOR_DO })).toThrow(
+			/namespaces.partitions must be a Durable Object namespace/,
+		);
+		expect(reject({ partitions: "PARTITION_DO", transactionCoordinators: env.TRANSACTION_COORDINATOR_DO })).toThrow(
+			/namespaces.partitions must be a Durable Object namespace/,
+		);
+		// A service binding and a WorkerEntrypoint export answer every method name with an RPC.
+		expect(
+			reject({
+				partitions: env.PARTITION_DO,
+				transactionCoordinators: (env as unknown as { FOKOS_SNAPSHOT_HOST: Fetcher }).FOKOS_SNAPSHOT_HOST,
+			}),
+		).toThrow(/namespaces.transactionCoordinators must be a Durable Object namespace/);
+		expect(reject({ ...testNamespaces(), admin: exports.FokosDBTopologyCache })).toThrow(
+			/namespaces.admin must be a Durable Object namespace/,
+		);
+	});
+
+	it("needs the admin namespace for a topology entrypoint", () => {
+		expect(() => createTableConfig(makeOpts({ topologyEntrypoint: "FokosDBTopologyCache" }))).toThrow(
+			/topologyEntrypoint needs namespaces.admin/,
+		);
 	});
 });
 
@@ -117,15 +177,15 @@ describe("createTableConfig — the shard groups of a table", () => {
 		expect(materializationShardGroup(cfg.topology, FP)).toBe(`fokos.m.orders.${FP}`);
 		const mat = materializationTableConfig(cfg, FP);
 		expect(mat).toEqual({ ...cfg, topology: { ...cfg.topology, shardGroup: `fokos.m.orders.${FP}` } });
-		expect(mat.policy).toMatchObject({ nsMat: "MATERIALIZATION_DO", captureChanges: true });
+		expect(mat.policy).toMatchObject({ nsMatFp: namespaceFingerprint(env.MATERIALIZATION_DO, undefined), captureChanges: true });
 		expect(
 			new FokosRouter(mat.topology, mat.rangeConfig, mat.policy, undefined, testRoutingHashSeedResolver).rootContext(KeyCodec.encode("hk"))
 				.doName,
 		).toMatch(new RegExp(`^fokos\\.m\\.orders\\.${FP}~h\\.\\d+$`));
 	});
 
-	it("needs nsMat when captureChanges is true, and sends no capture field when it is false", () => {
-		expect(() => createTableConfig(makeOpts({ captureChanges: true }))).toThrow(/table.nsMat must be provided/);
+	it("needs the materialization namespace when captureChanges is true, and sends no capture field when it is false", () => {
+		expect(() => createTableConfig(makeOpts({ captureChanges: true }))).toThrow(/namespaces.materializations must be provided/);
 		expect(() => createTableConfig(makeOpts({ captureChanges: "yes" as never, nsMat: "MATERIALIZATION_DO" }))).toThrow(
 			/captureChanges must be a boolean/,
 		);
@@ -151,6 +211,18 @@ describe("createTableConfig — the shard groups of a table", () => {
 		expect(new Set(groups).size).toBe(4);
 		for (const resolver of [fokosDBRoutingHashSeedResolver, fokosDBRoutingHashSeedResolverOf("deployment-a")]) {
 			expect(new Set(groups.map((group) => resolver(group))).size).toBe(1);
+		}
+	});
+
+	it("reads the table name of each kind of shard group", () => {
+		const cfg = createTableConfig(makeOpts({ tableName: "or.ders" }));
+		for (const shardGroup of [
+			cfg.topology.shardGroup,
+			coordinatorShardGroup(cfg.topology, FP),
+			materializationShardGroup(cfg.topology, FP),
+			gsiShardGroup(cfg.topology, "by.status"),
+		]) {
+			expect(tableNameOfShardGroup(shardGroup)).toBe("or.ders");
 		}
 	});
 
@@ -312,7 +384,8 @@ describe("createTableConfig — defaults", () => {
 
 	it("does not change the options object of the caller", () => {
 		const opts = makeOpts({ hashSplitN: 8 });
-		const before = structuredClone(opts);
+		// A namespace cannot be cloned, so the copy keeps the same namespace objects.
+		const before = { ...structuredClone({ ...opts, namespaces: undefined }), namespaces: { ...opts.namespaces } };
 		createTableConfig(opts);
 		expect(opts).toEqual(before);
 	});

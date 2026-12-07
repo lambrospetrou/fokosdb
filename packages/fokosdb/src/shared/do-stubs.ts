@@ -3,9 +3,9 @@
  * stub from it. Every caller passes a context, never a namespace, so the jurisdiction of the table
  * applies at every resolution and no call site decides whether it is needed.
  *
- * A binding key resolves to a union of namespace types (`PARTITION_DO` and any subclass binding),
- * so `env[ctx.policy.ns].get(id)` yields a union of stub types. Each helper below pins the type
- * parameter and collapses that union to a single stub.
+ * The policy holds the fingerprint of each namespace. A `FokosNamespaceResolver` of the caller finds
+ * the namespace: the client resolves from its options, and a Durable Object from its own `env` and
+ * `ctx.exports`. Each helper below pins the type parameter of the namespace to the class of its role.
  *
  * The class imports are type-only, so this module carries no runtime dependency on the Durable
  * Object implementations and the client never pulls them into its bundle.
@@ -16,74 +16,96 @@ import type { FokosDBMaterializationDO } from "../server/materialization/do-mate
 import invariant from "./invariant.js";
 import type { RoutingHash } from "../sharding/hash-primitives.js";
 import type { FokosDBAutoAdminDO } from "../server/do-auto-admin.js";
-import {
-	routingHashTopologyAdminName,
-	NAMESPACE_FINGERPRINT_LENGTH,
-	topologyAdminName,
-	type AdminNamespaceKey,
-	type FokosDBPolicy,
-	type FokosDBStubContext,
-	type TransactionCoordinatorNamespaceKey,
-} from "./partition-context.js";
+import type { FokosNamespaceResolver, FokosNamespaceRole } from "./namespaces.js";
+import { routingHashTopologyAdminName, topologyAdminName, type FokosDBStubContext } from "./partition-context.js";
+
+/** The policy field that holds the fingerprint of a namespace that holds data of a table. */
+export type DataNamespaceKey = "nsFp" | "nsTxFp" | "nsMatFp";
 
 /**
- * The namespace the context names, with its jurisdiction applied, if any is provided.
+ * The namespace of `role` whose fingerprint is `fingerprint`, with the jurisdiction applied, if any.
+ * `shardGroup` is the shard group that the call addresses.
  */
-export function partitionNamespace(env: Env, ctx: FokosDBStubContext): DurableObjectNamespace<FokosDBPartitionDO> {
-	const ns: DurableObjectNamespace<FokosDBPartitionDO> = env[ctx.policy.ns];
-	return ctx.topology.jurisdiction === undefined ? ns : ns.jurisdiction(ctx.topology.jurisdiction);
+function resolveNamespace<T extends Rpc.DurableObjectBranded>(
+	resolve: FokosNamespaceResolver,
+	role: FokosNamespaceRole,
+	fingerprint: string | undefined,
+	shardGroup: string,
+	jurisdiction: DurableObjectJurisdiction | undefined,
+): DurableObjectNamespace<T> {
+	if (fingerprint === undefined) {
+		invariant(false, `fokos/do-stubs: the table has no ${role} namespace`);
+	}
+	const ns = resolve(role, fingerprint, shardGroup, jurisdiction) as unknown as DurableObjectNamespace<T>;
+	return jurisdiction === undefined ? ns : ns.jurisdiction(jurisdiction);
 }
 
-/**
- * The coordinator namespace the context names, with its jurisdiction applied.
- */
-export function txCoordinatorNamespace(env: Env, ctx: FokosDBStubContext): DurableObjectNamespace<FokosDBTransactionCoordinatorDO> {
-	const ns: DurableObjectNamespace<FokosDBTransactionCoordinatorDO> = env[ctx.policy.nsTx];
-	return ctx.topology.jurisdiction === undefined ? ns : ns.jurisdiction(ctx.topology.jurisdiction);
+/** The partition namespace of the context, with its jurisdiction applied. */
+export function partitionNamespace(resolve: FokosNamespaceResolver, ctx: FokosDBStubContext): DurableObjectNamespace<FokosDBPartitionDO> {
+	return resolveNamespace(resolve, "partitions", ctx.policy.nsFp, ctx.topology.shardGroup, ctx.topology.jurisdiction);
 }
 
-/**
- * The materialization namespace the context names, with its jurisdiction applied. Only a table with
- * `nsMat` has one.
- */
-export function materializationNamespace(env: Env, ctx: FokosDBStubContext): DurableObjectNamespace<FokosDBMaterializationDO> {
-	invariant(ctx.policy.nsMat !== undefined, "fokos/do-stubs: the table has no materialization namespace (nsMat)");
-	const ns: DurableObjectNamespace<FokosDBMaterializationDO> = env[ctx.policy.nsMat];
-	return ctx.topology.jurisdiction === undefined ? ns : ns.jurisdiction(ctx.topology.jurisdiction);
+/** The coordinator namespace of the context, with its jurisdiction applied. */
+export function txCoordinatorNamespace(
+	resolve: FokosNamespaceResolver,
+	ctx: FokosDBStubContext,
+): DurableObjectNamespace<FokosDBTransactionCoordinatorDO> {
+	return resolveNamespace(resolve, "transactionCoordinators", ctx.policy.nsTxFp, ctx.topology.shardGroup, ctx.topology.jurisdiction);
+}
+
+/** The materialization namespace of the context, with its jurisdiction applied. Only a table with `nsMatFp` has one. */
+export function materializationNamespace(
+	resolve: FokosNamespaceResolver,
+	ctx: FokosDBStubContext,
+): DurableObjectNamespace<FokosDBMaterializationDO> {
+	return resolveNamespace(resolve, "materializations", ctx.policy.nsMatFp, ctx.topology.shardGroup, ctx.topology.jurisdiction);
 }
 
 function stubOptions(ctx: FokosDBStubContext): DurableObjectNamespaceGetDurableObjectOptions | undefined {
 	return ctx.policy.locationHint === undefined ? undefined : { locationHint: ctx.policy.locationHint };
 }
 
-export function partitionStub(env: Env, ctx: FokosDBStubContext, id: DurableObjectId): DurableObjectStub<FokosDBPartitionDO> {
-	return partitionNamespace(env, ctx).get(id, stubOptions(ctx));
+export function partitionStub(
+	resolve: FokosNamespaceResolver,
+	ctx: FokosDBStubContext,
+	id: DurableObjectId,
+): DurableObjectStub<FokosDBPartitionDO> {
+	return partitionNamespace(resolve, ctx).get(id, stubOptions(ctx));
 }
 
-export function partitionStubByName(env: Env, ctx: FokosDBStubContext, doName: string): DurableObjectStub<FokosDBPartitionDO> {
-	return partitionNamespace(env, ctx).getByName(doName, stubOptions(ctx));
+export function partitionStubByName(
+	resolve: FokosNamespaceResolver,
+	ctx: FokosDBStubContext,
+	doName: string,
+): DurableObjectStub<FokosDBPartitionDO> {
+	return partitionNamespace(resolve, ctx).getByName(doName, stubOptions(ctx));
 }
 
-export function materializationStubByName(env: Env, ctx: FokosDBStubContext, doName: string): DurableObjectStub<FokosDBMaterializationDO> {
-	return materializationNamespace(env, ctx).getByName(doName, stubOptions(ctx));
+export function materializationStubByName(
+	resolve: FokosNamespaceResolver,
+	ctx: FokosDBStubContext,
+	doName: string,
+): DurableObjectStub<FokosDBMaterializationDO> {
+	return materializationNamespace(resolve, ctx).getByName(doName, stubOptions(ctx));
 }
 
 export function txCoordinatorStubByName(
-	env: Env,
+	resolve: FokosNamespaceResolver,
 	ctx: FokosDBStubContext,
 	doName: string,
 ): DurableObjectStub<FokosDBTransactionCoordinatorDO> {
-	return txCoordinatorNamespace(env, ctx).getByName(doName, stubOptions(ctx));
+	return txCoordinatorNamespace(resolve, ctx).getByName(doName, stubOptions(ctx));
 }
 
 /**
  * The fields that a partition uses to reach a coordinator of its table. They come from the route
  * context of the partition, never from a coordinator context: the coordinators of a table use the
- * `nsTx` namespace and the jurisdiction of the table.
+ * `nsTxFp` namespace and the jurisdiction of the table. `shardGroup` is the coordinator group.
  */
 export type ParticipantCoordinatorAddress = {
-	nsTx: TransactionCoordinatorNamespaceKey;
+	nsTxFp: string;
 	jurisdiction?: DurableObjectJurisdiction;
+	shardGroup: string;
 };
 
 /**
@@ -91,12 +113,17 @@ export type ParticipantCoordinatorAddress = {
  * so no location hint applies.
  */
 export function txCoordinatorStubForParticipant(
-	env: Env,
+	resolve: FokosNamespaceResolver,
 	address: ParticipantCoordinatorAddress,
 	doName: string,
 ): DurableObjectStub<FokosDBTransactionCoordinatorDO> {
-	const ns: DurableObjectNamespace<FokosDBTransactionCoordinatorDO> = env[address.nsTx];
-	return (address.jurisdiction === undefined ? ns : ns.jurisdiction(address.jurisdiction)).getByName(doName);
+	return resolveNamespace<FokosDBTransactionCoordinatorDO>(
+		resolve,
+		"transactionCoordinators",
+		address.nsTxFp,
+		address.shardGroup,
+		address.jurisdiction,
+	).getByName(doName);
 }
 
 /**
@@ -127,68 +154,45 @@ export function pushTargetStub(
 	return stub as Record<string, (batch: unknown) => Promise<unknown>>;
 }
 
-/** The binding of a namespace that holds data of a table: `ns`, `nsTx`, or `nsMat`. */
-export type DataNamespaceKey = FokosDBPolicy["ns"] | FokosDBPolicy["nsTx"] | NonNullable<FokosDBPolicy["nsMat"]>;
-
-const fingerprints = new Map<string, string>();
-
 /**
- * The fingerprint of the namespace `binding` in `jurisdiction`: the ID of one fixed name, in base64url
- * with no padding. Two namespaces give two different values, and a namespace that is deleted and made
- * again gives a new value. The value does not change in an isolate, so each isolate computes it one time.
- */
-export function namespaceFingerprint(env: Env, binding: DataNamespaceKey, jurisdiction: DurableObjectJurisdiction | undefined): string {
-	const key = `${binding}|${jurisdiction ?? ""}`;
-	let fp = fingerprints.get(key);
-	if (fp === undefined) {
-		const ns = (env as unknown as Record<string, DurableObjectNamespace>)[binding];
-		const id = (jurisdiction === undefined ? ns : ns.jurisdiction(jurisdiction)).idFromName("fokos.fingerprint");
-		fp = Uint8Array.fromHex(id.toString()).toBase64({ alphabet: "base64url", omitPadding: true });
-		invariant(fp.length === NAMESPACE_FINGERPRINT_LENGTH, "fokos/do-stubs: a Durable Object ID has 32 bytes");
-		fingerprints.set(key, fp);
-	}
-	return fp;
-}
-
-/** The fingerprint of the `ns` namespace of the table of `ctx`. The `tc` and `m` shard groups hold it. */
-export function tableFingerprint(env: Env, ctx: FokosDBStubContext): string {
-	return namespaceFingerprint(env, ctx.policy.ns, ctx.topology.jurisdiction);
-}
-
-/**
- * The admin Durable Object of one shard group: the `nsAdmin` binding, the jurisdiction of the table, and
- * the name. The `FokosDBTopologyCache` entrypoint receives it as its `ctx.props`.
+ * The admin Durable Object of one shard group: the fingerprint of the admin namespace, the jurisdiction
+ * of the table, and the name. The `FokosDBTopologyCache` entrypoint receives it as its `ctx.props`.
  */
 export type TopologyAdminAddress = {
-	nsAdmin: AdminNamespaceKey;
+	nsAdminFp: string;
 	jurisdiction?: DurableObjectJurisdiction;
 	name: string;
 };
 
 /**
- * The admin address of the shard group of `ctx`, or undefined when the table has no `nsAdmin`. `binding`
- * is the namespace that holds the shard group: `ns` for a partition or a GSI group, `nsTx` for a
- * coordinator group, and `nsMat` for a materialization group. With `routingHash`, it is the address
- * of the admin of that promoted routingHash, which holds its range topology.
+ * The admin address of the shard group of `ctx`, or undefined when the table has no `nsAdminFp`.
+ * `binding` selects the namespace that holds the shard group: `nsFp` for a partition or a GSI group,
+ * `nsTxFp` for a coordinator group, and `nsMatFp` for a materialization group. With `routingHash`, it
+ * is the address of the admin of that promoted routingHash, which holds its range topology.
  */
 export function topologyAdminAddress(
-	env: Env,
 	ctx: FokosDBStubContext,
 	binding: DataNamespaceKey,
 	routingHash?: RoutingHash,
 ): TopologyAdminAddress | undefined {
-	const { nsAdmin } = ctx.policy;
-	if (nsAdmin === undefined) {
+	const { nsAdminFp } = ctx.policy;
+	if (nsAdminFp === undefined) {
 		return undefined;
 	}
 	const { jurisdiction, shardGroup } = ctx.topology;
-	const fp = namespaceFingerprint(env, binding, jurisdiction);
+	const fp = ctx.policy[binding];
+	invariant(fp !== undefined, () => `fokos/do-stubs: the table has no ${binding}`);
 	const name = routingHash === undefined ? topologyAdminName(shardGroup, fp) : routingHashTopologyAdminName(shardGroup, fp, routingHash);
-	return jurisdiction === undefined ? { nsAdmin, name } : { nsAdmin, jurisdiction, name };
+	return jurisdiction === undefined ? { nsAdminFp, name } : { nsAdminFp, jurisdiction, name };
 }
 
-/** The stub of the admin Durable Object of `address`. */
-export function topologyAdminStub(env: Env, address: TopologyAdminAddress): DurableObjectStub<FokosDBAutoAdminDO> {
-	const ns: DurableObjectNamespace<FokosDBAutoAdminDO> = env[address.nsAdmin];
-	return (address.jurisdiction === undefined ? ns : ns.jurisdiction(address.jurisdiction)).getByName(address.name);
+/** The stub of the admin Durable Object of `address`, which holds the topology of `shardGroup`. */
+export function topologyAdminStub(
+	resolve: FokosNamespaceResolver,
+	address: TopologyAdminAddress,
+	shardGroup: string,
+): DurableObjectStub<FokosDBAutoAdminDO> {
+	return resolveNamespace<FokosDBAutoAdminDO>(resolve, "admin", address.nsAdminFp, shardGroup, address.jurisdiction).getByName(
+		address.name,
+	);
 }

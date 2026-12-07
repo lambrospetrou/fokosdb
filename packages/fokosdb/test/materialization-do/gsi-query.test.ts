@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { env } from "cloudflare:workers";
 import { FokosDB } from "../../src/client/db.js";
-import { materializationStubByName, partitionStubByName, tableFingerprint } from "../../src/shared/do-stubs.js";
+import { materializationStubByName, partitionStubByName } from "../../src/shared/do-stubs.js";
 import { gsiItemSortKey } from "../../src/shared/gsi/sort-key.js";
 import { createTableConfig, gsiTableConfig, materializationTableConfig } from "../../src/shared/partition-context.js";
 import { FokosShardingClient } from "../../src/sharding/client.js";
@@ -10,17 +9,16 @@ import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { TARGET_WAIT } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
+import { testNamespaces, testResolver } from "../namespaces.js";
 
 function makeDB() {
 	return new FokosDB({
 		table: {
 			name: `gsiq.${crypto.randomUUID()}`,
-			ns: "PARTITION_DO",
-			nsTx: "TRANSACTION_COORDINATOR_DO",
-			nsMat: "GSI_MATERIALIZATION_DO",
 			rootTreesN: 2,
 			hashSplitN: 2,
 		},
+		namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO"),
 		captureChanges: true,
 	});
 }
@@ -119,26 +117,26 @@ describe("db.gsi(indexName).queryItems", () => {
 		}, TARGET_WAIT);
 		// The state of a destroy that stopped after the first GSI table: the base partitions are gone, the
 		// materialization partitions are fenced, and only the byStatus GSI table is gone.
-		const { topology, rangeConfig, policy, policyVersion } = createTableConfig({ table: db.options().table });
+		const { topology, rangeConfig, policy, policyVersion } = createTableConfig(db.options());
 		const table = { topology, rangeConfig, policy, policyVersion };
 		await new FokosShardingClient({
 			...table,
-			stub: (ctx, doName) => partitionStubByName(env, ctx, doName),
+			stub: (ctx, doName) => partitionStubByName(testResolver, ctx, doName),
 			routingHashSeedResolver: testRoutingHashSeedResolver,
 		}).destroy();
 		const materializations = new FokosShardingClient({
-			...materializationTableConfig(table, tableFingerprint(env, table)),
-			stub: (ctx, doName) => materializationStubByName(env, ctx, doName),
+			...materializationTableConfig(table, table.policy.nsFp),
+			stub: (ctx, doName) => materializationStubByName(testResolver, ctx, doName),
 			routingHashSeedResolver: testRoutingHashSeedResolver,
 		});
 		for await (const node of materializations.walk()) {
-			await callFokosRpc(materializationStubByName(env, node.ctx, node.ctx.doName), "prepareDestroy", {
+			await callFokosRpc(materializationStubByName(testResolver, node.ctx, node.ctx.doName), "prepareDestroy", {
 				rootContext: node.parent === null ? node.ctx : undefined,
 			});
 		}
 		await new FokosShardingClient({
 			...gsiTableConfig(table, "byStatus"),
-			stub: (ctx, doName) => partitionStubByName(env, ctx, doName),
+			stub: (ctx, doName) => partitionStubByName(testResolver, ctx, doName),
 			routingHashSeedResolver: testRoutingHashSeedResolver,
 		}).destroy();
 		expect((await db.gsi("byStatus").queryItems({ queries: [{ hashKey: "OPEN" }] })).items).toEqual([]);
@@ -154,14 +152,12 @@ describe("db.gsi(indexName).queryItems — sort key encodings", () => {
 	/** A table whose GSI `idx` gets its entries straight from `gsiWriteEntries`. */
 	async function seeded(entries: Array<{ gsiHK: string; gsiSK?: string | Uint8Array; baseHK: string }>) {
 		const db = makeDB();
-		const { topology, rangeConfig, policy, policyVersion } = createTableConfig({
-			table: db.options().table,
-		});
+		const { topology, rangeConfig, policy, policyVersion } = createTableConfig(db.options());
 		const table = gsiTableConfig({ topology, rangeConfig, policy, policyVersion }, "idx");
 		const router = new FokosRouter(table.topology, table.rangeConfig, table.policy, table.policyVersion, testRoutingHashSeedResolver);
 		for (const [opIndex, e] of entries.entries()) {
 			const ctx = router.rootContext(KeyCodec.encode(e.gsiHK));
-			await partitionStubByName(env, ctx, ctx.doName).gsiWriteEntries(ctx, {
+			await partitionStubByName(testResolver, ctx, ctx.doName).gsiWriteEntries(ctx, {
 				producerId: "aa".repeat(32),
 				epoch: 1,
 				ancestorFences: [],

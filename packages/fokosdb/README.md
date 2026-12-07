@@ -51,17 +51,14 @@ partitions — not a browser. Only `fokosdb/server` carries the Durable Object i
 Worker that talks to an already-deployed FokosDB deployment can import `fokosdb/client` alone.
 
 ```ts
+import { env } from "cloudflare:workers";
 import { FokosDB } from "fokosdb/client";
 
 const db = new FokosDB({
 	// The identity of the table. Never change these values after the table has data.
-	table: {
-		name: "my-table",
-		ns: "FOKOSDB_PARTITION_DO",
-		nsTx: "FOKOSDB_TRANSACTION_COORDINATOR_DO",
-		rootTreesN: 10,
-		hashSplitN: 4,
-	},
+	table: { name: "my-table", rootTreesN: 10, hashSplitN: 4 },
+	// The Durable Object namespaces of the table.
+	namespaces: { partitions: env.FOKOSDB_PARTITION_DO, transactionCoordinators: env.FOKOSDB_TRANSACTION_COORDINATOR_DO },
 	// These options can change between deploys.
 	hashSplitConditions: { maxSizeMb: 1000 },
 });
@@ -70,31 +67,55 @@ await db.putItem({ hashKey: "user#1", sortKey: "profile", data: "hello" });
 const result = await db.getItem({ hashKey: "user#1", sortKey: "profile" });
 ```
 
-`FokosDB` gets the Durable Object bindings from the `env` of `cloudflare:workers`, so you can create
-the client one time at module scope or for each request.
+You can create the client one time at module scope or for each request.
 
 ### The identity of a table
 
 The options in `table` select the Durable Objects of the table. Every client of the table must give
 the same values, and the values must never change after the table has data.
 
-| Option              | Required | What it selects                                                                                |
-| ------------------- | -------- | ---------------------------------------------------------------------------------------------- |
-| `name`              | Yes      | The names of the Durable Objects. It must not start with `fokos.`.                             |
-| `ns`                | Yes      | The binding of your `FokosDBPartitionDO` subclass.                                             |
-| `nsTx`              | Yes      | The binding of your `FokosDBTransactionCoordinatorDO` subclass.                                |
-| `nsMat`             | No       | The binding of your `FokosDBMaterializationDO` subclass. Required when `captureChanges` is on. |
-| `rootTreesN`        | Yes      | The number of root partitions, from 1 to 65,000.                                               |
-| `hashSplitN`        | Yes      | The number of children of each hash split, from 2 to 255.                                      |
-| `coordinatorRootsN` | No       | The number of root transaction coordinators. Default: `2 * rootTreesN`, at most 65,000.        |
-| `jurisdiction`      | No       | The jurisdiction of every Durable Object of the table. See the section below.                  |
+| Option              | Required | What it selects                                                                         |
+| ------------------- | -------- | --------------------------------------------------------------------------------------- |
+| `name`              | Yes      | The names of the Durable Objects. It must not start with `fokos.`.                      |
+| `rootTreesN`        | Yes      | The number of root partitions, from 1 to 65,000.                                        |
+| `hashSplitN`        | Yes      | The number of children of each hash split, from 2 to 255.                               |
+| `coordinatorRootsN` | No       | The number of root transaction coordinators. Default: `2 * rootTreesN`, at most 65,000. |
+| `jurisdiction`      | No       | The jurisdiction of every Durable Object of the table. See the section below.           |
 
 > [!WARNING]
-> If you change `name`, `ns`, `nsTx` or `jurisdiction`, the client connects to other, empty Durable
-> Objects, and the library cannot detect it. If you change `rootTreesN`, `hashSplitN` or
+> If you change `name` or `jurisdiction`, or give a namespace of another class in `namespaces`, the
+> client connects to other, empty Durable Objects, and the library cannot detect it. If you change `rootTreesN`, `hashSplitN` or
 > `coordinatorRootsN`, the existing partitions or coordinators reject each request with
 > `partition_context_mismatch`.
 > In both cases the data stays in the old Durable Objects.
+
+### The namespaces of a table
+
+The option `namespaces` gives the Durable Object namespaces of the table. Give the namespace objects,
+for example from the `env` of `cloudflare:workers`, not the binding names.
+
+Give the top-level namespace, not the result of `jurisdiction()`. The option `table.jurisdiction`
+selects the jurisdiction, and FokosDB applies it:
+
+```ts
+// Correct
+new FokosDB({ table: { name: "users", jurisdiction: "eu", ... }, namespaces: { partitions: env.PARTITION_DO, ... } });
+// Incorrect: the Durable Objects do not find this namespace in their `env` or `ctx.exports`.
+new FokosDB({ table: { name: "users", ... }, namespaces: { partitions: env.PARTITION_DO.jurisdiction("eu"), ... } });
+```
+
+| Option                    | Required | The namespace of                                                                |
+| ------------------------- | -------- | ------------------------------------------------------------------------------- |
+| `partitions`              | Yes      | Your `FokosDBPartitionDO` subclass.                                             |
+| `transactionCoordinators` | Yes      | Your `FokosDBTransactionCoordinatorDO` subclass.                                |
+| `materializations`        | No       | Your `FokosDBMaterializationDO` subclass. Required when `captureChanges` is on. |
+| `admin`                   | No       | Your `FokosDBAutoAdminDO` subclass. Required with `topologyEntrypoint`.         |
+
+The client sends an ID of each namespace to the Durable Objects, not the binding name. Each FokosDB
+Durable Object finds the namespace with that ID in its own `env` or `ctx.exports`. Thus you can rename
+a binding, and a Durable Object needs no binding with the same name as the client. To give the namespace
+yourself, override `fokosNamespace()` in your subclass. When it returns `undefined`, the Durable Object
+looks in `env` and `ctx.exports`. When it returns the namespace of another class, the request fails.
 
 `routingHashBaseSeed` is outside `table`, but it must never change either. See
 [A base seed for the routing of a deployment](#a-base-seed-for-the-routing-of-a-deployment).
@@ -120,7 +141,8 @@ the warning `a request has the stored policyVersion and other options`:
 
 ```ts
 const db = new FokosDB({
-	table: { name: "my-table", ns: "FOKOSDB_PARTITION_DO", nsTx: "FOKOSDB_TRANSACTION_COORDINATOR_DO", rootTreesN: 10, hashSplitN: 4 },
+	table: { name: "my-table", rootTreesN: 10, hashSplitN: 4 },
+	namespaces: { partitions: env.FOKOSDB_PARTITION_DO, transactionCoordinators: env.FOKOSDB_TRANSACTION_COORDINATOR_DO },
 	hashSplitConditions: { maxSizeMb: 2000 },
 	policyVersion: 1,
 });
@@ -160,7 +182,8 @@ data. Give the same value to every `FokosDB` client and to every Durable Object 
 
 ```ts
 const db = new FokosDB({
-	table: { name: "my-table", ns: "FOKOSDB_PARTITION_DO", nsTx: "FOKOSDB_TRANSACTION_COORDINATOR_DO", rootTreesN: 10, hashSplitN: 4 },
+	table: { name: "my-table", rootTreesN: 10, hashSplitN: 4 },
+	namespaces: { partitions: env.FOKOSDB_PARTITION_DO, transactionCoordinators: env.FOKOSDB_TRANSACTION_COORDINATOR_DO },
 	routingHashBaseSeed: env.FOKOSDB_ROUTING_HASH_BASE_SEED,
 });
 
@@ -278,24 +301,22 @@ You need Wrangler 4.107.0 or later, and a compatibility date of 2025-11-17 or la
    }
    ```
 
-3. Give the binding of the admin Durable Object in `nsAdmin`, and the export name of the entrypoint
-   in `topologyEntrypoint`:
+3. Give the namespace of the admin Durable Object in `namespaces.admin`, and the export name of the
+   entrypoint in `topologyEntrypoint`:
 
    ```ts
    const db = new FokosDB({
-   	table: {
-   		name: "my-table",
-   		ns: "FOKOSDB_PARTITION_DO",
-   		nsTx: "FOKOSDB_TRANSACTION_COORDINATOR_DO",
-   		rootTreesN: 10,
-   		hashSplitN: 4,
+   	table: { name: "my-table", rootTreesN: 10, hashSplitN: 4 },
+   	namespaces: {
+   		partitions: env.FOKOSDB_PARTITION_DO,
+   		transactionCoordinators: env.FOKOSDB_TRANSACTION_COORDINATOR_DO,
+   		admin: env.FOKOSDB_ADMIN_DO,
    	},
-   	nsAdmin: "FOKOSDB_ADMIN_DO",
    	topologyEntrypoint: "FokosDBTopologyCache",
    });
    ```
 
-`topologyEntrypoint` needs `nsAdmin`. Keep the same `nsAdmin` for the life of the table.
+`topologyEntrypoint` needs `namespaces.admin`. Keep the same admin namespace for the life of the table.
 
 > [!NOTE]
 > `wrangler dev` and the vitest pool accept the `exports` map, but they do not cache. Each call runs
@@ -370,17 +391,16 @@ query of a GSI can miss a recent write.
    }
    ```
 
-3. Give the binding in `table.nsMat`, and set `captureChanges: true` when you create the table:
+3. Give the namespace in `namespaces.materializations`, and set `captureChanges: true` when you
+   create the table:
 
    ```ts
    const db = new FokosDB({
-   	table: {
-   		name: "orders",
-   		ns: "FOKOSDB_PARTITION_DO",
-   		nsTx: "FOKOSDB_TRANSACTION_COORDINATOR_DO",
-   		nsMat: "FOKOSDB_ORDERS_MATERIALIZATION_DO",
-   		rootTreesN: 10,
-   		hashSplitN: 4,
+   	table: { name: "orders", rootTreesN: 10, hashSplitN: 4 },
+   	namespaces: {
+   		partitions: env.FOKOSDB_PARTITION_DO,
+   		transactionCoordinators: env.FOKOSDB_TRANSACTION_COORDINATOR_DO,
+   		materializations: env.FOKOSDB_ORDERS_MATERIALIZATION_DO,
    	},
    	captureChanges: true,
    });
@@ -422,7 +442,7 @@ The rules of a GSI:
 - In a `filter` or a `projection` of a GSI query, `{ ref: "sortKey" }` reads the GSI sort key.
 - More than one item can have the same GSI keys. A GSI does not make a key unique.
 - When the GSI key of an item changes, a query can return the old entry and the new entry for a short time.
-- The GSI entries are in the partition namespace of the table (`table.ns`). `db.destroy()` also deletes each GSI.
+- The GSI entries are in the partition namespace of the table (`namespaces.partitions`). `db.destroy()` also deletes each GSI.
 
 ## Package layout
 

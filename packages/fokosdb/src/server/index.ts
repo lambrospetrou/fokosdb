@@ -17,6 +17,8 @@ export type { FokosRuntimeConfigOverrides } from "../sharding/runtime-config.js"
 export type { FokosTopologyKeeperOptions } from "../sharding/topology-keeper.js";
 /** The return type of the `fokosGetColoInfo()` hook of `FokosDBPartitionDO`. */
 export type { ColoInfo } from "../shared/cf-utils.js";
+/** The request and the result type of the `fokosNamespace()` override of each class. */
+export type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceRole } from "../shared/namespaces.js";
 /** The clock, the timers, and the random values that a Durable Object class reads through `fokosPlatform`. */
 export { systemPlatform } from "../shared/platform.js";
 export type { FokosPlatform, FokosTimer } from "../shared/platform.js";
@@ -32,7 +34,7 @@ export type {
 	PushTargetItem,
 	PushTargetResult,
 } from "./materialization/do-materialization.js";
-/** The admin Durable Object of the topology. Bind it, and name the binding in the `nsAdmin` table option. */
+/** The admin Durable Object of the topology. Give its namespace in `namespaces.admin` of the table options. */
 export { FokosDBAutoAdminDO } from "./do-auto-admin.js";
 /** The cached topology entrypoint. Re-export it, enable its cache, and name it in the `topologyEntrypoint` table option. */
 export { FokosDBTopologyCache } from "./topology-entrypoint.js";

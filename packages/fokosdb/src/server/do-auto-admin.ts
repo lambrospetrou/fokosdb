@@ -1,6 +1,6 @@
 /**
- * The admin Durable Object of FokosDB. One class serves three kinds of instances on the same `nsAdmin`
- * binding, and the name selects the role:
+ * The admin Durable Object of FokosDB. One class serves three kinds of instances in the same admin
+ * namespace, and the name selects the role:
  *
  * - `topologyAdminName(shardGroup, fp)` (`fokos.topo.<shardGroup without "fokos.">~<fp>`) holds the
  *   topology of one shard group of a table, for example its partitions (`fokos.p.<tableName>`) or its

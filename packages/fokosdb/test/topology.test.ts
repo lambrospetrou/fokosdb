@@ -5,7 +5,9 @@ import { FokosDB, type FokosDBOptions } from "../src/client/db.js";
 import type { FokosDBAutoAdminDO } from "../src/server/do-auto-admin.js";
 import { KeyCodec } from "../src/sharding/key-codec.js";
 import { routingHashOf } from "../src/sharding/hash-primitives.js";
-import { namespaceFingerprint, type DataNamespaceKey, type TopologyAdminAddress } from "../src/shared/do-stubs.js";
+import type { TopologyAdminAddress } from "../src/shared/do-stubs.js";
+import { namespaceFingerprint, type AnyDurableObjectNamespace } from "../src/shared/namespaces.js";
+import { testNamespaces } from "./namespaces.js";
 import { routingHashTopologyAdminName, topologyAdminName } from "../src/shared/partition-context.js";
 import { topologyCacheFor } from "../src/shared/topology-hooks.js";
 import { topologyGetForRangePath, topologyGetPath } from "../src/sharding/topology-cache.js";
@@ -25,18 +27,18 @@ const WAIT = { timeout: 20_000, interval: 100 };
 
 function options(tableName: string, extra: Partial<FokosDBOptions> = {}): FokosDBOptions {
 	return {
-		table: { name: tableName, ns: "PARTITION_DO", nsTx: "TRANSACTION_COORDINATOR_DO", rootTreesN: 1, hashSplitN: 2 },
+		table: { name: tableName, rootTreesN: 1, hashSplitN: 2 },
+		namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", undefined, true),
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: 0.25 },
-		nsAdmin: "FOKOS_ADMIN_DO",
 		topologyEntrypoint: "FokosDBTopologyCache",
 		...extra,
 	};
 }
 
-/** The admin Durable Object of `shardGroup`, which the namespace `binding` holds. */
-function adminOf(shardGroup: string, binding: DataNamespaceKey = "PARTITION_DO") {
-	return env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(env, binding, undefined)));
+/** The admin Durable Object of `shardGroup`, which the namespace `ns` holds. */
+function adminOf(shardGroup: string, ns: AnyDurableObjectNamespace = env.PARTITION_DO) {
+	return env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(ns, undefined)));
 }
 
 async function servedBitCount(shardGroup: string): Promise<number> {
@@ -204,7 +206,7 @@ describe("FokosDB — encoded topology", () => {
 		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
 		const db = new FokosDB(
 			options(tableName, {
-				table: { ...options(tableName).table, nsMat: "GSI_MATERIALIZATION_DO" },
+				namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
 				captureChanges: true,
 			}),
 		);
@@ -215,12 +217,12 @@ describe("FokosDB — encoded topology", () => {
 		);
 		await db.destroy();
 
-		const fp = namespaceFingerprint(env, "PARTITION_DO", undefined);
-		const shardGroups: Array<[string, DataNamespaceKey]> = [
-			[`fokos.p.${tableName}`, "PARTITION_DO"],
-			[`fokos.tc.${tableName}.${fp}`, "TRANSACTION_COORDINATOR_DO"],
-			[`fokos.m.${tableName}.${fp}`, "GSI_MATERIALIZATION_DO"],
-			[`fokos.gsiv1.${tableName.length}.${tableName}.byStatus`, "PARTITION_DO"],
+		const fp = namespaceFingerprint(env.PARTITION_DO, undefined);
+		const shardGroups: Array<[string, AnyDurableObjectNamespace]> = [
+			[`fokos.p.${tableName}`, env.PARTITION_DO],
+			[`fokos.tc.${tableName}.${fp}`, env.TRANSACTION_COORDINATOR_DO],
+			[`fokos.m.${tableName}.${fp}`, env.GSI_MATERIALIZATION_DO],
+			[`fokos.gsiv1.${tableName.length}.${tableName}.byStatus`, env.PARTITION_DO],
 		];
 		for (const [shardGroup, binding] of shardGroups) {
 			const epoch = await runInDurableObject(
@@ -232,19 +234,19 @@ describe("FokosDB — encoded topology", () => {
 		}
 	});
 
-	it("refuses topologyEntrypoint without nsAdmin", () => {
-		expect(() => new FokosDB(options("topotest.x", { nsAdmin: undefined }))).toThrow(/topologyEntrypoint needs nsAdmin/);
+	it("refuses topologyEntrypoint without the admin namespace", () => {
+		expect(() => new FokosDB(options("topotest.x", { namespaces: testNamespaces() }))).toThrow(/topologyEntrypoint needs namespaces.admin/);
 	});
 });
 
-describe("FokosDB — two tables with the same name on two ns namespaces", () => {
-	// Both tables share nsTx, nsMat, and nsAdmin. Only the ns namespace is different.
+describe("FokosDB — two tables with the same name on two partition namespaces", () => {
+	// Both tables share the coordinator, materialization, and admin namespaces. Only the partition namespace is different.
 	function sameNameTables() {
 		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
 		const make = (ns: "PARTITION_DO" | "CUSTOM_PARTITION_DO") =>
 			new FokosDB(
 				options(tableName, {
-					table: { ...options(tableName).table, ns, nsMat: "GSI_MATERIALIZATION_DO" },
+					namespaces: testNamespaces(ns, "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
 					captureChanges: true,
 				}),
 			);
@@ -256,7 +258,7 @@ describe("FokosDB — two tables with the same name on two ns namespaces", () =>
 		const shardGroup = `fokos.p.${tableName}`;
 		await splitRoot(a);
 		await vi.waitFor(async () => expect(await servedBitCount(shardGroup)).toBeGreaterThanOrEqual(1 + 2), WAIT);
-		const read = (await adminOf(shardGroup, "CUSTOM_PARTITION_DO").getTopology(shardGroup)) as FokosTopologyRead;
+		const read = (await adminOf(shardGroup, env.CUSTOM_PARTITION_DO).getTopology(shardGroup)) as FokosTopologyRead;
 		expect(parseHashBody((read as { body: Uint8Array }).body).bitCount).toBe(0);
 	});
 
@@ -318,12 +320,12 @@ describe("FokosDB — the admin of a promoted routingHash", () => {
 		const shardGroup = `fokos.p.${tableName}`;
 		const { root, hashPartition } = await makeRangeRoot(2, {
 			tableName,
-			nsAdmin: "FOKOS_ADMIN_DO",
+			namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", undefined, true),
 			topologyEntrypoint: "FokosDBTopologyCache",
 		});
 		await root.splitRange("a");
 		const routingHash = hashPartition.routingHashOf("alice");
-		const fp = namespaceFingerprint(env, "PARTITION_DO", undefined);
+		const fp = namespaceFingerprint(env.PARTITION_DO, undefined);
 		const groupAdmin = topologyAdminName(shardGroup, fp);
 		const routingHashAdmin = routingHashTopologyAdminName(shardGroup, fp, routingHash);
 
@@ -340,13 +342,14 @@ describe("FokosDB — the admin of a promoted routingHash", () => {
 			const read = (await env.FOKOS_ADMIN_DO.getByName(routingHashAdmin).getRangeTopology(shardGroup, routingHash)) as FokosTopologyRead;
 			expect(parseRangeBody((read as { body: Uint8Array }).body).n).toBeGreaterThan(0);
 		}, WAIT);
-		const cache = topologyCacheFor(hashPartition.ctx, "PARTITION_DO", () => {}, systemPlatform);
+		const cache = topologyCacheFor(hashPartition.ctx, "nsFp", () => {}, systemPlatform);
 		const response = await cache!.fetch(topologyGetForRangePath(shardGroup, routingHash), AbortSignal.timeout(5_000), routingHash);
 		expect(response.status).toBe(200);
 		expect(parseRangeBody(new Uint8Array(await response.arrayBuffer())).n).toBeGreaterThan(0);
 		// The entrypoint answers a read only from the admin that holds it.
-		const groupProps = { nsAdmin: "FOKOS_ADMIN_DO" as const, name: groupAdmin };
-		const routingHashProps = { nsAdmin: "FOKOS_ADMIN_DO" as const, name: routingHashAdmin };
+		const nsAdminFp = namespaceFingerprint(env.FOKOS_ADMIN_DO, undefined);
+		const groupProps = { nsAdminFp, name: groupAdmin };
+		const routingHashProps = { nsAdminFp, name: routingHashAdmin };
 		expect((await entrypointRead(groupProps, topologyGetForRangePath(shardGroup, routingHash))).status).toBe(503);
 		expect((await entrypointRead(routingHashProps, topologyGetPath(shardGroup))).status).toBe(503);
 

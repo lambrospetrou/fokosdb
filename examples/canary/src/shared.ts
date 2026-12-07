@@ -71,18 +71,16 @@ export function runnerStub(env: Env, names: DemoNames): DurableObjectStub<Worklo
 }
 
 /** The FokosDB client of the runner's own table. `env` inside a Durable Object is the DO's own `env`. */
-export function makeFokosDB(names: DemoNames): FokosDB {
+export function makeFokosDB(env: Env, names: DemoNames): FokosDB {
 	return new FokosDB({
 		table: {
 			name: names.table,
-			ns: "DEMO_PARTITION_DO",
-			nsTx: "DEMO_TX_DO",
 			rootTreesN: ROOT_TREES_N,
 			hashSplitN: HASH_SPLIT_N,
 			...(names.jurisdiction ? { jurisdiction: names.jurisdiction } : {}),
 		},
 		locationHint: names.locationHint,
-		nsAdmin: "FOKOS_ADMIN_DO",
+		namespaces: { partitions: env.DEMO_PARTITION_DO, transactionCoordinators: env.DEMO_TX_DO, admin: env.FOKOS_ADMIN_DO },
 		topologyEntrypoint: "FokosDBTopologyCache",
 	});
 }

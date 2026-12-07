@@ -35,7 +35,8 @@ const { outputFiles } = await build({
 				b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: "env", namespace: "cf" }));
 				b.onLoad({ filter: /.*/, namespace: "cf" }, () => ({
 					contents: [
-						'const ns = { idFromName: () => ({ toString: () => "ab".repeat(32) }) };',
+						// The type tag makes the object pass the namespace check of the table options.
+						'const ns = { [Symbol.toStringTag]: "DurableObjectNamespace", idFromName: () => ({ toString: () => "ab".repeat(32) }) };',
 						"export const env = { CUSTOM_PARTITION_DO: ns, TRANSACTION_COORDINATOR_DO: ns, FOKOS_ADMIN_DO: ns };",
 						"export const waitUntil = () => {};",
 						"export const exports = {};",

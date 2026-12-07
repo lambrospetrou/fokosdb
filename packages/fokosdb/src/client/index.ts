@@ -125,7 +125,7 @@ export type { ExpressionErrorCode } from "../shared/expression/errors.js";
 
 // ─── Table options ────────────────────────────────────────────────────────────
 
-export type { FokosTableIdentity, FokosTableOptions, SplitConditions } from "../shared/partition-context.js";
+export type { FokosDBNamespaces, FokosTableIdentity, FokosTableOptions, SplitConditions } from "../shared/partition-context.js";
 export { DEFAULT_LIMITS } from "../shared/transaction-limits.js";
 export type { FokosDBLimitOverrides, FokosDBLimits } from "../shared/transaction-limits.js";
 

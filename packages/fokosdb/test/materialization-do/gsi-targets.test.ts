@@ -1,4 +1,3 @@
-import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
@@ -11,6 +10,7 @@ import { KeyCodec, type KeyBytes } from "../../src/sharding/key-codec.js";
 import { MaterializationStore } from "../../src/server/materialization/materialization-store.js";
 import { captureConsoleError, kb, makeStub, materializationOf, TARGET_WAIT } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
+import { testResolver } from "../namespaces.js";
 
 type Entry = { sortKey?: string; baseHashKey: string; baseSortKey?: string; data: unknown };
 
@@ -29,7 +29,7 @@ async function gsiEntries(base: FokosDBRouteContext, indexName: string, hashKey:
 		table.policyVersion,
 		testRoutingHashSeedResolver,
 	).rootContext(kb(hashKey));
-	const stub = partitionStubByName(env, ctx, ctx.doName);
+	const stub = partitionStubByName(testResolver, ctx, ctx.doName);
 	const rows = await runInDurableObject(stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) =>
 		state.storage.sql
 			.exec<{ sk: ArrayBuffer; data: string }>(`SELECT sk, json(data) AS data FROM items WHERE hk = ? ORDER BY sk`, kb(hashKey))

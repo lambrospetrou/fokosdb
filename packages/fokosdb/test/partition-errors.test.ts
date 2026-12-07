@@ -1,3 +1,4 @@
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { FokosDB } from "../src/client/db.js";
 import { isFokosDBError } from "../src/shared/errors-operations.js";
@@ -6,7 +7,8 @@ import { openedRpc } from "./partition-do/helpers.js";
 import { CORE_INTERNAL_CODES, FokosConflictError, FokosError, FokosInternalError, FokosUnprocessableError } from "../src/shared/errors.js";
 import { isFokosAnyError } from "../src/shared/errors-operations.js";
 import { KeyCodec } from "../src/sharding/key-codec.js";
-import type { AdminNamespaceKey, PartitionNamespaceKey, TransactionCoordinatorNamespaceKey } from "../src/shared/partition-context.js";
+import { testNamespaces } from "./namespaces.js";
+import type { FokosDBNamespaces } from "../src/shared/partition-context.js";
 import { MAX_ITEM_BYTES } from "../src/shared/transaction-limits.js";
 import { controlledPartition, makeDB, partitionRouter } from "./transactions/tx-helpers.js";
 
@@ -129,19 +131,25 @@ describe("the errors of a partition, through the public API", () => {
 	);
 });
 
+/** An admin namespace with a fingerprint, whose `getByName` throws a fault from outside the library. */
+function brokenAdminNamespace(): NonNullable<FokosDBNamespaces["admin"]> {
+	const namespace = {
+		[Symbol.toStringTag]: "DurableObjectNamespace",
+		idFromName: (name: string) => env.FOKOS_ADMIN_DO.idFromName(name),
+		getByName: () => {
+			throw new TypeError("a fault outside the library");
+		},
+	};
+	return namespace as unknown as NonNullable<FokosDBNamespaces["admin"]>;
+}
+
 describe("the public methods of FokosDB", () => {
 	it("wrap an error from outside the library as foreign_error", async () => {
 		const db = new FokosDB({
-			table: {
-				name: `unbound.${crypto.randomUUID()}`,
-				ns: "PARTITION_DO",
-				nsTx: "TRANSACTION_COORDINATOR_DO",
-				rootTreesN: 1,
-				hashSplitN: 2,
-			},
+			table: { name: `unbound.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
+			// The destroy resets the topology last, and gets a stub of this namespace there.
+			namespaces: { ...testNamespaces(), admin: brokenAdminNamespace() },
 			hashSplitConditions: { maxSizeMb: 100 },
-			// The destroy resets the topology last, and reads this binding there.
-			nsAdmin: "NO_SUCH_BINDING" as AdminNamespaceKey,
 		});
 
 		const err = await errorOf(() => db.destroy());
@@ -154,22 +162,28 @@ describe("the public methods of FokosDB", () => {
 });
 
 describe("the FokosDB constructor", () => {
-	const table = { name: "unbound", ns: "PARTITION_DO" as const, nsTx: "TRANSACTION_COORDINATOR_DO" as const, rootTreesN: 1, hashSplitN: 2 };
-	// A table with a topology cache reads the fingerprint of nsTx in the constructor.
-	const withTopology = { nsAdmin: "FOKOS_ADMIN_DO" as const, topologyEntrypoint: "FokosDBTopologyCache" };
+	const table = { name: "unbound", rootTreesN: 1, hashSplitN: 2 };
+	const namespaces = testNamespaces();
 
-	it("refuses a table whose ns or nsTx names no binding of the Worker", () => {
-		const missingNs = { ...table, ns: "NO_SUCH_BINDING" as PartitionNamespaceKey };
-		expect(() => new FokosDB({ table: missingNs })).toThrow(/table.ns must name a Durable Object namespace binding/);
-		const missingNsTx = { ...table, nsTx: "NO_SUCH_BINDING" as TransactionCoordinatorNamespaceKey };
-		expect(() => new FokosDB({ table: missingNsTx })).toThrow(/table.nsTx must name a Durable Object namespace binding/);
-		expect(() => new FokosDB({ table: missingNsTx, ...withTopology })).toThrow(/table.nsTx must name a Durable Object namespace binding/);
+	it("refuses a table with no partition or coordinator namespace", () => {
+		const noPartitions = { transactionCoordinators: namespaces.transactionCoordinators } as typeof namespaces;
+		expect(() => new FokosDB({ table, namespaces: noPartitions })).toThrow(/namespaces.partitions must be a Durable Object namespace/);
+		const noCoordinators = { partitions: namespaces.partitions } as typeof namespaces;
+		expect(() => new FokosDB({ table, namespaces: noCoordinators })).toThrow(
+			/namespaces.transactionCoordinators must be a Durable Object namespace/,
+		);
 	});
 
-	it("refuses a table whose ns or nsTx names a binding that is not a Durable Object namespace", () => {
-		const varNs = { ...table, ns: "FOKOS_SHOULD_FETCH_COLO_INFO" as unknown as PartitionNamespaceKey };
-		expect(() => new FokosDB({ table: varNs, ...withTopology })).toThrow(/table.ns must name a Durable Object namespace binding/);
-		const varNsTx = { ...table, nsTx: "FOKOS_SHOULD_FETCH_COLO_INFO" as unknown as TransactionCoordinatorNamespaceKey };
-		expect(() => new FokosDB({ table: varNsTx, ...withTopology })).toThrow(/table.nsTx must name a Durable Object namespace binding/);
+	it("refuses a namespace option that holds a binding of another kind", () => {
+		const variable = { ...namespaces, partitions: env.FOKOS_SHOULD_FETCH_COLO_INFO as unknown as typeof namespaces.partitions };
+		expect(() => new FokosDB({ table, namespaces: variable })).toThrow(/namespaces.partitions must be a Durable Object namespace/);
+		const service = {
+			...namespaces,
+			transactionCoordinators: (env as unknown as { FOKOS_SNAPSHOT_HOST: Fetcher })
+				.FOKOS_SNAPSHOT_HOST as unknown as typeof namespaces.transactionCoordinators,
+		};
+		expect(() => new FokosDB({ table, namespaces: service })).toThrow(
+			/namespaces.transactionCoordinators must be a Durable Object namespace/,
+		);
 	});
 });

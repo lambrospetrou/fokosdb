@@ -15,13 +15,13 @@ import {
 	createTableConfig,
 } from "../../src/shared/partition-context.js";
 import { txOrderTimestampNow, type FokosDBLimitOverrides } from "../../src/shared/transaction-limits.js";
-import { tableFingerprint } from "../../src/shared/do-stubs.js";
+import { testNamespaces } from "../namespaces.js";
 import type { TransactionItem } from "../../src/shared/transaction-wire-types.js";
 import type { PartitionMeta } from "../../src/shared/types.js";
 import { recordedTxCalls, type ControlledPartitionDO, type TxOp, type TxRequest } from "../controlled-partition-do.js";
 import type { ControlledTransactionCoordinatorDO } from "../controlled-transaction-coordinator-do.js";
 import { openedRpc } from "../partition-do/helpers.js";
-import { testCoordinatorRef, testPartitionStub } from "../stub-helpers.js";
+import { testCoordinatorRef, testPartitionStubOf } from "../stub-helpers.js";
 import { FokosRouter } from "../../src/sharding/router.js";
 import { FokosTransactionCancelledError } from "../../src/shared/errors-operations.js";
 import type {
@@ -151,12 +151,13 @@ export function makeDB(opts?: MakeDBOptions) {
 	return new FokosDB({
 		table: {
 			name: tableName ?? `txtest.${crypto.randomUUID()}`,
-			ns: controlled ? "CONTROLLED_PARTITION_DO" : "PARTITION_DO",
-			nsTx: controlled ? "CONTROLLED_TRANSACTION_COORDINATOR_DO" : "TRANSACTION_COORDINATOR_DO",
 			rootTreesN: rootTreesN ?? 100,
 			hashSplitN: 2,
 			coordinatorRootsN: coordinatorRootsN ?? (controlled ? 1 : undefined),
 		},
+		namespaces: controlled
+			? testNamespaces("CONTROLLED_PARTITION_DO", "CONTROLLED_TRANSACTION_COORDINATOR_DO")
+			: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO"),
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: maxSizeMb ?? 100 },
 		rangeSplitConditions: { maxSizeMb: 500 },
@@ -227,19 +228,21 @@ export function keysInOnePartition(db: FokosDB | FokosDB[], count: number, prefi
 /** The `meta` entry of the root partition of `key`, as a transaction answer names it: with no counts. */
 export function partitionEntryOf(db: FokosDB, key: Key): PartitionMeta {
 	const name = partitionNameOf(db, key);
-	return { servedByActorId: env[db.options().table.ns].idFromName(name).toString(), servedByActorName: name, hashDepth: 0 };
+	return { servedByActorId: db.options().namespaces.partitions.idFromName(name).toString(), servedByActorName: name, hashDepth: 0 };
 }
 
 /** The stub and route context of the partition that owns `key`, in the namespace of the table. */
 export function owningPartition(db: FokosDB, key: Key) {
 	const pCtx = partitionRouter(db).rootContext(KeyCodec.encode(key.hashKey));
-	const stub = testPartitionStub(pCtx.doName, pCtx.policy.ns);
+	const stub = testPartitionStubOf(pCtx);
 	return { stub, rpc: openedRpc(stub), pCtx };
 }
 
 /** The test controls of the partition that owns `key`. The table must be `controlled`. */
 export function controlledPartition(db: FokosDB, key: Key): DurableObjectStub<ControlledPartitionDO> {
-	expect(db.options().table.ns, "a test control needs a table made with { controlled: true }").toBe("CONTROLLED_PARTITION_DO");
+	expect(db.options().namespaces.partitions, "a test control needs a table made with { controlled: true }").toBe(
+		testNamespaces("CONTROLLED_PARTITION_DO").partitions,
+	);
 	return env.CONTROLLED_PARTITION_DO.getByName(partitionNameOf(db, key));
 }
 
@@ -272,7 +275,7 @@ export async function txCalls<Op extends TxOp>(db: FokosDB, keys: Key[], op: Op)
 export function coordinatorRouter(db: FokosDB): FokosRouter<FokosDBPolicy> {
 	const { coordinatorRootsN } = db.options().table;
 	const { topology, rangeConfig, policy } = createTableConfig(db.options());
-	const shardGroup = coordinatorShardGroup(topology, tableFingerprint(env, { topology, policy }));
+	const shardGroup = coordinatorShardGroup(topology, policy.nsFp);
 	return new FokosRouter(
 		{ ...topology, shardGroup, rootTreesN: coordinatorRootsN },
 		rangeConfig,
@@ -284,8 +287,10 @@ export function coordinatorRouter(db: FokosDB): FokosRouter<FokosDBPolicy> {
 
 /** The test controls of the one root coordinator of a `controlled` table. */
 export function controlledCoordinator(db: FokosDB): DurableObjectStub<ControlledTransactionCoordinatorDO> {
-	const { nsTx, coordinatorRootsN } = db.options().table;
-	expect(nsTx, "a test control needs a table made with { controlled: true }").toBe("CONTROLLED_TRANSACTION_COORDINATOR_DO");
+	const { coordinatorRootsN } = db.options().table;
+	expect(db.options().namespaces.transactionCoordinators, "a test control needs a table made with { controlled: true }").toBe(
+		testNamespaces("PARTITION_DO", "CONTROLLED_TRANSACTION_COORDINATOR_DO").transactionCoordinators,
+	);
 	expect(coordinatorRootsN, "the coordinator test controls need a pool of one root coordinator").toBe(1);
 	return env.CONTROLLED_TRANSACTION_COORDINATOR_DO.getByName(coordinatorRouter(db).allRoots()[0].doName);
 }

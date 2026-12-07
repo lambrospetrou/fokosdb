@@ -1,4 +1,4 @@
-import { env, exports, waitUntil } from "cloudflare:workers";
+import { exports, waitUntil } from "cloudflare:workers";
 import {
 	AnsweredPartitionMeta,
 	DataKind,
@@ -36,7 +36,6 @@ import {
 import {
 	materializationStubByName,
 	partitionStubByName,
-	tableFingerprint,
 	topologyAdminAddress,
 	topologyAdminStub,
 	txCoordinatorStubByName,
@@ -151,6 +150,7 @@ import {
 	withExpressionErrors,
 } from "../shared/errors-operations.js";
 import invariant from "../shared/invariant.js";
+import type { AnyDurableObjectNamespace, FokosNamespaceResolver } from "../shared/namespaces.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
 import { KeyCodec, KeyPairMap, type KeyBytes } from "../sharding/key-codec.js";
 import { attachRouting, routedError } from "../sharding/envelope.js";
@@ -193,6 +193,7 @@ import {
 	validateGsiIndexName,
 	materializationShardGroup,
 	materializationTableConfig,
+	NAMESPACE_FINGERPRINT_FIELDS,
 	type FokosDBPolicy,
 	type FokosDBStubContext,
 	type FokosDBTableConfig,
@@ -794,6 +795,8 @@ export class FokosDB implements FokosDBAPI {
 	#gsis = new Map<string, FokosShardingClient<FokosDBPolicy, PartitionOps>>();
 	/** The routingHash seed resolver of the deployment, from `routingHashBaseSeed`. */
 	#seedResolver: RoutingHashSeedResolver;
+	/** Finds each namespace of the table in `namespaces` of the options. */
+	readonly #namespaces: FokosNamespaceResolver;
 
 	/** The platform of this client. `FokosDBStd` uses it for the retry backoff. */
 	get platform(): FokosPlatform {
@@ -817,6 +820,7 @@ export class FokosDB implements FokosDBAPI {
 				coordinatorRootsN:
 					options.table.coordinatorRootsN ?? Math.min(TX_COORDINATORS_PER_ROOT_TREE * topology.rootTreesN, FOKOS_HASH_PARTITIONS_MAX),
 			}),
+			namespaces: Object.freeze({ ...options.namespaces }),
 			singlePartitionFastPath: options.singlePartitionFastPath ?? true,
 			// A client is made for each request, so the defaults are shared and not checked again.
 			retry: resolveRetryOptions(options.retry),
@@ -853,24 +857,22 @@ export class FokosDB implements FokosDBAPI {
 				throw invalidOption(option, value, `${option} must be an integer of at least ${min}`);
 			}
 		}
+		// The policy holds the fingerprint of the namespace of each role, from the frozen copy of the
+		// namespaces. A later change to the options object of the caller does not change a namespace.
+		const { namespaces } = this.#options;
+		this.#namespaces = (role, fingerprint) => {
+			const ns: AnyDurableObjectNamespace | undefined = namespaces[role];
+			if (ns === undefined || policy[NAMESPACE_FINGERPRINT_FIELDS[role]] !== fingerprint) {
+				invariant(false, `fokos/client: the options give no ${role} namespace with the fingerprint ${fingerprint}`);
+			}
+			return ns;
+		};
 		// The coordinators take the topology of the table except its shard group and its number of roots:
 		// the same hash split fan-out, and the same jurisdiction. The range config is not used, because
 		// a coordinator has no range tree.
-		// The namespace fingerprints read the `ns` and `nsTx` bindings below, so a wrong binding fails here
-		// with a clear error, and not as a TypeError.
-		for (const option of ["ns", "nsTx"] as const) {
-			const binding = (env as unknown as Record<string, { idFromName?: unknown } | undefined>)[policy[option]];
-			if (typeof binding?.idFromName !== "function") {
-				throw invalidOption(
-					`table.${option}`,
-					policy[option],
-					`table.${option} must name a Durable Object namespace binding of the Worker`,
-				);
-			}
-		}
 		const coordinatorTopology = {
 			...topology,
-			shardGroup: coordinatorShardGroup(topology, tableFingerprint(env, this.#table)),
+			shardGroup: coordinatorShardGroup(topology, policy.nsFp),
 			rootTreesN: coordinatorRootsN,
 		};
 		this.#partitions = new FokosShardingClient({
@@ -878,32 +880,32 @@ export class FokosDB implements FokosDBAPI {
 			rangeConfig,
 			policy,
 			policyVersion,
-			stub: (ctx, doName) => partitionStubByName(env, ctx, doName),
+			stub: (ctx, doName) => partitionStubByName(this.#namespaces, ctx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
-			...this.#topologyCache({ topology, policy }, policy.ns),
+			...this.#topologyCache({ topology, policy }, "nsFp"),
 		});
 		this.#coordinators = new FokosShardingClient({
 			topology: coordinatorTopology,
 			rangeConfig,
 			policy,
 			policyVersion,
-			stub: (ctx, doName) => txCoordinatorStubByName(env, ctx, doName),
+			stub: (ctx, doName) => txCoordinatorStubByName(this.#namespaces, ctx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
-			...this.#topologyCache({ topology: coordinatorTopology, policy }, policy.nsTx),
+			...this.#topologyCache({ topology: coordinatorTopology, policy }, "nsTxFp"),
 		});
 	}
 
 	/**
 	 * The topology cache options of the shard group of `ctx`, or an empty object when the table does
-	 * not use the cache. `binding` is the namespace that holds the shard group. Each client reads the
+	 * not use the cache. `binding` selects the namespace that holds the shard group. Each client reads the
 	 * topology of its own shard group from its own admin Durable Object. The imported `waitUntil`
 	 * extends the request that runs a refresh, in a Worker and in a Durable Object.
 	 */
 	#topologyCache(ctx: FokosDBStubContext, binding: DataNamespaceKey): { topologyCache?: FokosTopologyCacheOptions } {
-		const { topologyEntrypoint, nsAdmin } = ctx.policy;
-		if (this.#options.useTopologyCache === false || topologyEntrypoint === undefined || nsAdmin === undefined) {
+		const { topologyEntrypoint, nsAdminFp } = ctx.policy;
+		if (this.#options.useTopologyCache === false || topologyEntrypoint === undefined || nsAdminFp === undefined) {
 			return {};
 		}
 		return {
@@ -911,9 +913,9 @@ export class FokosDB implements FokosDBAPI {
 				fetch: (path, signal, routingHash) => this.#topologyFetch(ctx, binding, path, signal, routingHash),
 				waitUntil,
 				platform: this.#platform,
-				// The scope isolates the entries of each admin. The binding and the shard group name it
-				// without the fingerprint work of the address.
-				scope: JSON.stringify([nsAdmin, ctx.topology.jurisdiction ?? null, binding, ctx.topology.shardGroup]),
+				// The scope isolates the entries of each admin. The fingerprints and the shard group name it
+				// without the work of the admin name.
+				scope: JSON.stringify([nsAdminFp, ctx.topology.jurisdiction ?? null, ctx.policy[binding], ctx.topology.shardGroup]),
 				...(this.#options.topologyRefreshMs === undefined ? {} : { refreshMs: this.#options.topologyRefreshMs }),
 				...(this.#options.topologyRefreshTimeoutMs === undefined ? {} : { refreshTimeoutMs: this.#options.topologyRefreshTimeoutMs }),
 			},
@@ -936,8 +938,8 @@ export class FokosDB implements FokosDBAPI {
 		if (entrypoint === undefined) {
 			throw new Error(`the Worker does not export the topology entrypoint ${topologyEntrypoint}`);
 		}
-		const props = topologyAdminAddress(env, ctx, binding, routingHash);
-		invariant(props !== undefined, "fokos/client: a table with a topology entrypoint has an nsAdmin");
+		const props = topologyAdminAddress(ctx, binding, routingHash);
+		invariant(props !== undefined, "fokos/client: a table with a topology entrypoint has an nsAdminFp");
 		return await entrypoint({ props }).fetch(`http://fokos-topology${path}`, { signal });
 	}
 
@@ -961,7 +963,7 @@ export class FokosDB implements FokosDBAPI {
 		if (client === undefined) {
 			client = new FokosShardingClient({
 				...gsiTableConfig(this.#table, indexName),
-				stub: (ctx, doName) => partitionStubByName(env, ctx, doName),
+				stub: (ctx, doName) => partitionStubByName(this.#namespaces, ctx, doName),
 				routingHashSeedResolver: this.#seedResolver,
 				platform: this.#platform,
 			});
@@ -1052,7 +1054,7 @@ export class FokosDB implements FokosDBAPI {
 	 * Deletes all the Durable Objects of the table, and resets its topology in the admin Durable Objects.
 	 * Stops at the first failure. A partial destroy stays partial, and a later call continues it.
 	 *
-	 * Limitation: a new table with the same name on the same `ns` namespace uses the same admin Durable
+	 * Limitation: a new table with the same name on the same partition namespace uses the same admin Durable
 	 * Objects and the same topology cache entries. For a short time after the destroy, a topology cache
 	 * (in an isolate and in Workers Cache) can still give hints for partitions that the destroy deleted.
 	 * A read or a write of the new table falls back to the root after a hint misses. A transaction that a
@@ -1805,7 +1807,7 @@ export class FokosDB implements FokosDBAPI {
 	async #fenceMaterializations(materializations: FokosShardingClient<FokosDBPolicy, MaterializationOps>): Promise<string[]> {
 		const ids = new Set<string>();
 		for await (const node of materializations.walk()) {
-			const stub = materializationStubByName(env, node.ctx, node.ctx.doName);
+			const stub = materializationStubByName(this.#namespaces, node.ctx, node.ctx.doName);
 			await callFokosRpc(stub, "prepareDestroy", { rootContext: node.parent === null ? node.ctx : undefined });
 			for (const id of (await stub.fokosGsiTargetIds()) ?? []) {
 				ids.add(id);
@@ -1973,9 +1975,9 @@ export class FokosDB implements FokosDBAPI {
 		//
 		// The client owns the traversal: the fence, the target order and the dedup.
 		const { topology, policy } = this.#table;
-		const fp = tableFingerprint(env, this.#table);
+		const fp = policy.nsFp;
 		const adminOf = (shardGroup: string, binding: DataNamespaceKey, routingHash?: RoutingHash) =>
-			topologyAdminAddress(env, { topology: { ...topology, shardGroup }, policy }, binding, routingHash);
+			topologyAdminAddress({ topology: { ...topology, shardGroup }, policy }, binding, routingHash);
 		// The admin of a promoted routingHash is reset after its range tree is gone, while the fenced
 		// partition that promoted it still links it. A destroy that stops before the reset finds the link
 		// again.
@@ -1983,17 +1985,17 @@ export class FokosDB implements FokosDBAPI {
 			for (const routingHash of promoted) {
 				const admin = adminOf(shardGroup, binding, routingHash);
 				if (admin !== undefined) {
-					await topologyAdminStub(env, admin).resetShardGroup(shardGroup);
+					await topologyAdminStub(this.#namespaces, admin, shardGroup).resetShardGroup(shardGroup);
 				}
 			}
 		};
 		await this.#coordinators.destroy({
 			onDestroyed: (ref) => console.warn(`Destroyed transaction coordinator ${ref.doName}`),
-			beforeDestroy: resetPromoted(coordinatorShardGroup(topology, fp), policy.nsTx),
+			beforeDestroy: resetPromoted(coordinatorShardGroup(topology, fp), "nsTxFp"),
 		});
 		await this.#partitions.destroy({
 			onDestroyed: (ref) => console.warn(`Destroyed partition DO ${ref.doName} (partitionId=${ref.partitionId})`),
-			beforeDestroy: resetPromoted(topology.shardGroup, policy.ns),
+			beforeDestroy: resetPromoted(topology.shardGroup, "nsFp"),
 		});
 		// Each writer goes before its receiver: the base partitions export to the materialization
 		// partitions, and these write the GSI tables.
@@ -2002,13 +2004,13 @@ export class FokosDB implements FokosDBAPI {
 		// targets again.
 		// Each shard group of the table, with the namespace that holds it.
 		const shardGroups: Array<[string, DataNamespaceKey]> = [
-			[topology.shardGroup, policy.ns],
-			[coordinatorShardGroup(topology, fp), policy.nsTx],
+			[topology.shardGroup, "nsFp"],
+			[coordinatorShardGroup(topology, fp), "nsTxFp"],
 		];
-		if (policy.nsMat !== undefined) {
+		if (policy.nsMatFp !== undefined) {
 			const materializations = new FokosShardingClient<FokosDBPolicy, MaterializationOps>({
 				...materializationTableConfig(this.#table, fp),
-				stub: (ctx, doName) => materializationStubByName(env, ctx, doName),
+				stub: (ctx, doName) => materializationStubByName(this.#namespaces, ctx, doName),
 				routingHashSeedResolver: this.#seedResolver,
 				platform: this.#platform,
 			});
@@ -2016,16 +2018,16 @@ export class FokosDB implements FokosDBAPI {
 			for (const indexName of indexNames) {
 				await this.#gsiClient(indexName).destroy({
 					onDestroyed: (ref) => console.warn(`Destroyed GSI partition DO ${ref.doName}`),
-					beforeDestroy: resetPromoted(gsiShardGroup(topology, indexName), policy.ns),
+					beforeDestroy: resetPromoted(gsiShardGroup(topology, indexName), "nsFp"),
 				});
 			}
 			await materializations.destroy({
 				onDestroyed: (ref) => console.warn(`Destroyed materialization DO ${ref.doName}`),
-				beforeDestroy: resetPromoted(materializationShardGroup(topology, fp), policy.nsMat),
+				beforeDestroy: resetPromoted(materializationShardGroup(topology, fp), "nsMatFp"),
 			});
 			shardGroups.push(
-				[materializationShardGroup(topology, fp), policy.nsMat],
-				...indexNames.map((indexName): [string, DataNamespaceKey] => [gsiShardGroup(topology, indexName), policy.ns]),
+				[materializationShardGroup(topology, fp), "nsMatFp"],
+				...indexNames.map((indexName): [string, DataNamespaceKey] => [gsiShardGroup(topology, indexName), "nsFp"]),
 			);
 		}
 		// The topology goes last: a partition that the traversal has not reached can still report a split.
@@ -2034,7 +2036,7 @@ export class FokosDB implements FokosDBAPI {
 		for (const [shardGroup, binding] of shardGroups) {
 			const admin = adminOf(shardGroup, binding);
 			if (admin !== undefined) {
-				await topologyAdminStub(env, admin).resetShardGroup(shardGroup);
+				await topologyAdminStub(this.#namespaces, admin, shardGroup).resetShardGroup(shardGroup);
 			}
 		}
 

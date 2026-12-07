@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { ApplyLatestImagesRequest, FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
 import type { LatestImage } from "../../src/server/materialization/materialization-store.js";
 import { materializationTableConfig, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
-import { materializationStubByName, tableFingerprint } from "../../src/shared/do-stubs.js";
+import { materializationStubByName } from "../../src/shared/do-stubs.js";
 import { FokosRouter } from "../../src/sharding/router.js";
 import type { FokosPartitionRef } from "../../src/sharding/route-context.js";
 import { kb, makeStub, type PartitionOptions } from "../partition-do/helpers.js";
@@ -12,6 +12,7 @@ import type { ReceivedPush } from "./push-target-host.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fokosOf } from "../fokos-of.js";
+import { testResolver } from "../namespaces.js";
 
 /** The producer of the test exports. */
 const PRODUCER_ID = "dd".repeat(32);
@@ -24,16 +25,16 @@ function materializationRoot(opts: PartitionOptions): Mat {
 	const { ctx: base } = makeStub({ captureChanges: true, nsMat: "PUSH_MATERIALIZATION_DO", ...opts });
 	const mat = materializationTableConfig(
 		{ topology: base.topology, rangeConfig: base.rangeConfig, policy: base.policy, policyVersion: base.policyVersion },
-		tableFingerprint(env, base),
+		base.policy.nsFp,
 	);
 	const ctx = new FokosRouter(mat.topology, mat.rangeConfig, mat.policy, mat.policyVersion, testRoutingHashSeedResolver).rootContext(
 		kb("any"),
 	);
-	return { ctx, stub: materializationStubByName(env, ctx, ctx.doName), ref: { partitionId: ctx.partitionId, doName: ctx.doName } };
+	return { ctx, stub: materializationStubByName(testResolver, ctx, ctx.doName), ref: { partitionId: ctx.partitionId, doName: ctx.doName } };
 }
 
 function stubOf(root: Mat, ref: FokosPartitionRef): DurableObjectStub<FokosDBMaterializationDO> {
-	return materializationStubByName(env, root.ctx, ref.doName);
+	return materializationStubByName(testResolver, root.ctx, ref.doName);
 }
 
 async function apply(root: Mat, items: Array<Omit<Extract<LatestImage, { deleted: false }>, "opIndex">>) {

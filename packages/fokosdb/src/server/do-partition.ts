@@ -33,6 +33,7 @@ import type {
 } from "../shared/transaction-wire-types.js";
 import type { FokosPartitionIdentity, FokosPartitionRef } from "../sharding/route-context.js";
 import {
+	coordinatorShardGroup,
 	fokosDBRoutingHashSeedResolverOf,
 	isGsiShardGroup,
 	materializationTableConfig,
@@ -93,7 +94,9 @@ import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
 import { itemSpan, sortKeysOf } from "../sharding/storage-position.js";
 import { createQueryPageCollector } from "../shared/query/query-collector.js";
 import { getColoInfo, type ColoInfo } from "../shared/cf-utils.js";
-import { materializationStubByName, partitionStubByName, tableFingerprint, txCoordinatorStubForParticipant } from "../shared/do-stubs.js";
+import { materializationStubByName, partitionStubByName, txCoordinatorStubForParticipant } from "../shared/do-stubs.js";
+import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../shared/namespaces.js";
+import { hostNamespaceResolver } from "./host-namespaces.js";
 import { FokosShardingClient } from "../sharding/client.js";
 import { MaterializationExporter, type ExportCall, type ExportItemOutcome } from "../shared/partition/materialization-export.js";
 import type { MaterializationOps } from "./materialization/do-materialization.js";
@@ -477,10 +480,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 */
 	readonly #seedResolver: RoutingHashSeedResolver = (shardGroup) =>
 		fokosDBRoutingHashSeedResolverOf(this.config().routingHashBaseSeed)(shardGroup);
+	/** Finds the namespaces of the table by their fingerprints. */
+	readonly #namespaces: FokosNamespaceResolver;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		this.#platform = this.fokosPlatform(ctx);
+		this.#namespaces = hostNamespaceResolver(env, ctx.exports, (req) => this.fokosNamespace(req));
 		this.#actorId = ctx.id.toString();
 		// The runtime is created after this store. The callbacks run only when a statement or a
 		// decision needs the answer.
@@ -542,16 +548,12 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			logParams: () => this.logParams(),
 			platform: this.#platform,
 		});
-		const topologyCache = new TopologyCacheMemo(
-			(promise) => ctx.waitUntil(promise),
-			(policy) => policy.ns,
-			this.#platform,
-		);
+		const topologyCache = new TopologyCacheMemo((promise) => ctx.waitUntil(promise), "nsFp", this.#platform);
 		// The runtime runs the sharding migrations in its own blockConcurrencyWhile, before the host's.
 		this.fokos = new FokosShardingRuntime<FokosDBPolicy, PartitionOps>({
 			ctx,
-			// Host code: it reads the binding and the location hint from the policy and applies the jurisdiction.
-			stub: (routeCtx, doName) => partitionStubByName(env, routeCtx, doName),
+			// Host code: it reads the fingerprint and the location hint from the policy and applies the jurisdiction.
+			stub: (routeCtx, doName) => partitionStubByName(this.#namespaces, routeCtx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			hooks: this.hooks(),
 			operations: this.operations(),
@@ -559,7 +561,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			hostInitError: () => this.#initError,
 			platform: this.#platform,
 			// The table options select both. The runtime asks only after this partition has its identity.
-			adminOutbox: () => adminOutboxFor(this.fokos.routeContext(), this.fokos.routeContext().policy.ns),
+			adminOutbox: () => adminOutboxFor(this.fokos.routeContext(), "nsFp", this.#namespaces),
 			topologyCache: () =>
 				topologyCache.get(this.fokos.routeContext(), {
 					refreshMs: this.config().topologyRefreshMs,
@@ -776,11 +778,11 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		}
 		const table = materializationTableConfig(
 			{ topology: self.topology, rangeConfig: self.rangeConfig, policy: self.policy, policyVersion: self.policyVersion },
-			tableFingerprint(this.env, self),
+			self.policy.nsFp,
 		);
 		const client = new FokosShardingClient<FokosDBPolicy, MaterializationOps>({
 			...table,
-			stub: (ctx, doName) => materializationStubByName(this.env, ctx, doName),
+			stub: (ctx, doName) => materializationStubByName(this.#namespaces, ctx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
 		});
@@ -850,6 +852,16 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 */
 	protected fokosRuntimeConfig(): FokosRuntimeConfigOverrides {
 		return {};
+	}
+
+	/**
+	 * Override to give the namespace of a request directly, for example `this.ctx.exports.MyPartitionDO`.
+	 * Return undefined to let the class look through the Durable Object namespaces of `this.env` and
+	 * `this.ctx.exports`. The class checks the fingerprint of the answer, so a wrong namespace throws.
+	 * The class calls it the first time the isolate needs each namespace, and keeps the answer.
+	 */
+	protected fokosNamespace(_req: FokosNamespaceRequest): AnyDurableObjectNamespace | undefined {
+		return undefined;
 	}
 
 	/**
@@ -1960,11 +1972,17 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				const ctx = this.fokos.routeContext();
 				// The coordinator that drove the prepare. It forwards the call to the child that now owns the token.
 				const { doName: coordinatorDoName, idempotencyToken } = parseCoordinatorRef(row.coordinator_json, row.transaction_id);
-				const address = { nsTx: ctx.policy.nsTx, jurisdiction: ctx.topology.jurisdiction };
-				const result = await txCoordinatorStubForParticipant(this.env, address, coordinatorDoName).recoverTransactionForParticipant({
-					transactionId: row.transaction_id,
-					idempotencyToken,
-				});
+				const address = {
+					nsTxFp: ctx.policy.nsTxFp,
+					jurisdiction: ctx.topology.jurisdiction,
+					shardGroup: coordinatorShardGroup(ctx.topology, ctx.policy.nsFp),
+				};
+				const result = await txCoordinatorStubForParticipant(this.#namespaces, address, coordinatorDoName).recoverTransactionForParticipant(
+					{
+						transactionId: row.transaction_id,
+						idempotencyToken,
+					},
+				);
 
 				// This partition reads the rows and their owners again after the await, because a
 				// promotion can cut over during the call to the coordinator. The decision applies only to

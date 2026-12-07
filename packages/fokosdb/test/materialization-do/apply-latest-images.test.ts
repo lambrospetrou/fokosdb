@@ -6,7 +6,7 @@ import type {
 	LatestImage,
 	FokosDBMaterializationDO,
 } from "../../src/server/materialization/do-materialization.js";
-import { materializationStubByName, tableFingerprint } from "../../src/shared/do-stubs.js";
+import { materializationStubByName } from "../../src/shared/do-stubs.js";
 import { createTableConfig, materializationTableConfig, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
@@ -16,6 +16,7 @@ import type { MaterializationDOConfig, MaterializationDOConfigOverrides } from "
 import { kb } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
+import { testNamespaces, testResolver } from "../namespaces.js";
 
 type StoredImage = {
 	revision: number;
@@ -35,20 +36,22 @@ function makeMaterialization(opts: { rootTreesN?: number; maxSizeMb?: number; ke
 	const table = createTableConfig({
 		table: {
 			name: `mat.${crypto.randomUUID()}`,
-			ns: "PARTITION_DO",
-			nsTx: "TRANSACTION_COORDINATOR_DO",
-			nsMat: opts.keepTombstones ? "PUSH_MATERIALIZATION_DO" : "MATERIALIZATION_DO",
 			rootTreesN: opts.rootTreesN ?? 1,
 			hashSplitN: 2,
 		},
+		namespaces: testNamespaces(
+			"PARTITION_DO",
+			"TRANSACTION_COORDINATOR_DO",
+			opts.keepTombstones ? "PUSH_MATERIALIZATION_DO" : "MATERIALIZATION_DO",
+		),
 		captureChanges: true,
 		hashSplitConditions: { maxSizeMb: opts.maxSizeMb ?? 100 },
 	});
-	const mat = materializationTableConfig(table, tableFingerprint(env, table));
+	const mat = materializationTableConfig(table, table.policy.nsFp);
 	const router = new FokosRouter(mat.topology, mat.rangeConfig, mat.policy, mat.policyVersion, testRoutingHashSeedResolver);
 	const at = (hashKey: string) => {
 		const ctx = router.rootContext(kb(hashKey));
-		return { ctx, stub: materializationStubByName(env, ctx, ctx.doName) };
+		return { ctx, stub: materializationStubByName(testResolver, ctx, ctx.doName) };
 	};
 	return { at, refuse: async (hashKey: string) => await env.PUSH_SINK_DO.getByName("sink").refuse(at(hashKey).stub.id.toString()) };
 }

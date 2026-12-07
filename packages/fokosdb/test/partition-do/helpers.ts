@@ -3,7 +3,6 @@
  * split-status narrowing, and log capture. Split, migration, and promotion drivers live in
  * `partition-harness.ts`.
  */
-import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { vi } from "vitest";
 import invariant from "../../src/shared/invariant.js";
@@ -18,7 +17,14 @@ import {
 	type FokosTableIdentity,
 	type FokosTableOptions,
 } from "../../src/shared/partition-context.js";
-import { materializationStubByName, tableFingerprint } from "../../src/shared/do-stubs.js";
+import { materializationStubByName } from "../../src/shared/do-stubs.js";
+import {
+	testNamespaces,
+	testResolver,
+	type MaterializationNamespaceKey,
+	type PartitionNamespaceKey,
+	type TransactionCoordinatorNamespaceKey,
+} from "../namespaces.js";
 import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
@@ -111,23 +117,30 @@ export async function lockKeys(stub: DurableObjectStub<FokosDBPartitionDO>, tran
 }
 
 export type SplitStartedOrCompleted = Extract<SplitStatusView, { status: "split_started" | "split_completed" }>;
-/** The options of a test table. The fields of `table` are flat, next to the other options. */
+/**
+ * The options of a test table. The fields of `table` are flat, next to the other options. `ns`, `nsTx`
+ * and `nsMat` name the `env` bindings of the namespaces, when the options give no `namespaces`.
+ */
 export type PartitionOptions = Partial<
-	Omit<FokosTableIdentity, "name" | "coordinatorRootsN"> & Omit<FokosTableOptions, "table"> & { tableName: string }
+	Omit<FokosTableIdentity, "name" | "coordinatorRootsN"> &
+		Omit<FokosTableOptions, "table"> & {
+			tableName: string;
+			ns: PartitionNamespaceKey;
+			nsTx: TransactionCoordinatorNamespaceKey;
+			nsMat: MaterializationNamespaceKey;
+		}
 >;
 
 export function makeStub(opts?: PartitionOptions) {
-	const { tableName, ns, nsTx, nsMat, rootTreesN, hashSplitN, jurisdiction, ...rest } = opts ?? {};
+	const { tableName, ns, nsTx, nsMat, rootTreesN, hashSplitN, jurisdiction, namespaces, ...rest } = opts ?? {};
 	const base = createTableConfig({
 		table: {
 			name: tableName ?? `test.${crypto.randomUUID()}`,
-			ns: ns ?? "PARTITION_DO",
-			nsTx: nsTx ?? "TRANSACTION_COORDINATOR_DO",
 			rootTreesN: rootTreesN ?? 1,
 			hashSplitN: hashSplitN ?? 2,
 			jurisdiction,
-			nsMat: nsMat ?? (rest.captureChanges ? "MATERIALIZATION_DO" : undefined),
 		},
+		namespaces: namespaces ?? testNamespaces(ns, nsTx, nsMat ?? (rest.captureChanges ? "MATERIALIZATION_DO" : undefined)),
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: 100 },
 		rangeSplitConditions: { maxSizeMb: 500 },
@@ -136,7 +149,7 @@ export function makeStub(opts?: PartitionOptions) {
 	const ctx = new FokosRouter(base.topology, base.rangeConfig, base.policy, base.policyVersion, testRoutingHashSeedResolver).rootContext(
 		kb("dummyHashKey"),
 	);
-	const stub = testPartitionStub(ctx.doName, ctx.policy.ns);
+	const stub = testPartitionStub(ctx.doName, ns);
 	return { ctx, stub, rpc: openedRpc(stub) };
 }
 
@@ -175,12 +188,12 @@ export function captureConsoleError() {
 export function materializationOf(base: FokosDBRouteContext, hashKey: string): DurableObjectStub<FokosDBMaterializationDO> {
 	const mat = materializationTableConfig(
 		{ topology: base.topology, rangeConfig: base.rangeConfig, policy: base.policy, policyVersion: base.policyVersion },
-		tableFingerprint(env, base),
+		base.policy.nsFp,
 	);
 	const ctx = new FokosRouter(mat.topology, mat.rangeConfig, mat.policy, mat.policyVersion, testRoutingHashSeedResolver).rootContext(
 		kb(hashKey),
 	);
-	return materializationStubByName(env, ctx, ctx.doName);
+	return materializationStubByName(testResolver, ctx, ctx.doName);
 }
 
 /**

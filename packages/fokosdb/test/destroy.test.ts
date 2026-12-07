@@ -4,6 +4,7 @@ import { FokosDB } from "../src/client/db.js";
 import { untilAvailable } from "./property-based/harness.js";
 import { testPartitionStub } from "./stub-helpers.js";
 import { callFokosRpc } from "../src/sharding/client.js";
+import { testNamespaces } from "./namespaces.js";
 
 // 3 root partitions, each splits into 2 children.
 // maxSizeMb: 0.25 = 262 144 bytes. The empty schema already holds ~100 KB of pages, so a smaller cap
@@ -13,7 +14,8 @@ const ITEM_DATA = "x".repeat(50 * 1024); // 50 KB
 
 function makeDB(tableName: string) {
 	return new FokosDB({
-		table: { name: tableName, ns: "PARTITION_DO", nsTx: "TRANSACTION_COORDINATOR_DO", rootTreesN: 3, hashSplitN: 2 },
+		table: { name: tableName, rootTreesN: 3, hashSplitN: 2 },
+		namespaces: testNamespaces(),
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: 0.25 },
 	});

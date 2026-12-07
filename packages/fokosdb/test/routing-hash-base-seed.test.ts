@@ -6,11 +6,13 @@ import { describe, expect, it } from "vitest";
 import { FokosDB } from "../src/client/db.js";
 import { fokosErrorWith } from "./errors-matchers.js";
 import { TEST_ROUTING_HASH_BASE_SEED } from "./routing-hash.js";
+import { testNamespaces } from "./namespaces.js";
 
 /** A client of a table on `BaseSeedPartitionDO`, with eight roots, so most keys change root with the seed. */
 function makeClient(tableName: string, routingHashBaseSeed?: string): FokosDB {
 	return new FokosDB({
-		table: { name: tableName, ns: "BASE_SEED_PARTITION_DO", nsTx: "TRANSACTION_COORDINATOR_DO", rootTreesN: 8, hashSplitN: 2 },
+		table: { name: tableName, rootTreesN: 8, hashSplitN: 2 },
+		namespaces: testNamespaces("BASE_SEED_PARTITION_DO"),
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: 100 },
 		rangeSplitConditions: { maxSizeMb: 500 },

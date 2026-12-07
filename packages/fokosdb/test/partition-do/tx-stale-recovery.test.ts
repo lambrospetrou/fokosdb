@@ -7,7 +7,7 @@ import type { ControlledPartitionDO } from "../controlled-partition-do.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
 import * as doStubs from "../../src/shared/do-stubs.js";
 import { testCoordinatorContext, testCoordinatorRef, testCoordinatorStubByName, testPartitionStub } from "../stub-helpers.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import { coordinatorShardGroup, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
 import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { refOf } from "../../src/sharding/route-context.js";
 import { DEFAULT_STALE_TRANSACTION_MS, IDEMPOTENCY_WINDOW_MS } from "../../src/shared/transaction-limits.js";
@@ -628,8 +628,12 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 		await vi.waitFor(async () => {
 			// The namespace and the jurisdiction come from the partition, and only the name from the lock.
 			expect(getCoordinatorStub).toHaveBeenCalledWith(
-				env,
-				{ nsTx: ctx.policy.nsTx, jurisdiction: ctx.topology.jurisdiction },
+				expect.any(Function),
+				{
+					nsTxFp: ctx.policy.nsTxFp,
+					jurisdiction: ctx.topology.jurisdiction,
+					shardGroup: coordinatorShardGroup(ctx.topology, ctx.policy.nsFp),
+				},
 				coordinator.doName,
 			);
 			expect(await rpc.apiGetItem(ctx, { hashKey: kb("stale-ttl"), sortKey: kb("sk") })).toMatchObject({

@@ -53,6 +53,7 @@ import type {
 import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { promotedRoutingHashOf } from "../../src/sharding/repartition-slice.js";
 import { systemPlatform } from "../../src/shared/platform.js";
+import { testNamespaces } from "../namespaces.js";
 
 export const kb = (s: string) => KeyCodec.encode(s);
 
@@ -127,11 +128,10 @@ export function makeCluster(opts: ClusterOptions = {}): Cluster {
 	const cfg = createTableConfig({
 		table: {
 			name: CLUSTER_TABLE,
-			ns: "PARTITION_DO",
-			nsTx: "TRANSACTION_COORDINATOR_DO",
 			rootTreesN: 1,
 			hashSplitN: opts.hashSplitN ?? 2,
 		},
+		namespaces: testNamespaces(),
 		rangeSplitN: opts.rangeSplitN ?? 2,
 		hashSplitConditions: { maxSizeMb: 100 },
 		rangeSplitConditions: { maxSizeMb: 500 },

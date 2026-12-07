@@ -2,16 +2,20 @@ import { describe, expect, it } from "vitest";
 import { createTableConfig } from "../shared/partition-context.js";
 import { FokosRouter } from "./router.js";
 import { KeyCodec } from "./key-codec.js";
+import { env } from "cloudflare:workers";
+import { withJurisdictions } from "../../test/namespaces.js";
 
 function makeRouter(rootTreesN: number, jurisdiction?: DurableObjectJurisdiction) {
 	const cfg = createTableConfig({
 		table: {
 			name: `router.${crypto.randomUUID()}`,
-			ns: "PARTITION_DO",
-			nsTx: "TRANSACTION_COORDINATOR_DO",
 			rootTreesN,
 			hashSplitN: 2,
 			jurisdiction,
+		},
+		namespaces: {
+			partitions: withJurisdictions(env.PARTITION_DO),
+			transactionCoordinators: withJurisdictions(env.TRANSACTION_COORDINATOR_DO),
 		},
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: 100 },

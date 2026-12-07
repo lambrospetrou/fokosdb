@@ -51,6 +51,8 @@ import {
 	type TransactionPartitionsAnswer,
 } from "../shared/transaction-wire-types.js";
 import { partitionStubByName, txCoordinatorStubByName } from "../shared/do-stubs.js";
+import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../shared/namespaces.js";
+import { hostNamespaceResolver } from "./host-namespaces.js";
 import { TopologyCacheMemo, topologyCacheFor } from "../shared/topology-hooks.js";
 import { adminOutboxFor } from "./admin-outbox.js";
 import {
@@ -594,23 +596,23 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	readonly #seedResolver: RoutingHashSeedResolver = (shardGroup) =>
 		fokosDBRoutingHashSeedResolverOf(this.config().routingHashBaseSeed)(shardGroup);
 
+	/** Finds the namespaces of the table by their fingerprints. */
+	readonly #namespaces: FokosNamespaceResolver;
+
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		this.#platform = this.fokosPlatform(ctx);
+		this.#namespaces = hostNamespaceResolver(env, ctx.exports, (req) => this.fokosNamespace(req));
 		this.#migrations = new SQLSchemaMigrations({
 			migrations: sqlMigrations,
 			doStorage: ctx.storage,
 			keyNameTrackingLastMigrationID: "__fokosdb/tc/sql_schema_version",
 		});
-		const topologyCache = new TopologyCacheMemo(
-			(promise) => ctx.waitUntil(promise),
-			(policy) => policy.nsTx,
-			this.#platform,
-		);
+		const topologyCache = new TopologyCacheMemo((promise) => ctx.waitUntil(promise), "nsTxFp", this.#platform);
 		// The runtime runs the sharding migrations in its own blockConcurrencyWhile, before the host's.
 		this.fokos = new FokosShardingRuntime<FokosDBPolicy, CoordinatorOps>({
 			ctx,
-			stub: (routeCtx, doName) => txCoordinatorStubByName(env, routeCtx, doName),
+			stub: (routeCtx, doName) => txCoordinatorStubByName(this.#namespaces, routeCtx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			hooks: this.hooks(),
 			operations: this.operations(),
@@ -618,7 +620,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 			hostInitError: () => this.#initError,
 			platform: this.#platform,
 			// The table options select both. The runtime asks only after this coordinator has its identity.
-			adminOutbox: () => adminOutboxFor(this.fokos.routeContext(), this.fokos.routeContext().policy.nsTx),
+			adminOutbox: () => adminOutboxFor(this.fokos.routeContext(), "nsTxFp", this.#namespaces),
 			topologyCache: () => topologyCache.get(this.fokos.routeContext(), this.topologyRefreshSettings()),
 		});
 		void ctx.blockConcurrencyWhile(async () => {
@@ -869,6 +871,14 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	//////////////////////////////
 	// User overridable methods.
 	//////////////////////////////
+
+	/**
+	 * Override to give the namespace of a request directly. The rules of
+	 * `FokosDBPartitionDO.fokosNamespace` apply.
+	 */
+	protected fokosNamespace(_req: FokosNamespaceRequest): AnyDurableObjectNamespace | undefined {
+		return undefined;
+	}
 
 	/**
 	 * Override to change the settings of the sharding runtime of this class. The runtime merges the
@@ -1531,7 +1541,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 		// TODO: Consider caching the client for repeated use to avoid creating a new instance each time.
 		const topologyCache = topologyCacheFor(
 			ctx,
-			ctx.policy.ns,
+			"nsFp",
 			(promise) => this.ctx.waitUntil(promise),
 			this.#platform,
 			this.topologyRefreshSettings(),
@@ -1541,7 +1551,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 			rangeConfig: ctx.rangeConfig,
 			policy: ctx.policy,
 			policyVersion: ctx.policyVersion,
-			stub: (c, doName) => partitionStubByName(this.env, c, doName),
+			stub: (c, doName) => partitionStubByName(this.#namespaces, c, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
 			...(topologyCache === undefined ? {} : { topologyCache }),
@@ -1692,7 +1702,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 						// then the transaction is cancelled.
 						//
 						// Example: `db.destroy()` deletes `fokos.p.users~h.0.0`, and the application makes table
-						// `users` again on the same `ns`. For some seconds, the topology cache of this coordinator
+						// `users` again on the same partition namespace. For some seconds, the topology cache of this coordinator
 						// still names `h.0.0` for key "bob". `initiateWrite` stores `fokos.p.users~h.0.0` as the
 						// address of the participant of "bob". Each `txPrepare` to it misses, and the caller gets
 						// `transaction_cancelled`, although the root `fokos.p.users~h.0` can serve "bob".

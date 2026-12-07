@@ -166,6 +166,7 @@ In this example, one Worker is both the client and the server: `src/index.ts` ex
 
 ```ts
 // src/index.ts: both the client and the server of FokosDB
+import { env } from "cloudflare:workers";
 import { FokosDB } from "fokosdb/client";
 import {
   FokosDBPartitionDO,
@@ -180,10 +181,13 @@ const db = new FokosDB({
   // Never change these values after the table has data.
   table: {
     name: "my-table",
-    ns: "FOKOSDB_PARTITION_DO",
-    nsTx: "FOKOSDB_TRANSACTION_COORDINATOR_DO",
     rootTreesN: 10,
     hashSplitN: 4,
+  },
+  // The Durable Object namespaces of the table.
+  namespaces: {
+    partitions: env.FOKOSDB_PARTITION_DO,
+    transactionCoordinators: env.FOKOSDB_TRANSACTION_COORDINATOR_DO,
   },
 });
 

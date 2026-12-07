@@ -3,7 +3,7 @@
  * runtime. A table with no `topologyEntrypoint` gets no topology cache. `server/admin-outbox.ts` has
  * the admin outbox.
  */
-import { env, exports } from "cloudflare:workers";
+import { exports } from "cloudflare:workers";
 import type { FokosPlatform } from "./platform.js";
 import type { FokosTopologyCacheOptions } from "../sharding/topology-cache.js";
 import { topologyAdminAddress, type DataNamespaceKey, type TopologyAdminAddress } from "./do-stubs.js";
@@ -16,7 +16,7 @@ export type TopologyEntrypointFactory = (opts: { props: TopologyAdminAddress }) 
 
 /**
  * The topology cache options of the shard group of `ctx`, or undefined when the table has no
- * `topologyEntrypoint`. `binding` is the namespace that holds the shard group. The fetch calls the
+ * `topologyEntrypoint`. `binding` selects the namespace that holds the shard group. The fetch calls the
  * entrypoint through the `exports` of the Worker.
  */
 export function topologyCacheFor(
@@ -27,7 +27,7 @@ export function topologyCacheFor(
 	settings: TopologyRefreshSettings = {},
 ): FokosTopologyCacheOptions | undefined {
 	const { topologyEntrypoint } = ctx.policy;
-	const address = topologyEntrypoint === undefined ? undefined : topologyAdminAddress(env, ctx, binding);
+	const address = topologyEntrypoint === undefined ? undefined : topologyAdminAddress(ctx, binding);
 	if (topologyEntrypoint === undefined || address === undefined) {
 		return undefined;
 	}
@@ -37,15 +37,15 @@ export function topologyCacheFor(
 			if (entrypoint === undefined) {
 				throw new Error(`the Worker does not export the topology entrypoint ${topologyEntrypoint}`);
 			}
-			// A range topology is in the admin of its routingHash. `address` exists, so the table has `nsAdmin`.
-			const props = routingHash === undefined ? address : topologyAdminAddress(env, ctx, binding, routingHash)!;
+			// A range topology is in the admin of its routingHash. `address` exists, so the table has `nsAdminFp`.
+			const props = routingHash === undefined ? address : topologyAdminAddress(ctx, binding, routingHash)!;
 			return await entrypoint({ props }).fetch(`http://fokos-topology${path}`, { signal });
 		},
 		waitUntil,
 		platform,
 		// The entrypoint answers by the admin address, so the isolate cache keys by it too. The key of a
 		// range entry also has its routingHash, which gives the address of the admin of the routingHash.
-		scope: JSON.stringify([address.nsAdmin, address.jurisdiction ?? null, address.name]),
+		scope: JSON.stringify([address.nsAdminFp, address.jurisdiction ?? null, address.name]),
 		...(settings.refreshMs === undefined ? {} : { refreshMs: settings.refreshMs }),
 		...(settings.refreshTimeoutMs === undefined ? {} : { refreshTimeoutMs: settings.refreshTimeoutMs }),
 	};
@@ -60,10 +60,10 @@ export class TopologyCacheMemo {
 	#settings: TopologyRefreshSettings = {};
 	#options: FokosTopologyCacheOptions | undefined;
 
-	/** `binding` selects the namespace that holds the shard group of the Durable Object from its policy. */
+	/** `binding` selects the namespace that holds the shard group of the Durable Object. */
 	constructor(
 		private readonly waitUntil: (promise: Promise<unknown>) => void,
-		private readonly binding: (policy: FokosDBStubContext["policy"]) => DataNamespaceKey,
+		private readonly binding: DataNamespaceKey,
 		private readonly platform: FokosPlatform,
 	) {}
 
@@ -75,7 +75,7 @@ export class TopologyCacheMemo {
 		) {
 			this.#policy = ctx.policy;
 			this.#settings = settings;
-			this.#options = topologyCacheFor(ctx, this.binding(ctx.policy), this.waitUntil, this.platform, settings);
+			this.#options = topologyCacheFor(ctx, this.binding, this.waitUntil, this.platform, settings);
 		}
 		return this.#options;
 	}
