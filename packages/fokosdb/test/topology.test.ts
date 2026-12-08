@@ -120,6 +120,30 @@ describe("FokosDB — encoded topology", () => {
 		}, WAIT);
 	});
 
+	it("a GSI read enters at the GSI leaf that the cache knows, with no forward", async () => {
+		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
+		const gsiShardGroup = `fokos.gsiv1.${tableName.length}.${tableName}.byStatus`;
+		const gsiOptions = options(tableName, {
+			namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
+			captureChanges: true,
+		});
+		const db = new FokosDB(gsiOptions);
+		// The GSI `byStatus` keeps the full item, so these entries split the GSI root.
+		for (let i = 0; i < 10; i++) {
+			await untilAvailable(() => db.putItem({ hashKey: `item-${i}`, sortKey: "s", data: { status: `s${i}`, at: "t", pad: ITEM_DATA } }));
+		}
+		await vi.waitFor(async () => expect(await servedBitCount(gsiShardGroup)).toBeGreaterThanOrEqual(1 + 2), WAIT);
+
+		const reader = new FokosDB({ ...gsiOptions, topologyRefreshMs: 0 });
+		// The first read enters at the GSI root and starts the fetch. A later read enters at the leaf.
+		await vi.waitFor(async () => {
+			const { items, meta } = await reader.gsi("byStatus").queryItems({ queries: [{ hashKey: "s0" }] });
+			expect(items).toHaveLength(1);
+			expect(meta.forwardCount).toBe(0);
+			expect(meta.partitions[0].hashDepth).toBeGreaterThanOrEqual(1);
+		}, WAIT);
+	});
+
 	it("with useTopologyCache false, a request enters at the root", async () => {
 		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
 		const shardGroup = `fokos.p.${tableName}`;

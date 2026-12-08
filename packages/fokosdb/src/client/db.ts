@@ -970,11 +970,14 @@ export class FokosDB implements FokosDBAPI {
 	#gsiClient(indexName: string): FokosShardingClient<FokosDBPolicy, PartitionOps> {
 		let client = this.#gsis.get(indexName);
 		if (client === undefined) {
+			const table = gsiTableConfig(this.#table, indexName);
 			client = new FokosShardingClient({
-				...gsiTableConfig(this.#table, indexName),
+				...table,
 				stub: (ctx, doName) => partitionStubByName(this.#namespaces, ctx, doName),
 				routingHashSeedResolver: this.#seedResolver,
 				platform: this.#platform,
+				// The GSI partitions report their splits to the admin of the GSI shard group.
+				...this.#topologyCache(table, "nsFp"),
 			});
 			this.#gsis.set(indexName, client);
 		}
