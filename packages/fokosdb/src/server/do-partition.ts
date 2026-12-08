@@ -101,6 +101,7 @@ import { FokosShardingClient } from "../sharding/client.js";
 import { MaterializationExporter, type ExportCall, type ExportItemOutcome } from "../shared/partition/materialization-export.js";
 import type { MaterializationOps } from "./materialization/do-materialization.js";
 import { TopologyCacheMemo } from "./topology-cache-memo.js";
+import { topologyCacheFor } from "../shared/topology-hooks.js";
 import { adminOutboxFor } from "./admin-outbox.js";
 import {
 	ADMISSION_MARGIN,
@@ -780,11 +781,18 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			{ topology: self.topology, rangeConfig: self.rangeConfig, policy: self.policy, policyVersion: self.policyVersion },
 			self.policy.nsFp,
 		);
+		const config = this.config();
+		// The materialization partitions report their splits to the admin of the materialization shard group.
+		const topologyCache = topologyCacheFor(table, "nsMatFp", (promise) => this.ctx.waitUntil(promise), this.#platform, {
+			refreshMs: config.topologyRefreshMs,
+			refreshTimeoutMs: config.topologyRefreshTimeoutMs,
+		});
 		const client = new FokosShardingClient<FokosDBPolicy, MaterializationOps>({
 			...table,
 			stub: (ctx, doName) => materializationStubByName(this.#namespaces, ctx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
+			...(topologyCache === undefined ? {} : { topologyCache }),
 		});
 		this.#materialization = { routeCtx: self, client };
 		return client;

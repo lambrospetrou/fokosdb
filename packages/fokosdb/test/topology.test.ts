@@ -8,7 +8,13 @@ import { routingHashOf } from "../src/sharding/hash-primitives.js";
 import type { TopologyAdminAddress } from "../src/shared/do-stubs.js";
 import { namespaceFingerprint, type AnyDurableObjectNamespace } from "../src/shared/namespaces.js";
 import { testNamespaces } from "./namespaces.js";
-import { createTableConfig, gsiTableConfig, routingHashTopologyAdminName, topologyAdminName } from "../src/shared/partition-context.js";
+import {
+	createTableConfig,
+	gsiTableConfig,
+	materializationTableConfig,
+	routingHashTopologyAdminName,
+	topologyAdminName,
+} from "../src/shared/partition-context.js";
 import { FokosRouter } from "../src/sharding/router.js";
 import { recordedTxCalls } from "./controlled-partition-do.js";
 import { topologyCacheFor } from "../src/shared/topology-hooks.js";
@@ -201,6 +207,46 @@ describe("FokosDB — encoded topology", () => {
 		await vi.waitFor(
 			async () => expect(await servedBitCount(matShardGroup, env.GSI_MATERIALIZATION_DO)).toBeGreaterThanOrEqual(1 + 2),
 			WAIT,
+		);
+	});
+
+	it("an export enters at the materialization leaf that the cache of the source partition knows", async () => {
+		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
+		const matShardGroup = `fokos.m.${tableName}.${namespaceFingerprint(env.PARTITION_DO, undefined)}`;
+		const db = new FokosDB(
+			options(tableName, {
+				namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
+				captureChanges: true,
+			}),
+		);
+		// The materialization keeps the full image of each item, so these items split its root.
+		for (let i = 0; i < 10; i++) {
+			await untilAvailable(() => db.putItem({ hashKey: `item-${i}`, sortKey: "s", data: { status: `s${i}`, at: "t", pad: ITEM_DATA } }));
+		}
+		await vi.waitFor(
+			async () => expect(await servedBitCount(matShardGroup, env.GSI_MATERIALIZATION_DO)).toBeGreaterThanOrEqual(1 + 2),
+			WAIT,
+		);
+		const table = createTableConfig(db.options());
+		const mat = materializationTableConfig(table, table.policy.nsFp);
+		const router = new FokosRouter(mat.topology, mat.rangeConfig, mat.policy, mat.policyVersion, testRoutingHashSeedResolver);
+		const root = env.GSI_MATERIALIZATION_DO.getByName(router.rootContext(KeyCodec.encode("item-0")).doName);
+
+		// The source partition reads the topology again after its refresh time. A later export enters at
+		// the materialization leaf, so the materialization root gets no call.
+		let n = 10;
+		await vi.waitFor(
+			async () => {
+				const before = await root.applyLatestImagesCalls();
+				const status = `s${n++}`;
+				await untilAvailable(() => db.putItem({ hashKey: `item-${status}`, sortKey: "s", data: { status, at: "t" } }));
+				await vi.waitFor(
+					async () => expect((await db.gsi("byStatus").queryItems({ queries: [{ hashKey: status }] })).items).toHaveLength(1),
+					TARGET_WAIT,
+				);
+				expect(await root.applyLatestImagesCalls()).toBe(before);
+			},
+			{ timeout: 40_000, interval: 500 },
 		);
 	});
 
