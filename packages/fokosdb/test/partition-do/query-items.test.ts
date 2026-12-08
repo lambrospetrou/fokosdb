@@ -12,7 +12,7 @@ import { clipToChildRange } from "../../src/shared/query/sk-interval.js";
 import invariant from "../../src/shared/invariant.js";
 import { MAX_ITEM_BYTES } from "../../src/shared/transaction-limits.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
-import { PartitionStore, type StoredItem } from "../../src/shared/partition/partition-store.js";
+import { PartitionStore, type QueryWireItem } from "../../src/shared/partition/partition-store.js";
 import { estimateProjectedRowBytes } from "../../src/shared/partition/item-wire-bytes.js";
 import { queryTree } from "../../src/shared/expression/test-fixtures.js";
 import { EXPRESSION_LIMITS } from "../../src/shared/expression/limits.js";
@@ -185,7 +185,7 @@ describe("FokosDBPartitionDO — range split", () => {
 					const res = opened(await instance.apiQueryItems(ctx, request("asc", { hashKey, plan, remainingEvaluatedItems: 10, cursor })));
 					count += res.count;
 					scannedCount += res.scannedCount;
-					seen.push(...res.items.map((it) => KeyCodec.decode((it as StoredItem).sk) as string));
+					seen.push(...res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk) as string));
 					cursor = res.nextCursor;
 					invariant(++pages < 50, "queryItems pagination did not terminate");
 				}
@@ -220,7 +220,7 @@ describe("FokosDBPartitionDO — range split", () => {
 				expect(res.nextCursor).toBeNull();
 				expect(res.scannedCount).toBe(6);
 				expect(res.items).toHaveLength(1);
-				expect(KeyCodec.decode((res.items[0] as StoredItem).sk)).toBe("big5");
+				expect(KeyCodec.decode((res.items[0] as QueryWireItem).sk)).toBe("big5");
 			});
 		});
 
@@ -266,7 +266,7 @@ describe("FokosDBPartitionDO — range split", () => {
 				expect(cnt3.nextCursor).not.toBeNull();
 				const projResume = opened(await instance.apiQueryItems(ctx, request("asc", { hashKey, cursor: cnt3.nextCursor })));
 				expect(projResume.items).toHaveLength(3);
-				expect(projResume.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(["big3", "big4", "big5"]);
+				expect(projResume.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(["big3", "big4", "big5"]);
 				expect(projResume.nextCursor).toBeNull();
 			});
 		});
@@ -436,7 +436,7 @@ describe("FokosDBPartitionDO — range split", () => {
 							request(direction, { hashKey, remainingResponseBytes: MAX_ITEM_BYTES + 100, remainingEvaluatedItems: 2, cursor }),
 						),
 					);
-					seen.push(...result.items.map((item) => KeyCodec.decode((item as StoredItem).sk) as string));
+					seen.push(...result.items.map((item) => KeyCodec.decode((item as QueryWireItem).sk) as string));
 					if (result.nextCursor === null) {
 						break;
 					}
@@ -511,7 +511,7 @@ describe("FokosDBPartitionDO — range split", () => {
 				scannedCount += res.scannedCount;
 				rowsReturned += res.rowsReturned;
 				for (const it of res.items) {
-					out.push(KeyCodec.decode((it as StoredItem).sk));
+					out.push(KeyCodec.decode((it as QueryWireItem).sk));
 				}
 				for (const m of res.meta.partitions) {
 					leaves.add(m.servedByActorId);
@@ -531,7 +531,7 @@ describe("FokosDBPartitionDO — range split", () => {
 
 			const res = await queryPage(root);
 			expect(res.nextCursor).toBeNull();
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual([...sks].sort());
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual([...sks].sort());
 
 			// The fan-out actually touched every leaf — before the fix it routed by the sentinel sort key
 			// to the single leftmost leaf and silently dropped the rest.
@@ -612,7 +612,7 @@ describe("FokosDBPartitionDO — range split", () => {
 			expect(sks.length).toBeGreaterThanOrEqual(6);
 
 			const res = await queryPage(root, { remainingEvaluatedItems: 5 });
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual([...sks].sort().slice(0, 5));
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual([...sks].sort().slice(0, 5));
 			expect(res.nextCursor).not.toBeNull();
 		});
 
@@ -683,7 +683,7 @@ describe("FokosDBPartitionDO — range split", () => {
 					const end = rangeOf(caller.ctx).endBoundary;
 					const ownedByCaller = [...sks].sort().filter((sk) => end === null || KeyCodec.compare(kb(sk), end) < 0);
 					expect(ownedByCaller.length, "the leftmost child should own part of the seeded range").toBeGreaterThan(0);
-					expect(result.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(ownedByCaller);
+					expect(result.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(ownedByCaller);
 					// Local read only: no forwarding to children.
 					expect(result.meta.forwardCount).toBe(0);
 				});
@@ -707,7 +707,7 @@ describe("FokosDBPartitionDO — range split", () => {
 			expect(full.responseBytes).toBeGreaterThan(0);
 
 			const res = await queryPage(root, { remainingResponseBytes: full.responseBytes });
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual([...sks].sort());
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual([...sks].sort());
 			expect(res.nextCursor).toBeNull();
 		});
 
@@ -728,7 +728,7 @@ describe("FokosDBPartitionDO — range split", () => {
 			expect(res.meta.partitions).toHaveLength(2);
 			const expected = [...sks].sort().filter((sk) => KeyCodec.compare(KeyCodec.encode(sk), upper) < 0);
 			expect(expected.length).toBeGreaterThan(0);
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(expected);
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(expected);
 			expect(res.nextCursor).toBeNull();
 		});
 
@@ -761,7 +761,7 @@ describe("FokosDBPartitionDO — range split", () => {
 			const { root, sks } = sharedTree;
 
 			const res = await queryPage(root, { remainingEvaluatedItems: sks.length });
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual([...sks].sort());
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual([...sks].sort());
 			expect(res.nextCursor).toBeNull();
 
 			const cnt = await queryPage(root, { select: "count", remainingEvaluatedItems: sks.length });
@@ -783,13 +783,13 @@ describe("FokosDBPartitionDO — range split", () => {
 			// One byte past leaf 0's response leaves no room for leaf 1's first item, and the first-item
 			// exception was already spent by leaf 0 — the second leaf must be visited and reject its row.
 			const res = await queryPage(root, { remainingResponseBytes: leaf0.responseBytes + 1 });
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(
-				leaf0.items.map((it) => KeyCodec.decode((it as StoredItem).sk)),
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(
+				leaf0.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk)),
 			);
 			expect(res.meta.partitions).toHaveLength(2);
 			expect(res.rowsReturned).toBe(leaf0.rowsReturned + 1);
 			expect(res.nextCursor?.inclusive).toBe(true);
-			expect(KeyCodec.compare(res.nextCursor!.sk, (leaf1.items[0] as StoredItem).sk)).toBe(0);
+			expect(KeyCodec.compare(res.nextCursor!.sk, (leaf1.items[0] as QueryWireItem).sk)).toBe(0);
 
 			// The same oversized first item is admitted when it starts the page.
 			const res2 = await queryPage(root, {
@@ -818,7 +818,7 @@ describe("FokosDBPartitionDO — range split", () => {
 			expect(KeyCodec.compare(p1.nextCursor!.sk, B)).toBe(0);
 
 			const p2 = await queryPage(root, { direction: "desc", cursor: p1.nextCursor });
-			expect(KeyCodec.compare((p2.items[0] as StoredItem).sk, B)).toBe(0);
+			expect(KeyCodec.compare((p2.items[0] as QueryWireItem).sk, B)).toBe(0);
 
 			const { sks: got } = await collect(root, { direction: "desc", remainingEvaluatedItems: K });
 			expect(got).toEqual([...sks].sort().reverse());
@@ -865,7 +865,7 @@ describe("FokosDBPartitionDO — range split", () => {
 
 			// Delete every item the right grandchild owns; it must then drain empty on the next page.
 			const under = await leafPage(left);
-			const leftSks = under.items.map((it) => (it as StoredItem).sk);
+			const leftSks = under.items.map((it) => (it as QueryWireItem).sk);
 			for (const sk of leftSks) {
 				if (KeyCodec.compare(sk, g2Start) >= 0) {
 					await root.rpc.apiDeleteItem(root.ctx, { hashKey: kb("alice"), sortKey: sk });
@@ -947,7 +947,7 @@ describe("FokosDBPartitionDO — range split", () => {
 
 			const res = await queryPage(root, { plan });
 			const expected = sorted.filter((sk) => sk >= median);
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(expected);
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(expected);
 			expect(res.count).toBe(expected.length);
 			expect(res.scannedCount).toBe(sks.length);
 			expect(res.nextCursor).toBeNull();
@@ -1068,7 +1068,7 @@ describe("FokosDBPartitionDO — range split", () => {
 			// The query must still cover the whole key, not the one slice the point read taught.
 			const res = await hashPartition.rpc.apiQueryItems(hashPartition.ctx, fullRequest());
 			expect(res.nextCursor).toBeNull();
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(all);
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(all);
 		});
 
 		it("returns every item when a point read of each left-edge slice taught the whole left chain", async () => {
@@ -1082,7 +1082,7 @@ describe("FokosDBPartitionDO — range split", () => {
 
 			const res = await hashPartition.rpc.apiQueryItems(hashPartition.ctx, fullRequest());
 			expect(res.nextCursor).toBeNull();
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(all);
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(all);
 		});
 	});
 
@@ -1155,7 +1155,7 @@ describe("FokosDBPartitionDO — range split", () => {
 			const res = await partition.rpc.apiQueryItems(partition.ctx, fullRequest({ plan }));
 
 			const expected = sorted.filter((sk) => sk >= median);
-			expect(res.items.map((it) => KeyCodec.decode((it as StoredItem).sk))).toEqual(expected);
+			expect(res.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(expected);
 			expect(res.count).toBe(expected.length);
 			expect(res.scannedCount).toBe(writes.length);
 			expect(res.meta.partitions[0].servedByActorName).toBe(rangeRoot.doName);

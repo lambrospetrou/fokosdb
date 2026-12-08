@@ -30,7 +30,7 @@ import {
 } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import type { QueryItemsRpcRequest } from "../../src/server/do-partition.js";
-import type { StoredItem } from "../../src/shared/partition/partition-store.js";
+import type { QueryWireItem } from "../../src/shared/partition/partition-store.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 
@@ -868,7 +868,7 @@ describe.concurrent("FokosDBPartitionDO — a query through a cache hint that na
 		const page = await root.rpc.apiQueryItems(root.ctx, queryAll(hashKey));
 
 		expect(page.count).toBe(3);
-		expect((page.items as StoredItem[]).map((item) => KeyCodec.decode(item.sk))).toEqual(["a", "b", "c"]);
+		expect((page.items as QueryWireItem[]).map((item) => KeyCodec.decode(item.sk))).toEqual(["a", "b", "c"]);
 		expect(page.nextCursor).toBeNull();
 		// The forward to the grandchild that does not exist, then the forward to the owner.
 		expect(page.meta.forwardCount).toBeGreaterThanOrEqual(2);
@@ -919,7 +919,7 @@ describe.concurrent("FokosDBPartitionDO — a query through a cache hint that na
 		const page = await root.rpc.apiQueryItems(root.ctx, queryAll(hashKey));
 
 		expect(page.count).toBe(3);
-		expect((page.items as StoredItem[]).map((item) => KeyCodec.decode(item.sk))).toEqual(["a", "m", "x"]);
+		expect((page.items as QueryWireItem[]).map((item) => KeyCodec.decode(item.sk))).toEqual(["a", "m", "x"]);
 		expect(page.nextCursor).toBeNull();
 	});
 });

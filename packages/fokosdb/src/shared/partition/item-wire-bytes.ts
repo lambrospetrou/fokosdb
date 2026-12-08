@@ -1,13 +1,13 @@
 import type { ProjectedWireRow } from "../expression/projection.js";
 import { wireBytes } from "../transaction-limits.js";
 import type { ReadForTransactionItemResultEncoded } from "../transaction-wire-types.js";
-import type { StoredItem } from "./partition-store.js";
+import type { QueryWireItem } from "./partition-store.js";
 
 /**
  * The bytes the RPC serialization adds around one item, complete item or projected row, on top of
  * the item's own key, data, and cell bytes. It stands for the object or array itself, its property
  * names or cell slots, and one type tag and one length prefix per field or cell. It is an allowance,
- * not a measurement: a StoredItem has 8 named fields and a projected row has at most
+ * not a measurement: a query item has 6 named fields and a projected row has at most
  * `EXPRESSION_LIMITS.projectionEntries` cells, and 64 bytes is in the range both produce.
  *
  * The estimate only feeds the response-byte budget, which keeps one RPC response under
@@ -19,7 +19,7 @@ import type { StoredItem } from "./partition-store.js";
  */
 const ITEM_ENVELOPE_BYTES = 64;
 
-export function estimateItemBytes(item: StoredItem): number {
+export function estimateItemBytes(item: QueryWireItem): number {
 	const dataSize = typeof item.data === "string" ? item.data.length * 2 : item.data.byteLength;
 	return item.hk.byteLength + item.sk.byteLength + dataSize + 16 + ITEM_ENVELOPE_BYTES;
 }

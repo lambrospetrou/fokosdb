@@ -1,23 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
 import { KeyCodec } from "../../sharding/key-codec.js";
 import type { ProjectedWireRow } from "../expression/projection.js";
-import type { StoredItem } from "../partition/partition-store.js";
+import type { QueryWireItem } from "../partition/partition-store.js";
 import type { QueryPageBudgetState } from "./page-budget.js";
 import { createQueryPageCollector } from "./query-collector.js";
 
 const hk = KeyCodec.encode("hk");
 
 // One scan candidate as the store hands it to the consumer, with the payload it would decode.
-type Candidate = { sk: string; itemBytes: number; matched: boolean; payload: StoredItem | ProjectedWireRow | null };
+type Candidate = { sk: string; itemBytes: number; matched: boolean; payload: QueryWireItem | ProjectedWireRow | null };
 
 // A matched candidate that decodes to a complete item.
-function row(sk: string, itemBytes: number, item: Partial<StoredItem> = {}): Candidate {
+function row(sk: string, itemBytes: number, item: Partial<QueryWireItem> = {}): Candidate {
 	const skBytes = KeyCodec.encode(sk);
 	return {
 		sk,
 		itemBytes,
 		matched: true,
-		payload: { hk, sk: skBytes, data: "x", kind: "text", ttl_epoch_utc_seconds: null, v: 1, last_read_ts: 0, last_write_ts: 0, ...item },
+		payload: { hk, sk: skBytes, data: "x", kind: "text", ttl_epoch_utc_seconds: null, v: 1, ...item },
 	};
 }
 
@@ -42,7 +42,7 @@ const budget = (overrides: Partial<Budget> = {}): Budget => ({
 // Records how many candidates it handed over and how many payloads the collector decoded.
 function collect(
 	candidates: Candidate[],
-	opts: { select: "count" | "projection"; budget?: Budget; estimateResponseBytes?: (item: StoredItem | ProjectedWireRow) => number },
+	opts: { select: "count" | "projection"; budget?: Budget; estimateResponseBytes?: (item: QueryWireItem | ProjectedWireRow) => number },
 ) {
 	const collector = createQueryPageCollector({
 		select: opts.select,
@@ -141,7 +141,7 @@ describe("createQueryPageCollector", () => {
 		const { state, pulled } = collect([row("a", 10), row("b", 10), row("c", 10)], {
 			select: "projection",
 			budget: budget({ remainingResponseBytes: 100, allowOversizedFirstItem: true }),
-			estimateResponseBytes: (item) => sizes.get(KeyCodec.decode((item as StoredItem).sk) as string)!,
+			estimateResponseBytes: (item) => sizes.get(KeyCodec.decode((item as QueryWireItem).sk) as string)!,
 		});
 		expect(state.items).toHaveLength(1);
 		expect(state.responseBytes).toBe(500);

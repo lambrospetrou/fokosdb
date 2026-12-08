@@ -49,7 +49,7 @@ import { estimateItemBytes, estimateProjectedRowBytes, estimateReadItemBytes } f
 import {
 	PartitionStore,
 	type ItemImageRead,
-	type StoredItem,
+	type QueryWireItem,
 	type ScanCursor,
 	type PromotedKeyStatus,
 } from "../shared/partition/partition-store.js";
@@ -296,7 +296,7 @@ export type LeafMetrics = WirePartitionMeta & OperationMetrics & { itemCount: nu
 
 export type QueryItemsRpcResponse = {
 	/** One shape per request: complete items, or positional projected rows. The client narrows by the plan it sent. */
-	items: Array<StoredItem | ProjectedWireRow>;
+	items: Array<QueryWireItem | ProjectedWireRow>;
 	/** Matched items in this response. */
 	count: number;
 	/** Evaluated items in this response. */
@@ -333,7 +333,7 @@ export type ScanItemsRpcRequest = {
 };
 
 export type ScanItemsRpcResponse = {
-	items: Array<StoredItem | ProjectedWireRow>;
+	items: Array<QueryWireItem | ProjectedWireRow>;
 	count: number;
 	scannedCount: number;
 	/** Stored bytes of the evaluated items, charged to the evaluated-byte budget. */

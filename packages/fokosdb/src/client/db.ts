@@ -158,7 +158,7 @@ import type { FokosPublicRouting, FokosStoragePosition } from "../sharding/runti
 import type { WirePartitionMeta } from "../shared/types.js";
 import { normalizeSkInterval, sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
 import { answerMeta, PartitionMetaJoin, routeNodeMeta } from "../shared/partition-meta.js";
-import type { ScanCursor, StoredItem } from "../shared/partition/partition-store.js";
+import type { QueryWireItem, ScanCursor } from "../shared/partition/partition-store.js";
 import { estimateReadItemBytes } from "../shared/partition/item-wire-bytes.js";
 import { CURSOR_VERSION, encodeCursor, decodeCursor, computeCursorFingerprint, type DecodedCursor } from "../shared/query/cursor.js";
 import {
@@ -2111,7 +2111,7 @@ function parseOptionsAndPrepareBudget(opts: Pick<QueryItemsOptions, "limit" | "m
 /** Appends the items of one partition answer to the public page: projected items, or decoded items. */
 function appendPageItems(
 	items: Array<QueryItemsResult["items"][number] | ProjectedReadItem>,
-	rpcItems: ReadonlyArray<StoredItem | ProjectedWireRow>,
+	rpcItems: ReadonlyArray<QueryWireItem | ProjectedWireRow>,
 	projectionNames: readonly string[] | null,
 	gsi: boolean,
 ): void {
@@ -2122,7 +2122,7 @@ function appendPageItems(
 		return;
 	}
 	for (const item of rpcItems) {
-		const stored = item as StoredItem;
+		const stored = item as QueryWireItem;
 		items.push({
 			hashKey: KeyCodec.decode(stored.hk),
 			...(gsi ? gsiKeys(stored.sk) : { sortKey: stored.sk.byteLength === 0 ? undefined : KeyCodec.decode(stored.sk) }),

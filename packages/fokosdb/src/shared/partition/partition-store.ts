@@ -127,7 +127,8 @@ function throwItemTooLarge(hk: KeyBytes, sk: KeyBytes): never {
 
 // hk/sk are canonical KeyBytes everywhere in the store: they bind to SQLite BLOB columns and compare
 // by memcmp (the same total order as KeyCodec.compare). The ONLY producer of KeyBytes is KeyCodec.
-export type StoredItem = {
+/** One item of a query or scan answer. It has no timestamps, because the client does not read them. */
+export type QueryWireItem = {
 	hk: KeyBytes;
 	sk: KeyBytes;
 	// Public reads decode json to JSON text; migration reads carry the raw JSONB blob (Uint8Array).
@@ -135,6 +136,10 @@ export type StoredItem = {
 	kind: DataKind;
 	ttl_epoch_utc_seconds: number | null;
 	v: number;
+};
+
+/** One stored item with its timestamps. A migration copies the timestamps to the target. */
+export type StoredItem = QueryWireItem & {
 	last_read_ts: number;
 	last_write_ts: number;
 };
@@ -309,7 +314,7 @@ export type QueryCandidateConsumer = (
 	sk: KeyBytes,
 	itemBytes: number,
 	matched: boolean,
-	decodePayload: () => StoredItem | ProjectedWireRow,
+	decodePayload: () => QueryWireItem | ProjectedWireRow,
 ) => boolean;
 
 /** The promotion lifecycle as `status()` reports it, derived from a repartition's own state. */
@@ -453,7 +458,7 @@ export function queryScanStatement(opts: RangeScanBounds & { limit: number; sele
 	const sql =
 		opts.select === "count"
 			? `SELECT sk, item_bytes FROM items WHERE ${conds.join(" AND ")} ${order}`
-			: `SELECT hk, sk, item_bytes, ${DATA_SELECT_DECODED}, data_kind, ttl_epoch_utc_seconds, v, last_read_ts, last_write_ts FROM items WHERE ${conds.join(" AND ")} ${order}`;
+			: `SELECT hk, sk, item_bytes, ${DATA_SELECT_DECODED}, data_kind, ttl_epoch_utc_seconds, v FROM items WHERE ${conds.join(" AND ")} ${order}`;
 	return { sql, params: [...params, opts.limit] };
 }
 
@@ -478,8 +483,7 @@ function storageScanStatement(opts: {
 			params: [...materializedPlanBindings(opts.plan, "pool"), ...params, opts.limit],
 		};
 	}
-	const columns =
-		opts.select === "count" ? "" : `, ${DATA_SELECT_DECODED}, data_kind, ttl_epoch_utc_seconds, v, last_read_ts, last_write_ts`;
+	const columns = opts.select === "count" ? "" : `, ${DATA_SELECT_DECODED}, data_kind, ttl_epoch_utc_seconds, v`;
 	return {
 		sql: `SELECT hk AS key_hk, sk, item_bytes${columns} FROM items WHERE ${conds.join(" AND ")} ORDER BY routing_hash, hk, sk LIMIT ?`,
 		params: [...params, opts.limit],
@@ -1775,7 +1779,7 @@ export class PartitionStore implements ItemSource {
 		let current: Record<string, SqlStorageValue> | undefined;
 		let currentHk: KeyBytes | undefined;
 		let currentSk: KeyBytes | undefined;
-		const decodePayload = (): StoredItem | ProjectedWireRow => {
+		const decodePayload = (): QueryWireItem | ProjectedWireRow => {
 			invariant(
 				current !== undefined && currentHk !== undefined && currentSk !== undefined,
 				"fokos/partition-store.scanQueryPage: decodePayload is valid only while the consumer runs",
@@ -1792,8 +1796,6 @@ export class PartitionStore implements ItemSource {
 				kind: kindFromCode(row.data_kind as number),
 				ttl_epoch_utc_seconds: row.ttl_epoch_utc_seconds as number | null,
 				v: row.v as number,
-				last_read_ts: row.last_read_ts as number,
-				last_write_ts: row.last_write_ts as number,
 			};
 		};
 

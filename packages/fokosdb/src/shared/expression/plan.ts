@@ -173,15 +173,13 @@ LIMIT ${limitParam}`;
 					"CASE WHEN matched THEN i.data_kind END AS data_kind",
 					"CASE WHEN matched THEN i.ttl_epoch_utc_seconds END AS ttl_epoch_utc_seconds",
 					"CASE WHEN matched THEN i.v END AS v",
-					"CASE WHEN matched THEN i.last_read_ts END AS last_read_ts",
-					"CASE WHEN matched THEN i.last_write_ts END AS last_write_ts",
 				]
 			: projection.valueSql.flatMap((valueSql, index) => [
 					`CASE WHEN matched THEN ${valueSql} END AS p${index}`,
 					`CASE WHEN matched THEN ${projection.typeSql[index]} END AS t${index}`,
 				]);
 	return `WITH candidates AS (
-SELECT ${opts.storageOrder ? "routing_hash, " : ""}hk, sk, item_bytes, v, ttl_epoch_utc_seconds, data_kind, data, last_read_ts, last_write_ts, ${matchedSql}
+SELECT ${opts.storageOrder ? "routing_hash, " : ""}hk, sk, item_bytes, v, ttl_epoch_utc_seconds, data_kind, data, ${matchedSql}
 FROM items AS i
 WHERE ${conds}
 ORDER BY ${orderBy}

@@ -1,11 +1,11 @@
 import type { KeyBytes } from "../../sharding/key-codec.js";
 import type { ProjectedWireRow } from "../expression/projection.js";
-import type { QueryCandidateConsumer, ScanCursor, StoredItem } from "../partition/partition-store.js";
+import type { QueryCandidateConsumer, QueryWireItem, ScanCursor } from "../partition/partition-store.js";
 import type { QuerySelect } from "../types.js";
 import type { QueryPageBudgetState } from "./page-budget.js";
 
 export type QueryCollectionState = {
-	items: Array<StoredItem | ProjectedWireRow>;
+	items: Array<QueryWireItem | ProjectedWireRow>;
 	count: number;
 	scannedCount: number;
 	evaluatedBytes: number;
@@ -36,7 +36,7 @@ export function createQueryPageCollector(opts: {
 		QueryPageBudgetState,
 		"remainingEvaluatedItems" | "remainingEvaluatedBytes" | "remainingResponseBytes" | "allowOversizedFirstItem"
 	>;
-	estimateResponseBytes: (item: StoredItem | ProjectedWireRow) => number;
+	estimateResponseBytes: (item: QueryWireItem | ProjectedWireRow) => number;
 }): { consume: QueryCandidateConsumer; state: QueryCollectionState } {
 	const { select, budget, estimateResponseBytes } = opts;
 
@@ -67,7 +67,7 @@ export function createQueryPageCollector(opts: {
 			return stopBefore(hk, sk);
 		}
 
-		let materialized: StoredItem | ProjectedWireRow | null = null;
+		let materialized: QueryWireItem | ProjectedWireRow | null = null;
 		let materializedBytes = 0;
 		if (matched && select === "projection") {
 			materialized = decodePayload();

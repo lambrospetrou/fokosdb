@@ -20,7 +20,7 @@ import {
 	type PendingTxItem,
 	type StorageCursor,
 	type SqlMetrics,
-	type StoredItem,
+	type QueryWireItem,
 } from "./partition-store.js";
 import type { ProjectedWireRow } from "../expression/projection.js";
 import { planRangeBoundaries } from "../../../test/range-planner-reference.js";
@@ -82,7 +82,7 @@ async function withStore(fn: (store: PartitionStore, state: DurableObjectState) 
 
 // One candidate of a scan as the consumer received it, with its payload decoded when the selection
 // materializes one.
-type ScanRow = { sk: KeyBytes; itemBytes: number; matched: boolean; payload: StoredItem | ProjectedWireRow | null };
+type ScanRow = { sk: KeyBytes; itemBytes: number; matched: boolean; payload: QueryWireItem | ProjectedWireRow | null };
 
 // Runs a query scan and records every candidate; `take` bounds how many candidates the consumer
 // accepts before it stops the scan. Returns the rows and the metrics the scan reported.
@@ -763,14 +763,16 @@ describe("PartitionStore - items", () => {
 			const projRows = scan("projection");
 
 			expect(projRows.map((r) => r.itemBytes)).toEqual(countRows.map((r) => r.itemBytes));
-			const items = new Map(projRows.map((r) => [KeyCodec.decode(r.sk) as string, r.payload as StoredItem]));
+			const items = new Map(projRows.map((r) => [KeyCodec.decode(r.sk) as string, r.payload as QueryWireItem]));
 			expect(items.get("t")).toMatchObject({ data: "hello", kind: "text" });
 			expect(items.get("b")?.data).toEqual(new Uint8Array([1, 2, 3]));
 			// The public-read projection decodes JSONB back to JSON text.
 			expect(items.get("j")).toMatchObject({ data: jsonText, kind: "json" });
-			// The items.item_id link key stays inside the store: a query result never carries it.
+			// The items.item_id link key and the timestamps stay inside the store: a query result never carries them.
 			for (const r of projRows) {
 				expect(r.payload).not.toHaveProperty("item_id");
+				expect(r.payload).not.toHaveProperty("last_read_ts");
+				expect(r.payload).not.toHaveProperty("last_write_ts");
 			}
 		});
 	});
