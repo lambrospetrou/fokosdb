@@ -1189,11 +1189,15 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 				rangeDepth: 0,
 				role: "executed" as const,
 			};
-			const failure = attachRouting(new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, { message: "migrating" }), {
-				servedBy: [raiser],
-				forwardCount: 3,
-				servedByTruncated: false,
-			});
+			// The client does not send this error again, so the second sub-query raises it.
+			const failure = attachRouting(
+				new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.repartition_not_cut_over, { message: "not cut over" }),
+				{
+					servedBy: [raiser],
+					forwardCount: 3,
+					servedByTruncated: false,
+				},
+			);
 			// The first sub-query runs the real method. The second one fails.
 			const original = Reflect.get(FokosDBPartitionDO.prototype, "apiQueryItems") as FokosDBPartitionDO["apiQueryItems"];
 			const spy = vi

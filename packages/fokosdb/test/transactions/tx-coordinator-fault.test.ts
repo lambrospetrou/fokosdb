@@ -7,10 +7,12 @@ import { acceptAnyClockSkew, controlledCoordinator, controlledPartition, type Ke
 
 /**
  * A runtime fault on the hop from `db.ts` to the coordinator hides the outcome of the transaction:
- * the coordinator can have stored it, and then the `tx_recovery` job finishes it. `transactWriteItems`
- * answers `transaction_undecided` with the token, and a replay of the token returns the final outcome.
- * The error has `retryable: false`: only a replay of the token is safe, and the caller decides on it.
- * A foreign error with no runtime marker stays `foreign_error`.
+ * the coordinator can have stored it, and then the `tx_recovery` job finishes it. `db.ts` sends the
+ * same token again after a transient fault, up to `retry.maxAttempts` faults, and the coordinator
+ * continues the stored transaction. After any other fault, `transactWriteItems` answers
+ * `transaction_undecided` with the token, and a replay of the token returns the final outcome. The
+ * error has `retryable: false`: only a replay of the token is safe, and the caller decides on it. A
+ * foreign error with no runtime marker stays `foreign_error`.
  */
 describe("transactions - a runtime fault on the hop to the coordinator", () => {
 	const putAll = (keys: Key[], data: string) => keys.map((key) => ({ ...key, operation: "put" as const, data }));
@@ -67,30 +69,65 @@ describe("transactions - a runtime fault on the hop to the coordinator", () => {
 		await expectCommitted(db, keys, "after-reset");
 	});
 
-	it.each([{ retryable: true }, { durableObjectReset: true }])(
-		"answers transaction_undecided with the token of db.ts for a fault with %o after the work, and a replay of that token commits",
-		async (fault) => {
-			const db = makeDB({ controlled: true });
-			const keys = keysAcrossPartitions(db, 2, `tc-fault-${crypto.randomUUID()}`);
-			await acceptAnyClockSkew(db, keys);
-			await controlledCoordinator(db).testInitiateWriteFault(fault);
-			const items = putAll(keys, "after-fault");
+	it("sends the same token again after a transient fault after the work, and the coordinator answers the stored commit", async () => {
+		const db = makeDB({ controlled: true });
+		const keys = keysAcrossPartitions(db, 2, `tc-transient-${crypto.randomUUID()}`);
+		await acceptAnyClockSkew(db, keys);
+		const coordinator = controlledCoordinator(db);
+		const before = await coordinator.testInitiateWriteCalls();
+		await coordinator.testInitiateWriteFault({ retryable: true });
+		const token = `tc-transient-${crypto.randomUUID()}`;
 
-			const err = await db.transactWriteItems({ items }).then(
-				() => null,
-				(e: unknown) => e,
-			);
+		await expect(db.transactWriteItems({ items: putAll(keys, "after-fault"), clientRequestToken: token })).resolves.toMatchObject({
+			idempotencyToken: token,
+		});
 
-			expect(FokosError.isCode(err, TRANSACTION_PENDING_CODES.transaction_undecided)).toBe(true);
-			expect(err).toMatchObject({ retryable: false, cause: { code: CORE_INTERNAL_CODES.foreign_error.code, attributes: fault } });
-			const idempotencyToken = (err as FokosError).attributes.idempotencyToken;
-			expect(idempotencyToken).toEqual(expect.any(String));
-			await expect(db.transactWriteItems({ items, clientRequestToken: idempotencyToken as string })).resolves.toMatchObject({
-				idempotencyToken,
-			});
-			await expectCommitted(db, keys, "after-fault");
-		},
-	);
+		expect((await coordinator.testInitiateWriteCalls()) - before).toBe(2);
+		await expectCommitted(db, keys, "after-fault");
+	});
+
+	it("answers transaction_undecided with the token of db.ts for a reset after the work, and a replay of that token commits", async () => {
+		const db = makeDB({ controlled: true });
+		const keys = keysAcrossPartitions(db, 2, `tc-fault-${crypto.randomUUID()}`);
+		await acceptAnyClockSkew(db, keys);
+		await controlledCoordinator(db).testInitiateWriteFault({ durableObjectReset: true });
+		const items = putAll(keys, "after-fault");
+
+		const err = await db.transactWriteItems({ items }).then(
+			() => null,
+			(e: unknown) => e,
+		);
+
+		expect(FokosError.isCode(err, TRANSACTION_PENDING_CODES.transaction_undecided)).toBe(true);
+		expect(err).toMatchObject({
+			retryable: false,
+			cause: { code: CORE_INTERNAL_CODES.foreign_error.code, attributes: { durableObjectReset: true } },
+		});
+		const idempotencyToken = (err as FokosError).attributes.idempotencyToken;
+		expect(idempotencyToken).toEqual(expect.any(String));
+		await expect(db.transactWriteItems({ items, clientRequestToken: idempotencyToken as string })).resolves.toMatchObject({
+			idempotencyToken,
+		});
+		await expectCommitted(db, keys, "after-fault");
+	});
+
+	it("answers transaction_undecided after retry.maxAttempts transient faults", async () => {
+		const db = makeDB({ controlled: true, retry: { maxAttempts: 1 } });
+		const keys = keysAcrossPartitions(db, 2, `tc-attempts-${crypto.randomUUID()}`);
+		await acceptAnyClockSkew(db, keys);
+		const coordinator = controlledCoordinator(db);
+		const before = await coordinator.testInitiateWriteCalls();
+		await coordinator.testInitiateWriteFault({ retryable: true });
+
+		const err = await db.transactWriteItems({ items: putAll(keys, "one-attempt") }).then(
+			() => null,
+			(e: unknown) => e,
+		);
+
+		expect(FokosError.isCode(err, TRANSACTION_PENDING_CODES.transaction_undecided)).toBe(true);
+		expect(err).toMatchObject({ retryable: false, cause: { attributes: { retryable: true } } });
+		expect((await coordinator.testInitiateWriteCalls()) - before).toBe(1);
+	});
 
 	it("answers FokosThrottledError for an overloaded coordinator, which refuses the call before the work", async () => {
 		const db = makeDB({ controlled: true });

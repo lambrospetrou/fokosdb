@@ -212,29 +212,18 @@ export type FokosDBRetryOptions = {
 	/** The longest random wait between two attempts. It must be larger than `baseDelayMs`. Default: 2,000 ms. */
 	maxDelayMs?: number;
 	/**
-	 * The attempts of each read of a read transaction, and of the single-partition read of
-	 * `transactGetItems`. A read applies nothing, so an attempt again is safe. It is also the maximum
-	 * number of calls with an error of each `FokosDBStd` batch retry helper. A call that only gets the
-	 * next page of a batch read (`response_too_large`) does not count. Default: 5.
+	 * The maximum number of attempts with a transient fault of the runtime for each call of a read, and
+	 * for each call of `transactWriteItems` to its coordinator. A read applies nothing, and the coordinator
+	 * finds a transaction again by its token, so an attempt again is safe. A write to a partition does
+	 * not send again after a fault, because the fault can come after the write applied.
+	 *
+	 * It is also the maximum number of calls with an error of each `FokosDBStd` batch retry helper. A call
+	 * that only gets the next page of a batch read (`response_too_large`) does not count. Default: 5.
 	 */
 	maxAttempts?: number;
 };
 
 const DEFAULT_RETRY: Readonly<Required<FokosDBRetryOptions>> = Object.freeze({ baseDelayMs: 100, maxDelayMs: 2_000, maxAttempts: 5 });
-
-/** The retry policy of a read: `retryable` decides which errors send the read again, up to `maxAttempts`. */
-function readRetry(retry: Required<FokosDBRetryOptions>, retryable: (err: unknown) => boolean): FokosRetryPolicy {
-	const { baseDelayMs, maxDelayMs, maxAttempts } = retry;
-	return { shouldRetry: (err, nextAttempt) => retryable(err) && nextAttempt <= maxAttempts, baseDelayMs, maxDelayMs };
-}
-
-/**
- * True for a read answer that is too large: the error of the response limit, or the error of an RPC
- * value above `WORKERS_RPC_MAX_BYTES`. The same read fails the same way again.
- */
-function isResponseTooLarge(err: unknown): boolean {
-	return isRpcTooLarge(err) || FokosError.isCode(err, VALIDATION_CODES.transact_response_too_large);
-}
 
 /** The error of a `transactGetItems` answer above the RPC limit is the error of the response limit. */
 function responseTooLargeError(err: unknown): unknown {
@@ -253,11 +242,6 @@ function responseTooLargeError(err: unknown): unknown {
  * data.
  */
 const KEY_ONLY_PROJECTION: readonly ProjectionExpression[] = Object.freeze([{ expr: { ref: "hashKey" } }]);
-
-/** A read applies nothing, so each phase of a read transaction sends again after any error, except an answer that is too large. */
-const TRANSACTION_READ_RETRY = readRetry(DEFAULT_RETRY, (err) => !isResponseTooLarge(err));
-/** The snapshot read sends again only after a transient fault of the runtime. */
-const SNAPSHOT_READ_RETRY = readRetry(DEFAULT_RETRY, (err) => isRuntimeRetryableError(err));
 
 /** The default of `FokosDBOptions.partitionMigratingRetryDeadlineMs`. */
 const PARTITION_MIGRATING_RETRY_DEADLINE_MS = 15_000;
@@ -692,17 +676,17 @@ export type FokosDBOptions = FokosTableOptions & {
 	singlePartitionFastPath?: boolean;
 
 	/**
-	 * The retries of the client. The single-item operations and `queryItems` never send a request again,
-	 * because a write whose answer is lost could then apply twice.
+	 * The retries of the client. `batchGetItems` and `batchWriteItems` do not retry: they give the keys
+	 * and the items to send again in their result.
 	 */
 	retry?: FokosDBRetryOptions;
 
 	/**
-	 * How long `transactWriteItems` (or other write operations) send a write again while its coordinator answers
-	 * `partition_migrating`, because the coordinator splits. The request carries the same token, so a
-	 * retry continues the same transaction. It must stay longer than the `fallbackAlarmMs` of the runtime
-	 * of the coordinators (default 5,000 ms), so that an import that a crash stopped can finish inside
-	 * it. The client cannot read that setting. Default: 15,000 ms.
+	 * How long a call is sent again while its partition or coordinator answers `partition_migrating`,
+	 * because it splits. The partition or the coordinator refuses the call before it runs, so a call again
+	 * is safe for a read and for a write. It must stay longer than the `fallbackAlarmMs` of the runtime of
+	 * the partitions and the coordinators (default 5,000 ms), so that an import that a crash stopped can
+	 * finish inside it. The client cannot read that setting. Default: 15,000 ms.
 	 */
 	partitionMigratingRetryDeadlineMs?: number;
 
@@ -806,6 +790,31 @@ export class FokosDB implements FokosDBAPI {
 	/** The retry options of this client, with the defaults applied. `FokosDBStd` uses them when its call gives no `retry`. */
 	get retry(): Readonly<Required<FokosDBRetryOptions>> {
 		return this.#options.retry;
+	}
+
+	/**
+	 * The retry policy of one call. Make a new policy for each call, because it holds the deadline and
+	 * the fault count of that call.
+	 *
+	 * A partition and a coordinator refuse a call with `partition_migrating` before a handler runs, so
+	 * the call applied nothing. The policy sends it again until `partitionMigratingRetryDeadlineMs`.
+	 *
+	 * With `transientFaults`, the policy also sends the call again after a transient fault of the
+	 * runtime, up to `retry.maxAttempts` faults. A fault can come after the call applied, so only a read,
+	 * or a write with a token that the coordinator stores, can take `transientFaults`.
+	 */
+	#retryPolicy(transientFaults: boolean): FokosRetryPolicy {
+		const { baseDelayMs, maxDelayMs, maxAttempts } = this.#options.retry;
+		const deadline = this.#platform.now() + this.#options.partitionMigratingRetryDeadlineMs;
+		let faults = 0;
+		return {
+			shouldRetry: (err) =>
+				FokosError.isCode(err, SHARDING_UNAVAILABLE_CODES.partition_migrating)
+					? this.#platform.now() < deadline
+					: transientFaults && isRuntimeRetryableError(err) && ++faults < maxAttempts,
+			baseDelayMs,
+			maxDelayMs,
+		};
 	}
 
 	constructor(options: FokosDBOptions) {
@@ -1104,6 +1113,8 @@ export class FokosDB implements FokosDBAPI {
 				returnValuesOnConditionCheckFailure: opts.returnValuesOnConditionCheckFailure,
 				returnValues: opts.returnValues,
 			},
+			// A fault can come after the put applied, so only a refusal sends it again.
+			{ retry: this.#retryPolicy(false) },
 		);
 		const meta = singleMeta(res.partitions, routing);
 		if (res.outcome === "rejected") {
@@ -1122,6 +1133,7 @@ export class FokosDB implements FokosDBAPI {
 			"apiGetItem",
 			{ kind: "item", key: { hashKey, sortKey } },
 			{ hashKey, sortKey, ...(projection === undefined ? {} : { projection }) },
+			{ retry: this.#retryPolicy(true) },
 		);
 		const meta = singleMeta(res.partitions, routing);
 		// The DO returns no keys, so a complete item takes the caller's own keys. json data arrives as
@@ -1158,6 +1170,8 @@ export class FokosDB implements FokosDBAPI {
 				returnValuesOnConditionCheckFailure: opts.returnValuesOnConditionCheckFailure,
 				returnValues: opts.returnValues,
 			},
+			// A fault can come after the delete applied, so only a refusal sends it again.
+			{ retry: this.#retryPolicy(false) },
 		);
 		const meta = singleMeta(res.partitions, routing);
 		if (res.outcome === "rejected") {
@@ -1213,10 +1227,9 @@ export class FokosDB implements FokosDBAPI {
 		const idempotencyToken = opts.clientRequestToken ?? this.#platform.randomId();
 
 		// A coordinator answers `partition_migrating` while it splits: its root forwards the request to
-		// the child that owns the token, and that child refuses it until its import is complete. The
-		// request carries the token, so a retry resumes the same transaction and never starts a second one.
-		const deadline = this.#platform.now() + this.#options.partitionMigratingRetryDeadlineMs;
-		const { baseDelayMs, maxDelayMs } = this.#options.retry;
+		// the child that owns the token, and that child refuses it until its import is complete. A
+		// transient fault can hide a transaction that the coordinator stored. The request carries the
+		// token, so a retry finds the stored transaction and continues it, and never starts a second one.
 		// The TC response carries no keys — nothing to decode at this boundary, unlike every other
 		// method here. See TransactWriteItemsResult.
 		let answer: FokosCallResult<CoordinatorOps["initiateWrite"]["res"]>;
@@ -1225,13 +1238,7 @@ export class FokosDB implements FokosDBAPI {
 				"initiateWrite",
 				{ kind: "hash_key", hashKey: encodeHashKey(idempotencyToken, this.#limits) },
 				{ clientRequestToken: idempotencyToken, table: this.#table, items, executionMode },
-				{
-					retry: {
-						shouldRetry: (err) => FokosError.isCode(err, SHARDING_UNAVAILABLE_CODES.partition_migrating) && this.#platform.now() < deadline,
-						baseDelayMs,
-						maxDelayMs,
-					},
-				},
+				{ retry: this.#retryPolicy(true) },
 			);
 		} catch (e) {
 			throw coordinatorError(e, idempotencyToken);
@@ -1275,8 +1282,9 @@ export class FokosDB implements FokosDBAPI {
 
 		let answer: FokosCallResult<SingleShotResponse>;
 		try {
-			// No retry, matching the coordinator path, which does not retry a write either.
-			answer = await this.#partitions.send("txExecuteSingleShot", entries[0].ctx, request);
+			// Nothing stores this transaction, and a fault can come after it applied, so only a refusal
+			// sends it again.
+			answer = await this.#partitions.send("txExecuteSingleShot", entries[0].ctx, request, { retry: this.#retryPolicy(false) });
 		} catch (err) {
 			// The partition does not throw after its apply commits, so an error that partition code raised
 			// means nothing applied: the transaction cancelled, and that one partition owns every operation,
@@ -1380,14 +1388,7 @@ export class FokosDB implements FokosDBAPI {
 
 		// Every error, a transport failure included, is the caller's, exactly as on the two-phase path.
 		const { value: response, routing } = await this.#partitions
-			.send(
-				"txReadSnapshot",
-				entries[0].ctx,
-				{ items },
-				{
-					retry: this.#options.retry === DEFAULT_RETRY ? SNAPSHOT_READ_RETRY : readRetry(this.#options.retry, isRuntimeRetryableError),
-				},
-			)
+			.send("txReadSnapshot", entries[0].ctx, { items }, { retry: this.#retryPolicy(true) })
 			.catch((err: unknown) => {
 				throw responseTooLargeError(err);
 			});
@@ -1411,8 +1412,6 @@ export class FokosDB implements FokosDBAPI {
 			const items = footprintIndexes.map((i) => requestedItems[i]);
 			return { ctx, items };
 		});
-		const retry =
-			this.#options.retry === DEFAULT_RETRY ? TRANSACTION_READ_RETRY : readRetry(this.#options.retry, (err) => !isResponseTooLarge(err));
 		const readPhase = (phase: "first" | "second") =>
 			Promise.allSettled(
 				groups.map(({ ctx, items }) =>
@@ -1420,7 +1419,7 @@ export class FokosDB implements FokosDBAPI {
 						"txReadForTransaction",
 						ctx,
 						{ transactionId, items: phase === "first" ? items : items.map((item) => ({ ...item, projection: KEY_ONLY_PROJECTION })) },
-						{ retry },
+						{ retry: this.#retryPolicy(true) },
 					),
 				),
 			);
@@ -1610,6 +1609,8 @@ export class FokosDB implements FokosDBAPI {
 						select,
 						plan: expressions,
 					},
+					// Each call sends again by itself, so a fault does not lose the answers of the calls before it.
+					{ retry: this.#retryPolicy(true) },
 				);
 			} catch (e) {
 				throw withMetaSoFar(e, { forwardCount, partitions: pageMeta });
@@ -1676,7 +1677,8 @@ export class FokosDB implements FokosDBAPI {
 	 * One page of a scan. The page walks the storage order from one owned slice to the next: each step goes
 	 * to the owner of its start position and answers with the start of the next slice. The page stops at a
 	 * budget, at `MAX_PARTITION_VISITS_PER_PAGE` steps, or at the end of the table or the segment. A step
-	 * error ends the page with no item: a step only reads, so the caller can send the page again.
+	 * sends again by the retry policy of the client. A step error that stays after the retries ends the
+	 * page with no item: a step only reads, so the caller can send the page again.
 	 * `gsi` is the client of a GSI table, or undefined for the base table.
 	 */
 	async #scanItems(
@@ -1740,6 +1742,8 @@ export class FokosDB implements FokosDBAPI {
 						select,
 						plan: expressions,
 					},
+					// Each call sends again by itself, so a fault does not lose the answers of the calls before it.
+					{ retry: this.#retryPolicy(true) },
 				);
 			} catch (e) {
 				throw withMetaSoFar(e, { forwardCount, partitions: pageMeta });

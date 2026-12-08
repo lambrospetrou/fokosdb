@@ -12,6 +12,8 @@
  */
 import { systemPlatform, type FokosPlatform } from "../src/shared/platform.js";
 import { FokosDBPartitionDO } from "../src/server/do-partition.js";
+import { FokosUnavailableError } from "../src/shared/errors.js";
+import { SHARDING_UNAVAILABLE_CODES } from "../src/sharding/errors.js";
 import type { FokosDBRouteContext } from "../src/shared/partition-context.js";
 import type { FokosRuntimeConfigOverrides } from "../src/sharding/runtime-config.js";
 import type { PartitionDOConfigOverrides } from "../src/server/host-config.js";
@@ -60,7 +62,7 @@ function pageRows(page: unknown): number {
 	return (p.items ?? p.pendingTransactions ?? []).length;
 }
 
-/** The transaction, batch, and single-item write operations that this class logs, and that a test can make answer or fail. */
+/** The transaction, batch, single-item, query, and scan operations that this class logs, and that a test can make answer or fail. */
 export type TxOp =
 	| "txReadSnapshot"
 	| "txReadForTransaction"
@@ -71,7 +73,10 @@ export type TxOp =
 	| "apiBatchGetItems"
 	| "apiBatchWriteItems"
 	| "apiPutItem"
-	| "apiDeleteItem";
+	| "apiDeleteItem"
+	| "apiGetItem"
+	| "apiQueryItems"
+	| "apiScanItems";
 export type TxRequest<Op extends TxOp> = Parameters<FokosDBPartitionDO[Op]>[1];
 type TxResponse<Op extends TxOp> = Awaited<ReturnType<FokosDBPartitionDO[Op]>>;
 
@@ -79,11 +84,13 @@ type TxResponse<Op extends TxOp> = Awaited<ReturnType<FokosDBPartitionDO[Op]>>;
  * What an operation does in place of its work, for `times` calls. `error` fails the call with that
  * message, and `value` answers the call with that value. With `afterWork`, a failing call first does
  * its work, as when the partition applies a request and its answer is lost. `fault` gives the error
- * its own properties, as the runtime marks a fault, for example `{ retryable: true }`.
+ * its own properties, as the runtime marks a fault, for example `{ retryable: true }`. `migrating`
+ * refuses the call with `partition_migrating` before the work, as a partition does during an import.
  */
 export type TxResponseRule<Op extends TxOp> = (
 	| { error: string; afterWork?: boolean; fault?: Record<string, unknown> }
 	| { value: TxResponse<Op> }
+	| { migrating: true }
 ) & { times?: number };
 
 export class ControlledPartitionDO extends FokosDBPartitionDO {
@@ -103,6 +110,9 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		apiBatchWriteItems: [],
 		apiPutItem: [],
 		apiDeleteItem: [],
+		apiGetItem: [],
+		apiQueryItems: [],
+		apiScanItems: [],
 	};
 	#txRules: { [Op in TxOp]?: TxResponseRule<Op> } = {};
 	#readGate: (Gate & { parked: boolean }) | null = null;
@@ -126,6 +136,14 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		}
 		if ("value" in rule) {
 			return Promise.resolve(rule.value);
+		}
+		if ("migrating" in rule) {
+			return Promise.reject(
+				new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
+					message: "partition split in progress, please retry later",
+					attributes: { operation: op },
+				}),
+			);
 		}
 		return (rule.afterWork ? work() : Promise.resolve()).then(() => Promise.reject(Object.assign(new Error(rule.error), rule.fault)));
 	}
@@ -184,6 +202,18 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 
 	override apiDeleteItem(ctx: FokosDBRouteContext, req: TxRequest<"apiDeleteItem">) {
 		return this.#tx("apiDeleteItem", req, () => super.apiDeleteItem(ctx, req));
+	}
+
+	override apiGetItem(ctx: FokosDBRouteContext, req: TxRequest<"apiGetItem">) {
+		return this.#tx("apiGetItem", req, () => super.apiGetItem(ctx, req));
+	}
+
+	override apiQueryItems(ctx: FokosDBRouteContext, req: TxRequest<"apiQueryItems">) {
+		return this.#tx("apiQueryItems", req, () => super.apiQueryItems(ctx, req));
+	}
+
+	override apiScanItems(ctx: FokosDBRouteContext, req: TxRequest<"apiScanItems">) {
+		return this.#tx("apiScanItems", req, () => super.apiScanItems(ctx, req));
 	}
 
 	// The constructor of FokosDBPartitionDO reads both methods below, before the fields of this class exist.

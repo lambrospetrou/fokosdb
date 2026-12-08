@@ -159,7 +159,11 @@ describe("transactions - single-partition fast path", () => {
 		}
 
 		const calls = await countCalls([db], keys);
-		await controlledPartition(db, keys[0]).testTxResponse("txReadForTransaction", { error: "Network connection lost.", times: 2 });
+		await controlledPartition(db, keys[0]).testTxResponse("txReadForTransaction", {
+			error: "Network connection lost.",
+			fault: { retryable: true },
+			times: 2,
+		});
 
 		const result = await db.transactGetItems({ items: keys });
 

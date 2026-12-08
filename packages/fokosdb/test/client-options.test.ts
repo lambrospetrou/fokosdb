@@ -43,7 +43,10 @@ describe("FokosDB — client options", () => {
 	it("stops each read of a read transaction after retry.maxAttempts", async () => {
 		const db = makeDB({ controlled: true, singlePartitionFastPath: false, retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 2 } });
 		const keys = keysAcrossPartitions(db, 2, "read-attempts");
-		await controlledPartition(db, keys[0]).testTxResponse("txReadForTransaction", { error: "Network connection lost." });
+		await controlledPartition(db, keys[0]).testTxResponse("txReadForTransaction", {
+			error: "Network connection lost.",
+			fault: { retryable: true },
+		});
 
 		await expect(db.transactGetItems({ items: keys })).rejects.toThrow(
 			expect.objectContaining({ cause: expect.objectContaining({ message: "Network connection lost." }) }),

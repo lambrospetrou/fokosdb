@@ -136,8 +136,14 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
     Only trusted code holds the Durable Object bindings, so the server does not check again the limits that the `FokosDB` client applies.
     The operator keeps each timeout pair in agreement. The default values agree, and a pair that does not agree causes extra work or `partition_migrating` errors, but no incorrect data.
 
-22. **Asymmetric client retry policies** (`client/db.ts`).
+22. (DONE) **Asymmetric client retry policies** (`client/db.ts`).
     `getItem`, `queryItems`, and `scanItems` do 0 retries on transient faults (aborting up to 99 completed visits in `scanItems`). `#readSnapshotFastPath` does not retry `partition_migrating`. `#readTransaction` uses `() => true` and retries deterministic errors (`sql_limit`, `partition_context_mismatch`) 5 times. `initiateWrite` does not retry transient runtime faults on the hop to the coordinator even though every call carries `idempotencyToken`.
+
+    `#retryPolicy` in `client/db.ts` now gives the retry policy of each call:
+    - A partition and a coordinator refuse a call with `partition_migrating` before a handler runs, so every call sends again until `partitionMigratingRetryDeadlineMs`. Before, only `initiateWrite` and `#readTransaction` did, and the fast write path changed the refusal to `FokosTransactionCancelledError` at once. Now also `putItem`, `deleteItem`, `txExecuteSingleShot`, and `txReadSnapshot` do.
+    - A read sends again after a transient fault of the runtime (`retryable` and not `overloaded`), up to `retry.maxAttempts` faults: `getItem`, each call of `queryItems` and `scanItems`, `txReadSnapshot`, and `txReadForTransaction`. A fault on one call of a page sends only that call again. `txReadForTransaction` no longer sends an error with no runtime marker again, or an `overloaded` fault.
+    - `initiateWrite` also sends again after a transient fault. The coordinator finds the stored transaction by its token and continues it. More than one drive of one transaction can run at the same time, and only the stored state decides what a drive sends. The P model `tcWriteRetry` and `tcConcurrentDrives` cases check the replay of a token after a lost answer and a restart.
+    - A write to a partition (`putItem`, `deleteItem`, `txExecuteSingleShot`) does not send again after a transient fault, because the fault can come after the write applied, and nothing stores a token for it. `batchGetItems` and `batchWriteItems` do not retry, and give the keys and items to send again in their result.
 
 23. **GSI reads, GSI writes, and Materialization DOs omit the topology cache** (`client/db.ts`, `server/materialization/gsi-writer.ts`, `server/materialization/do-materialization.ts`).
     GSI partitions send split and promotion events to `FokosDBAutoAdminDO`, which builds GSI topology bodies, yet `FokosDB.#gsiClient` and `GsiWriter.#client` configure no `topologyCache` and always enter at a GSI root. Conversely, `FokosDBMaterializationDO` configures no `adminOutbox` and no `topologyCache`, while `db.destroy()` still calls `resetShardGroup` on materialization admin objects.
