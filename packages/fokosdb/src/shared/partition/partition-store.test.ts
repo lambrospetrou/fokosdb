@@ -32,6 +32,7 @@ import { fokosErrorWith } from "../../../test/errors-matchers.js";
 import { routingHashOf } from "../../sharding/hash-primitives.js";
 import { rangeStorageInterval } from "../../sharding/repartition-slice.js";
 import { testRoutingHashSeedResolver } from "../../../test/routing-hash.js";
+import { fullItem } from "../../../test/full-items.js";
 
 const kb = (s: string | Uint8Array) => KeyCodec.encode(s);
 /** The routingHash of a hash key. The store treats it as opaque bytes, so the shard group of the helper does not matter. */
@@ -763,7 +764,7 @@ describe("PartitionStore - items", () => {
 			const projRows = scan("projection");
 
 			expect(projRows.map((r) => r.itemBytes)).toEqual(countRows.map((r) => r.itemBytes));
-			const items = new Map(projRows.map((r) => [KeyCodec.decode(r.sk) as string, r.payload as QueryWireItem]));
+			const items = new Map(projRows.map((r) => [KeyCodec.decode(r.sk) as string, fullItem(r.payload)]));
 			expect(items.get("t")).toMatchObject({ data: "hello", kind: "text" });
 			expect(items.get("b")?.data).toEqual(new Uint8Array([1, 2, 3]));
 			// The public-read projection decodes JSONB back to JSON text.

@@ -17,7 +17,6 @@ import type {
 import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { MAX_PAYLOAD_BYTES_PER_BATCH } from "../../src/shared/transaction-limits.js";
-import type { QueryWireItem } from "../../src/shared/partition/partition-store.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { kb, opened } from "./helpers.js";
@@ -31,6 +30,7 @@ import {
 	type TestPartition,
 } from "./partition-harness.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
+import { fullItems } from "../full-items.js";
 
 const batchRequest = (keys: Array<[string, string]>): BatchGetItemsRpcRequest => ({
 	items: keys.map(([hashKey, sortKey], opIndex) => ({ opIndex, hashKey: kb(hashKey), sortKey: kb(sortKey) })),
@@ -253,7 +253,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 		const owned = [...sks].sort().filter((sk) => KeyCodec.compare(kb(sk), end!) < 0);
 		expect(owned.length, "the leftmost child should own part of the seeded range").toBeGreaterThan(0);
 		expect(owned.length, "the leftmost child should NOT own the whole range").toBeLessThan(sks.length);
-		expect(page.items.map((it) => KeyCodec.decode((it as QueryWireItem).sk))).toEqual(owned);
+		expect(fullItems(page.items).map((it) => KeyCodec.decode(it.sk))).toEqual(owned);
 		expect(page.meta.forwardCount, "a read-through answer is local; it never fans out").toBe(0);
 
 		// A cursor that sits in a sibling's slice is a routing defect, not an empty page.

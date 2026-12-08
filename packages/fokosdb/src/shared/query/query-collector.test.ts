@@ -4,6 +4,7 @@ import type { ProjectedWireRow } from "../expression/projection.js";
 import type { QueryWireItem } from "../partition/partition-store.js";
 import type { QueryPageBudgetState } from "./page-budget.js";
 import { createQueryPageCollector } from "./query-collector.js";
+import { fullItem } from "../../../test/full-items.js";
 
 const hk = KeyCodec.encode("hk");
 
@@ -141,7 +142,7 @@ describe("createQueryPageCollector", () => {
 		const { state, pulled } = collect([row("a", 10), row("b", 10), row("c", 10)], {
 			select: "projection",
 			budget: budget({ remainingResponseBytes: 100, allowOversizedFirstItem: true }),
-			estimateResponseBytes: (item) => sizes.get(KeyCodec.decode((item as QueryWireItem).sk) as string)!,
+			estimateResponseBytes: (item) => sizes.get(KeyCodec.decode(fullItem(item).sk) as string)!,
 		});
 		expect(state.items).toHaveLength(1);
 		expect(state.responseBytes).toBe(500);

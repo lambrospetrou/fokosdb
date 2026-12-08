@@ -9,13 +9,13 @@ import { FokosRouter } from "../../src/sharding/router.js";
 import type { FokosStorageInterval } from "../../src/sharding/runtime-types.js";
 import type { QueryItemsRpcRequest } from "../../src/server/do-partition.js";
 import invariant from "../../src/shared/invariant.js";
-import type { QueryWireItem } from "../../src/shared/partition/partition-store.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { collidingHashKeys } from "../hash-digits.js";
 import { kb, makeStub } from "./helpers.js";
 import { drainUntil, makePartition, TestPartition } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
+import { fullItems } from "../full-items.js";
 
 /** A query of every row of `hashKey`, with every budget wide open. */
 const queryAll = (hashKey: KeyBytes): QueryItemsRpcRequest => ({
@@ -192,7 +192,7 @@ describe("FokosDBPartitionDO — storage intervals", () => {
 				const res = await partition.rpc.apiQueryItems(partition.ctx, queryAll(hashKey));
 				expect(res.nextCursor).toBeNull();
 				expect(res.items).toHaveLength(count);
-				expect(res.items.every((it) => KeyCodec.compare((it as QueryWireItem).hk, hashKey) === 0)).toBe(true);
+				expect(fullItems(res.items).every((it) => KeyCodec.compare(it.hk, hashKey) === 0)).toBe(true);
 			}
 		},
 	);
