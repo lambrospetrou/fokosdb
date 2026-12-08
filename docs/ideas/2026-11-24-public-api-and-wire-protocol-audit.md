@@ -145,8 +145,14 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
     - `initiateWrite` also sends again after a transient fault. The coordinator finds the stored transaction by its token and continues it. More than one drive of one transaction can run at the same time, and only the stored state decides what a drive sends. The P model `tcWriteRetry` and `tcConcurrentDrives` cases check the replay of a token after a lost answer and a restart.
     - A write to a partition (`putItem`, `deleteItem`, `txExecuteSingleShot`) does not send again after a transient fault, because the fault can come after the write applied, and nothing stores a token for it. `batchGetItems` and `batchWriteItems` do not retry, and give the keys and items to send again in their result.
 
-23. **GSI reads, GSI writes, and Materialization DOs omit the topology cache** (`client/db.ts`, `server/materialization/gsi-writer.ts`, `server/materialization/do-materialization.ts`).
+23. (DONE) **GSI reads, GSI writes, and Materialization DOs omit the topology cache** (`client/db.ts`, `server/materialization/gsi-writer.ts`, `server/materialization/do-materialization.ts`).
     GSI partitions send split and promotion events to `FokosDBAutoAdminDO`, which builds GSI topology bodies, yet `FokosDB.#gsiClient` and `GsiWriter.#client` configure no `topologyCache` and always enter at a GSI root. Conversely, `FokosDBMaterializationDO` configures no `adminOutbox` and no `topologyCache`, while `db.destroy()` still calls `resetShardGroup` on materialization admin objects.
+
+    Each client and each Durable Object now reads the topology of the shard group that it calls:
+    - `FokosDB.#gsiClient` and `GsiWriter.#client` read the topology of the GSI shard group, from its `nsFp` admin.
+    - `FokosDBMaterializationDO` reports its splits through an admin outbox, and its runtime reads the topology of the materialization shard group, from its `nsMatFp` admin. `MaterializationDOConfig` has `topologyRefreshMs` and `topologyRefreshTimeoutMs`.
+    - The export client of `FokosDBPartitionDO` reads the topology of the materialization shard group.
+    - `FokosDB` and the Durable Objects use one scope for each admin, so the clients and the Durable Objects of one isolate share one cache entry.
 
 24. (FUTURE-TODO) **RPC and HTTP surfaces without `FokosRouteContext` for protocol versioning** (`server/do-transaction-coordinator.ts`, `sharding/repartition-types.ts`, `server/materialization/do-materialization.ts`, `sharding/topology-keeper.ts`).
     `recoverTransactionForParticipant`, eight actions of `fokosRpc` (`startImport`, `migrationPull`, `migrationAck`, `executeLocal`, `requestPromotion`, `promotions`, `destroy`, and `status`/`prepareDestroy` when `rootContext` is absent), `fokosGsiTargetIds`, `FokosDBAutoAdminDO` methods, and `FokosDBTopologyCache.fetch` do not carry `FokosRouteContext`.
