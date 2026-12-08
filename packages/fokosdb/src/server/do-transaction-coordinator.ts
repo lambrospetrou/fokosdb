@@ -53,7 +53,8 @@ import {
 import { partitionStubByName, txCoordinatorStubByName } from "../shared/do-stubs.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../shared/namespaces.js";
 import { hostNamespaceResolver } from "./host-namespaces.js";
-import { TopologyCacheMemo, topologyCacheFor } from "../shared/topology-hooks.js";
+import { topologyCacheFor } from "../shared/topology-hooks.js";
+import { TopologyCacheMemo } from "./topology-cache-memo.js";
 import { adminOutboxFor } from "./admin-outbox.js";
 import {
 	FokosError,

@@ -19,7 +19,9 @@ import { topologyAdminName } from "../../src/shared/partition-context.js";
 import { parseHashBody } from "../../src/sharding/topology-codec.js";
 import type { FokosTopologyRead } from "../../src/sharding/topology-keeper.js";
 import { kb } from "../partition-do/helpers.js";
-import { makePartition, rangeOf, type TestPartition } from "../partition-do/partition-harness.js";
+import { CONTROLLED_NS, makePartition, rangeOf, type TestPartition } from "../partition-do/partition-harness.js";
+import type { ControlledPartitionDO } from "../controlled-partition-do.js";
+import { controlledCoordinator } from "../transactions/tx-helpers.js";
 
 /** `FOKOS_ROUTING_TRACE=1` in the shell prints the trace (vitest.config.ts). */
 declare const __FOKOS_ROUTING_TRACE__: string;
@@ -32,11 +34,11 @@ type Namespace = { getByName: (name: string, ...rest: unknown[]) => unknown };
 function recordStubs(): { calls: string[]; stop: () => void } {
 	const calls: string[] = [];
 	const restore: Array<() => void> = [];
-	for (const binding of ["PARTITION_DO", "TRANSACTION_COORDINATOR_DO"] as const) {
+	for (const binding of ["CONTROLLED_PARTITION_DO", "CONTROLLED_TRANSACTION_COORDINATOR_DO"] as const) {
 		const ns = env[binding] as unknown as Namespace;
 		const original = ns.getByName;
 		ns.getByName = (name: string, ...rest: unknown[]) => {
-			calls.push(`${binding === "PARTITION_DO" ? "p" : "tc"}:${name.slice(name.indexOf("~") + 1)}`);
+			calls.push(`${binding === "CONTROLLED_PARTITION_DO" ? "p" : "tc"}:${name.slice(name.indexOf("~") + 1)}`);
 			return original.call(ns, name, ...rest);
 		};
 		restore.push(() => {
@@ -48,7 +50,7 @@ function recordStubs(): { calls: string[]; stop: () => void } {
 
 /** The number of hash partitions that the admin of the shard group knows. */
 async function servedBitCount(shardGroup: string): Promise<number> {
-	const admin = env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(env.PARTITION_DO, undefined)));
+	const admin = env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(env.CONTROLLED_PARTITION_DO, undefined)));
 	const read = (await admin.getTopology(shardGroup)) as FokosTopologyRead;
 	return "body" in read ? parseHashBody((read as { body: Uint8Array }).body).bitCount : 0;
 }
@@ -90,16 +92,27 @@ describe("the route of each operation through a partition tree", () => {
 			rangeSplitN: 2,
 			hashSplitConditions: { maxSizeMb: 1 },
 			rangeSplitConditions: { maxSizeMb: 1 },
-			namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", undefined, true),
+			namespaces: testNamespaces("CONTROLLED_PARTITION_DO", "CONTROLLED_TRANSACTION_COORDINATOR_DO", undefined, true),
 			topologyEntrypoint: "FokosDBTopologyCache",
 		};
 		const options = (extra: Partial<FokosDBOptions>): FokosDBOptions => ({
-			table: { name: tableName, rootTreesN: 1, hashSplitN: 2 },
+			table: { name: tableName, rootTreesN: 1, hashSplitN: 2, coordinatorRootsN: 1 },
 			...shared,
 			...extra,
 		});
-		const root = makePartition({ tableName, rootTreesN: 1, hashSplitN: 2, ...shared });
+		const root = makePartition({ tableName, rootTreesN: 1, hashSplitN: 2, ns: CONTROLLED_NS, ...shared });
 		const rows: TraceRow[] = [];
+
+		// The clients, the partitions, and the coordinator of this isolate share one entry of the topology
+		// cache. A refresh by a partition or by the coordinator would give the stale client the later
+		// splits, so they do not refresh it. Only the fresh client does.
+		const NO_REFRESH = { topologyRefreshMs: 3_600_000 };
+		const noRefresh = async (...partitions: TestPartition[]) => {
+			for (const p of partitions) {
+				await (p.stub as unknown as DurableObjectStub<ControlledPartitionDO>).testConfig(NO_REFRESH);
+			}
+		};
+		await noRefresh(root);
 
 		// Every partition of the tree reports its splits and promotions to the admin.
 		const nodes: TestPartition[] = [root];
@@ -113,12 +126,14 @@ describe("the route of each operation through a partition tree", () => {
 		// ── The first split, and a client that learns only it ──
 		const [c0, c1] = await root.splitHash();
 		nodes.push(c0, c1);
+		await noRefresh(c0, c1);
 		// The admin knows the root and its two children before the stale client reads the topology once.
 		await vi.waitFor(async () => {
 			await report();
 			expect(await servedBitCount(`fokos.p.${tableName}`)).toBe(3);
 		}, WAIT);
 		const stale = new FokosDB(options({ topologyRefreshMs: 3_600_000 }));
+		await controlledCoordinator(stale).testConfig(NO_REFRESH);
 		await stale.putItem({ hashKey: "warm", data: "w" });
 		await vi.waitFor(async () => {
 			expect((await stale.getItem({ hashKey: "warm" })).meta.forwardCount).toBe(0);
@@ -127,6 +142,7 @@ describe("the route of each operation through a partition tree", () => {
 		// ── The second split, the promotion of `alice`, and the split of its range tree ──
 		const [g0, g1] = await c0.splitHash();
 		nodes.push(g0, g1);
+		await noRefresh(g0, g1);
 		const aliceLeaf = await root.leafOwning("alice");
 		for (const sk of ["a1", "a2", "z1", "z2"]) {
 			await aliceLeaf.put({ hashKey: kb("alice"), sortKey: kb(sk), data: sk, kind: "text" });
@@ -135,6 +151,7 @@ describe("the route of each operation through a partition tree", () => {
 		const rangeRoot = await aliceLeaf.awaitPromoted("alice");
 		const [r0, r1] = await rangeRoot.splitRange("m");
 		nodes.push(rangeRoot, r0, r1);
+		await noRefresh(rangeRoot, r0, r1);
 		const r0End = rangeOf(r0.ctx).endBoundary!;
 
 		// One hash key in each hash leaf, and two sort keys of `alice` in each range leaf.
@@ -225,7 +242,7 @@ describe("the route of each operation through a partition tree", () => {
 		}
 
 		// ── A client whose cache knows the whole tree ──
-		// The coordinator reads the topology with a cache of its own, which refreshes on its own schedule.
+		// The coordinator reads the same cache entry, and the refresh of this client also updates it.
 		const fresh = new FokosDB(options({ topologyRefreshMs: 0 }));
 		const warmUp = operations(fresh).filter(([op]) => op.startsWith("getItem") || op.includes("coordinator"));
 		await vi.waitFor(async () => {

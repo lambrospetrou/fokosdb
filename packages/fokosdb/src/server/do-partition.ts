@@ -100,7 +100,7 @@ import { hostNamespaceResolver } from "./host-namespaces.js";
 import { FokosShardingClient } from "../sharding/client.js";
 import { MaterializationExporter, type ExportCall, type ExportItemOutcome } from "../shared/partition/materialization-export.js";
 import type { MaterializationOps } from "./materialization/do-materialization.js";
-import { TopologyCacheMemo } from "../shared/topology-hooks.js";
+import { TopologyCacheMemo } from "./topology-cache-memo.js";
 import { adminOutboxFor } from "./admin-outbox.js";
 import {
 	ADMISSION_MARGIN,

@@ -1,4 +1,4 @@
-import { exports, waitUntil } from "cloudflare:workers";
+import { waitUntil } from "cloudflare:workers";
 import {
 	AnsweredPartitionMeta,
 	DataKind,
@@ -44,7 +44,7 @@ import {
 import { decodeGsiSortKey, gsiItemSortKey } from "../shared/gsi/sort-key.js";
 import { gsiSkInterval } from "../shared/gsi/query.js";
 import type { MaterializationOps } from "../server/materialization/do-materialization.js";
-import type { TopologyEntrypointFactory } from "../shared/topology-hooks.js";
+import { topologyCacheFor } from "../shared/topology-hooks.js";
 import type { FokosTopologyCacheOptions } from "../sharding/topology-cache.js";
 import { FOKOS_HASH_PARTITIONS_MAX, type FokosPartitionRef } from "../sharding/route-context.js";
 import { asRoutingHash, type RoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
@@ -913,43 +913,14 @@ export class FokosDB implements FokosDBAPI {
 	 * extends the request that runs a refresh, in a Worker and in a Durable Object.
 	 */
 	#topologyCache(ctx: FokosDBStubContext, binding: DataNamespaceKey): { topologyCache?: FokosTopologyCacheOptions } {
-		const { topologyEntrypoint, nsAdminFp } = ctx.policy;
-		if (this.#options.useTopologyCache === false || topologyEntrypoint === undefined || nsAdminFp === undefined) {
+		if (this.#options.useTopologyCache === false) {
 			return {};
 		}
-		return {
-			topologyCache: {
-				fetch: (path, signal, routingHash) => this.#topologyFetch(ctx, binding, path, signal, routingHash),
-				waitUntil,
-				platform: this.#platform,
-				// The scope isolates the entries of each admin. The fingerprints and the shard group name it
-				// without the work of the admin name.
-				scope: JSON.stringify([nsAdminFp, ctx.topology.jurisdiction ?? null, ctx.policy[binding], ctx.topology.shardGroup]),
-				...(this.#options.topologyRefreshMs === undefined ? {} : { refreshMs: this.#options.topologyRefreshMs }),
-				...(this.#options.topologyRefreshTimeoutMs === undefined ? {} : { refreshTimeoutMs: this.#options.topologyRefreshTimeoutMs }),
-			},
-		};
-	}
-
-	/**
-	 * Fetches the encoded topology at `path` through the topology entrypoint of the table. The admin
-	 * address is computed on the call, which runs on a refresh, not on the construction of the client.
-	 */
-	async #topologyFetch(
-		ctx: FokosDBStubContext,
-		binding: DataNamespaceKey,
-		path: string,
-		signal: AbortSignal,
-		routingHash?: RoutingHash,
-	): Promise<Response> {
-		const { topologyEntrypoint } = ctx.policy;
-		const entrypoint = (exports as unknown as Record<string, TopologyEntrypointFactory | undefined>)[topologyEntrypoint!];
-		if (entrypoint === undefined) {
-			throw new Error(`the Worker does not export the topology entrypoint ${topologyEntrypoint}`);
-		}
-		const props = topologyAdminAddress(ctx, binding, routingHash);
-		invariant(props !== undefined, "fokos/client: a table with a topology entrypoint has an nsAdminFp");
-		return await entrypoint({ props }).fetch(`http://fokos-topology${path}`, { signal });
+		const topologyCache = topologyCacheFor(ctx, binding, waitUntil, this.#platform, {
+			refreshMs: this.#options.topologyRefreshMs,
+			refreshTimeoutMs: this.#options.topologyRefreshTimeoutMs,
+		});
+		return topologyCache === undefined ? {} : { topologyCache };
 	}
 
 	/**

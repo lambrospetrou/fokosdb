@@ -1,12 +1,13 @@
 /**
  * The hooks that connect a table to its topology cache: the topology cache options of a client or a
- * runtime. A table with no `topologyEntrypoint` gets no topology cache. `server/admin-outbox.ts` has
- * the admin outbox.
+ * runtime. A table with no `topologyEntrypoint` gets no topology cache. `server/topology-cache-memo.ts`
+ * keeps the options of a Durable Object, and `server/admin-outbox.ts` has the admin outbox.
  */
 import { exports } from "cloudflare:workers";
 import type { FokosPlatform } from "./platform.js";
 import type { FokosTopologyCacheOptions } from "../sharding/topology-cache.js";
 import { topologyAdminAddress, type DataNamespaceKey, type TopologyAdminAddress } from "./do-stubs.js";
+import invariant from "./invariant.js";
 import type { FokosDBStubContext } from "./partition-context.js";
 
 /** The refresh settings of a topology cache. Absent values take the defaults of the cache. */
@@ -16,8 +17,9 @@ export type TopologyEntrypointFactory = (opts: { props: TopologyAdminAddress }) 
 
 /**
  * The topology cache options of the shard group of `ctx`, or undefined when the table has no
- * `topologyEntrypoint`. `binding` selects the namespace that holds the shard group. The fetch calls the
- * entrypoint through the `exports` of the Worker.
+ * `topologyEntrypoint` or no `nsAdminFp`. `binding` selects the namespace that holds the shard group.
+ * The fetch calls the entrypoint through the `exports` of the Worker. A caller can make the options
+ * for each request, so they compute the admin address only when they fetch.
  */
 export function topologyCacheFor(
 	ctx: FokosDBStubContext,
@@ -26,9 +28,8 @@ export function topologyCacheFor(
 	platform: FokosPlatform,
 	settings: TopologyRefreshSettings = {},
 ): FokosTopologyCacheOptions | undefined {
-	const { topologyEntrypoint } = ctx.policy;
-	const address = topologyEntrypoint === undefined ? undefined : topologyAdminAddress(ctx, binding);
-	if (topologyEntrypoint === undefined || address === undefined) {
+	const { topologyEntrypoint, nsAdminFp } = ctx.policy;
+	if (topologyEntrypoint === undefined || nsAdminFp === undefined) {
 		return undefined;
 	}
 	return {
@@ -37,46 +38,17 @@ export function topologyCacheFor(
 			if (entrypoint === undefined) {
 				throw new Error(`the Worker does not export the topology entrypoint ${topologyEntrypoint}`);
 			}
-			// A range topology is in the admin of its routingHash. `address` exists, so the table has `nsAdminFp`.
-			const props = routingHash === undefined ? address : topologyAdminAddress(ctx, binding, routingHash)!;
+			// A range topology is in the admin of its routingHash.
+			const props = topologyAdminAddress(ctx, binding, routingHash);
+			invariant(props !== undefined, "fokos/topology-hooks: a table with a topology entrypoint has an nsAdminFp");
 			return await entrypoint({ props }).fetch(`http://fokos-topology${path}`, { signal });
 		},
 		waitUntil,
 		platform,
-		// The entrypoint answers by the admin address, so the isolate cache keys by it too. The key of a
-		// range entry also has its routingHash, which gives the address of the admin of the routingHash.
-		scope: JSON.stringify([address.nsAdminFp, address.jurisdiction ?? null, address.name]),
+		// These values give the admin address, so each admin has its own entries in the isolate cache. A
+		// client and a Durable Object of the same shard group share them.
+		scope: JSON.stringify([nsAdminFp, ctx.topology.jurisdiction ?? null, ctx.policy[binding], ctx.topology.shardGroup]),
 		...(settings.refreshMs === undefined ? {} : { refreshMs: settings.refreshMs }),
 		...(settings.refreshTimeoutMs === undefined ? {} : { refreshTimeoutMs: settings.refreshTimeoutMs }),
 	};
-}
-
-/**
- * The topology cache options of a Durable Object, made again only when its policy or its settings
- * change. The runtime asks for them at each forward, and the same object keeps the cost low.
- */
-export class TopologyCacheMemo {
-	#policy: object | undefined;
-	#settings: TopologyRefreshSettings = {};
-	#options: FokosTopologyCacheOptions | undefined;
-
-	/** `binding` selects the namespace that holds the shard group of the Durable Object. */
-	constructor(
-		private readonly waitUntil: (promise: Promise<unknown>) => void,
-		private readonly binding: DataNamespaceKey,
-		private readonly platform: FokosPlatform,
-	) {}
-
-	get(ctx: FokosDBStubContext, settings: TopologyRefreshSettings): FokosTopologyCacheOptions | undefined {
-		if (
-			ctx.policy !== this.#policy ||
-			settings.refreshMs !== this.#settings.refreshMs ||
-			settings.refreshTimeoutMs !== this.#settings.refreshTimeoutMs
-		) {
-			this.#policy = ctx.policy;
-			this.#settings = settings;
-			this.#options = topologyCacheFor(ctx, this.binding, this.waitUntil, this.platform, settings);
-		}
-		return this.#options;
-	}
 }
