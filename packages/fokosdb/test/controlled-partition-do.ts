@@ -62,7 +62,7 @@ function pageRows(page: unknown): number {
 	return (p.items ?? p.pendingTransactions ?? []).length;
 }
 
-/** The transaction, batch, single-item, query, and scan operations that this class logs, and that a test can make answer or fail. */
+/** The transaction, batch, single-item, query, scan, and GSI write operations that this class logs, and that a test can make answer or fail. */
 export type TxOp =
 	| "txReadSnapshot"
 	| "txReadForTransaction"
@@ -76,7 +76,8 @@ export type TxOp =
 	| "apiDeleteItem"
 	| "apiGetItem"
 	| "apiQueryItems"
-	| "apiScanItems";
+	| "apiScanItems"
+	| "gsiWriteEntries";
 export type TxRequest<Op extends TxOp> = Parameters<FokosDBPartitionDO[Op]>[1];
 type TxResponse<Op extends TxOp> = Awaited<ReturnType<FokosDBPartitionDO[Op]>>;
 
@@ -113,6 +114,7 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		apiGetItem: [],
 		apiQueryItems: [],
 		apiScanItems: [],
+		gsiWriteEntries: [],
 	};
 	#txRules: { [Op in TxOp]?: TxResponseRule<Op> } = {};
 	#readGate: (Gate & { parked: boolean }) | null = null;
@@ -214,6 +216,10 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 
 	override apiScanItems(ctx: FokosDBRouteContext, req: TxRequest<"apiScanItems">) {
 		return this.#tx("apiScanItems", req, () => super.apiScanItems(ctx, req));
+	}
+
+	override gsiWriteEntries(ctx: FokosDBRouteContext, req: TxRequest<"gsiWriteEntries">) {
+		return this.#tx("gsiWriteEntries", req, () => super.gsiWriteEntries(ctx, req));
 	}
 
 	// The constructor of FokosDBPartitionDO reads both methods below, before the fields of this class exist.

@@ -8,7 +8,9 @@ import { routingHashOf } from "../src/sharding/hash-primitives.js";
 import type { TopologyAdminAddress } from "../src/shared/do-stubs.js";
 import { namespaceFingerprint, type AnyDurableObjectNamespace } from "../src/shared/namespaces.js";
 import { testNamespaces } from "./namespaces.js";
-import { routingHashTopologyAdminName, topologyAdminName } from "../src/shared/partition-context.js";
+import { createTableConfig, gsiTableConfig, routingHashTopologyAdminName, topologyAdminName } from "../src/shared/partition-context.js";
+import { FokosRouter } from "../src/sharding/router.js";
+import { recordedTxCalls } from "./controlled-partition-do.js";
 import { topologyCacheFor } from "../src/shared/topology-hooks.js";
 import { topologyGetForRangePath, topologyGetPath } from "../src/sharding/topology-cache.js";
 import { isPromotedRoutingHash, parseHashBody, parseRangeBody } from "../src/sharding/topology-codec.js";
@@ -41,8 +43,8 @@ function adminOf(shardGroup: string, ns: AnyDurableObjectNamespace = env.PARTITI
 	return env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(ns, undefined)));
 }
 
-async function servedBitCount(shardGroup: string): Promise<number> {
-	const read = (await adminOf(shardGroup).getTopology(shardGroup)) as FokosTopologyRead;
+async function servedBitCount(shardGroup: string, ns?: AnyDurableObjectNamespace): Promise<number> {
+	const read = (await adminOf(shardGroup, ns).getTopology(shardGroup)) as FokosTopologyRead;
 	return parseHashBody((read as { body: Uint8Array }).body).bitCount;
 }
 
@@ -142,6 +144,45 @@ describe("FokosDB — encoded topology", () => {
 			expect(meta.forwardCount).toBe(0);
 			expect(meta.partitions[0].hashDepth).toBeGreaterThanOrEqual(1);
 		}, WAIT);
+	});
+
+	it("a GSI write of the materialization enters at the GSI leaf that its cache knows", async () => {
+		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
+		const gsiShardGroup = `fokos.gsiv1.${tableName.length}.${tableName}.byStatus`;
+		const db = new FokosDB(
+			options(tableName, {
+				namespaces: testNamespaces("CONTROLLED_PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
+				captureChanges: true,
+			}),
+		);
+		// The GSI `byStatus` keeps the full item, so these entries split the GSI root.
+		for (let i = 0; i < 10; i++) {
+			await untilAvailable(() => db.putItem({ hashKey: `item-${i}`, sortKey: "s", data: { status: `s${i}`, at: "t", pad: ITEM_DATA } }));
+		}
+		await vi.waitFor(
+			async () => expect(await servedBitCount(gsiShardGroup, env.CONTROLLED_PARTITION_DO)).toBeGreaterThanOrEqual(1 + 2),
+			WAIT,
+		);
+		const gsi = gsiTableConfig(createTableConfig(db.options()), "byStatus");
+		const router = new FokosRouter(gsi.topology, gsi.rangeConfig, gsi.policy, gsi.policyVersion, testRoutingHashSeedResolver);
+		const root = env.CONTROLLED_PARTITION_DO.getByName(router.rootContext(KeyCodec.encode("s0")).doName);
+
+		// The materialization reads the topology again after its refresh time. A later write enters at
+		// the GSI leaf, so the GSI root gets no call.
+		let n = 10;
+		await vi.waitFor(
+			async () => {
+				const before = (await recordedTxCalls(root, "gsiWriteEntries")).length;
+				const status = `s${n++}`;
+				await untilAvailable(() => db.putItem({ hashKey: `item-${status}`, sortKey: "s", data: { status, at: "t" } }));
+				await vi.waitFor(
+					async () => expect((await db.gsi("byStatus").queryItems({ queries: [{ hashKey: status }] })).items).toHaveLength(1),
+					TARGET_WAIT,
+				);
+				expect((await recordedTxCalls(root, "gsiWriteEntries")).length).toBe(before);
+			},
+			{ timeout: 40_000, interval: 500 },
+		);
 	});
 
 	it("with useTopologyCache false, a request enters at the root", async () => {

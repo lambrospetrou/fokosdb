@@ -9,6 +9,7 @@ import { gsiTableConfig, type FokosDBPolicy, type FokosDBRouteContext, type Foko
 import { FokosShardingClient } from "../../sharding/client.js";
 import type { RoutingHashSeedResolver } from "../../sharding/hash-primitives.js";
 import type { FokosPlatform } from "../../shared/platform.js";
+import type { FokosTopologyCacheOptions } from "../../sharding/topology-cache.js";
 import type { GsiWriteEntriesRequest, PartitionOps } from "../do-partition.js";
 import type { GsiEntryOutcome } from "./target-runner.js";
 import type { GsiTargetDefinition } from "./targets.js";
@@ -20,6 +21,8 @@ export type GsiWriterDeps = {
 	/** The routingHash seed resolver of the host class. */
 	routingHashSeedResolver: RoutingHashSeedResolver;
 	platform: FokosPlatform;
+	/** The topology cache options of a GSI table, or undefined when the table does not use the cache. */
+	topologyCache: (table: FokosDBTableConfig) => FokosTopologyCacheOptions | undefined;
 };
 
 export class GsiWriter {
@@ -62,11 +65,13 @@ export class GsiWriter {
 		if (cached !== undefined && cached.policyVersion === table.policyVersion) {
 			return cached.client;
 		}
+		const topologyCache = this.#deps.topologyCache(table);
 		const client = new FokosShardingClient<FokosDBPolicy, PartitionOps>({
 			...table,
 			stub: this.#deps.stub,
 			routingHashSeedResolver: this.#deps.routingHashSeedResolver,
 			platform: this.#deps.platform,
+			...(topologyCache === undefined ? {} : { topologyCache }),
 		});
 		this.#clients.set(indexName, { policyVersion: table.policyVersion, client });
 		return client;

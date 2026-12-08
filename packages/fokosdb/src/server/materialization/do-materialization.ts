@@ -17,6 +17,7 @@ import { identityDepth } from "../../sharding/partition-id.js";
 import { materializationStubByName, partitionStubByName } from "../../shared/do-stubs.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../../shared/namespaces.js";
 import { hostNamespaceResolver } from "../host-namespaces.js";
+import { topologyCacheFor } from "../../shared/topology-hooks.js";
 import { resolveLimits } from "../../shared/transaction-limits.js";
 import { GsiWriter } from "./gsi-writer.js";
 import { checkGsiPlans, desiredGsiEntry, type GsiPlans } from "./gsi-target.js";
@@ -183,6 +184,8 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 			stub: (routeCtx, doName) => partitionStubByName(this.#namespaces, routeCtx, doName),
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
+			// The GSI partitions report their splits to the admin of the GSI shard group.
+			topologyCache: (table) => topologyCacheFor(table, "nsFp", (promise) => ctx.waitUntil(promise), this.#platform),
 		});
 		this.#runner = new TargetRunner({
 			store: this.#store,
