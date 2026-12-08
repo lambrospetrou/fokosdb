@@ -1543,7 +1543,6 @@ export class FokosDB implements FokosDBAPI {
 				hashKey: encodeHashKey(q.hashKey, this.#limits),
 				interval: (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, this.#limits)),
 				direction,
-				cursorDirection: direction === "asc" ? ("fwd" as const) : ("rev" as const),
 			};
 		});
 		const fingerprint = computeCursorFingerprint(normalizedQueries, filterIdentity, projectionIdentity);
@@ -1558,7 +1557,7 @@ export class FokosDB implements FokosDBAPI {
 					attributes: { queryIdx: decoded.queryIdx, queries: normalizedQueries.length },
 				});
 			}
-			if (decoded.direction !== normalizedQueries[decoded.queryIdx].cursorDirection) {
+			if (decoded.direction !== normalizedQueries[decoded.queryIdx].direction) {
 				throw new FokosValidationError(VALIDATION_CODES.cursor_direction_mismatch, {
 					message: "cursor direction mismatch — scanIndexForward differs from the page that issued this cursor",
 				});
@@ -1632,7 +1631,7 @@ export class FokosDB implements FokosDBAPI {
 			if (rpcResult.nextCursor !== null) {
 				cursor = encodeCursor({
 					version: CURSOR_VERSION,
-					direction: query.cursorDirection,
+					direction: query.direction,
 					fingerprint,
 					queryIdx: qi,
 					inner: {
@@ -1658,7 +1657,7 @@ export class FokosDB implements FokosDBAPI {
 				if (nextQueryIdx !== -1) {
 					cursor = encodeCursor({
 						version: CURSOR_VERSION,
-						direction: normalizedQueries[nextQueryIdx].cursorDirection,
+						direction: normalizedQueries[nextQueryIdx].direction,
 						fingerprint,
 						queryIdx: nextQueryIdx,
 						inner: null,

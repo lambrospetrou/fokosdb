@@ -74,7 +74,7 @@ describe("the validation codes of the item operations", () => {
 			() =>
 				db.queryItems({
 					queries: [{ hashKey: "h" }],
-					cursor: encodeCursor({ version: CURSOR_VERSION, direction: "fwd", fingerprint: 0n, queryIdx: 3, inner: null }),
+					cursor: encodeCursor({ version: CURSOR_VERSION, direction: "asc", fingerprint: 0n, queryIdx: 3, inner: null }),
 				}),
 			"cursor_query_index_out_of_range",
 		],

@@ -1248,7 +1248,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 
 	/** Runs a walk on this partition: the host walks the planned visits of the interval. */
 	async #runWalk(op: string, compiled: CompiledOperation, span: IntervalSpan, req: unknown, collector: RouteCollector): Promise<unknown> {
-		const plan = this.#planWalk(op, span, walkExecution(compiled).order(req) === "desc", true);
+		const plan = this.#planWalk(op, span, walkExecution(compiled).order(req), true);
 		return await this.#walkPlans(op, compiled, req, plan, collector, OWNED);
 	}
 
@@ -1257,12 +1257,12 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * routingHash plans with the composite frontier, and an interval across routingHashes with
 	 * `#planAcross`, in ascending order only.
 	 */
-	#planWalk(op: string, span: IntervalSpan, descending: boolean, bloom: boolean): WalkPlan {
+	#planWalk(op: string, span: IntervalSpan, order: "asc" | "desc", bloom: boolean): WalkPlan {
 		if (span.interval !== null) {
-			return { plans: this.#planInterval(op, span, descending, bloom), resume: null };
+			return { plans: this.#planInterval(op, span, order, bloom), resume: null };
 		}
 		// `#spansOf` refuses a descending walk across routingHashes, and every span comes from it.
-		invariant(!descending, "fokos/runtime.planWalk: a walk across routingHashes is ascending");
+		invariant(order === "asc", "fokos/runtime.planWalk: a walk across routingHashes is ascending");
 		return this.#planAcross(op, span, null);
 	}
 
@@ -1330,7 +1330,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					const spansOfVisit = () => (spans ??= this.#spansOf(op, compiled, r));
 					if (owned && epochOfPlan !== this.#ownershipEpoch) {
 						const epochNow = this.#ownershipEpoch;
-						return walk(r, this.#planWalk(op, intervalSpan(spansOfVisit()), execution.order(r) === "desc", true), epochNow);
+						return walk(r, this.#planWalk(op, intervalSpan(spansOfVisit()), execution.order(r), true), epochNow);
 					}
 					return local(r, spansOfVisit);
 				},
@@ -1408,7 +1408,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			const partStart = maxPosition(pos, positionAt(promotedHash));
 			const part = intervalPart(span, partStart, minEnd(end, next === null ? null : positionAt(next)));
 			if (slice === null) {
-				plans.push(...this.#planInterval(op, part, false, true));
+				plans.push(...this.#planInterval(op, part, "asc", true));
 			} else {
 				// A read-through enters the range tree at its root, and the routers below it fan out.
 				const root = refOf(resolveRangePartitionContext(this.routeContext(), promotedHash, null, null));
@@ -1667,7 +1667,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const compiled = this.#compiled[op];
 		invariant(compiled?.kind === "walk", () => `fokos/runtime: ${op} is not a walk`);
 		const span = intervalSpan(this.#spansOf(op, compiled, req));
-		const plan = this.#planWalk(op, span, walkExecution(compiled).order(req) === "desc", true);
+		const plan = this.#planWalk(op, span, walkExecution(compiled).order(req), true);
 		return { visits: plan.plans.map((p) => p.visit), resume: plan.resume };
 	}
 
@@ -2356,7 +2356,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 
 	// ═══ the range frontier ═════════════════════════════════════════════════
 
-	#planInterval(op: string, span: IntervalSpan, descending: boolean, bloom: boolean): RangePlan[] {
+	#planInterval(op: string, span: IntervalSpan, order: "asc" | "desc", bloom: boolean): RangePlan[] {
 		const identity = this.identity();
 		const routeCtx = this.routeContext();
 		const { routingHash } = span;
@@ -2404,7 +2404,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			}
 		}
 
-		const planned = planRangeFrontier(bases, learned, interval, descending, (slice) =>
+		const planned = planRangeFrontier(bases, learned, interval, order, (slice) =>
 			refOf(resolveRangePartitionContext(routeCtx, routingHash, slice.startBoundary, slice.endBoundary)),
 		);
 		return planned.map(({ segment, base: from, learned: slice }) => {
@@ -2475,7 +2475,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				// (a local visit, or a range tree with learned slices) is walked for the part of this visit.
 				// The forwarded request is the request of the visit, so its footprint is the part that the visit serves.
 				const span = intervalSpan(this.#spansOf(op, compiled, req));
-				const again = this.#planWalk(op, span, walkExecution(compiled).order(req) === "desc", opts.bloom);
+				const again = this.#planWalk(op, span, walkExecution(compiled).order(req), opts.bloom);
 				if (again.plans.length !== 1 || again.resume !== null || again.plans[0].visit.target === "local") {
 					return await walkAgain(req, again);
 				}

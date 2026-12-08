@@ -48,10 +48,10 @@ function plan(
 	bases: readonly FrontierBase[],
 	slices: readonly LearnedRangeSlice[],
 	interval: SkInterval,
-	descending: boolean,
+	order: "asc" | "desc",
 	ref: (start: KeyBytes | null, end: KeyBytes | null) => FokosPartitionRef,
 ) {
-	return planRangeFrontier(bases, slices, hashKeyInterval(HK, interval), descending, (slice) =>
+	return planRangeFrontier(bases, slices, hashKeyInterval(HK, interval), order, (slice) =>
 		ref(slice.startBoundary?.sk ?? null, slice.endBoundary?.sk ?? null),
 	).map((p) => ({ ...p, visit: onHashKey(HK, p) }));
 }
@@ -74,7 +74,7 @@ function shape(visits: ReturnType<typeof plan>) {
 
 describe("planRangeFrontier", () => {
 	it("returns the base cover unchanged when nothing is learned", () => {
-		const visits = plan([base(null, "m"), base("m", null)], [], ALL, false, refOf);
+		const visits = plan([base(null, "m"), base("m", null)], [], ALL, "asc", refOf);
 		expect(shape(visits)).toEqual([
 			["r.min.m", null, "m"],
 			["r.m.max", "m", null],
@@ -84,14 +84,14 @@ describe("planRangeFrontier", () => {
 
 	it("drops the bases that the requested interval does not touch, and honours an inclusive upper bound on a start boundary", () => {
 		const bases = [base(null, "m"), base("m", null)];
-		expect(shape(plan(bases, [], { upper: { value: kb("m"), inclusive: false } }, false, refOf))).toEqual([["r.min.m", null, "m"]]);
+		expect(shape(plan(bases, [], { upper: { value: kb("m"), inclusive: false } }, "asc", refOf))).toEqual([["r.min.m", null, "m"]]);
 		// `<= m` needs the child that starts at m: it owns the key m.
-		expect(shape(plan(bases, [], { upper: { value: kb("m"), inclusive: true } }, false, refOf))).toHaveLength(2);
+		expect(shape(plan(bases, [], { upper: { value: kb("m"), inclusive: true } }, "asc", refOf))).toHaveLength(2);
 	});
 
 	it("overlays learned descendants and keeps the base target for every gap", () => {
 		// The root covers everything. Two learned leaves cover [c, f) and [f, k); the rest stays on the root.
-		const visits = plan([base(null, null)], [learned("c", "f", 2), learned("f", "k", 2)], ALL, false, refOf);
+		const visits = plan([base(null, null)], [learned("c", "f", 2), learned("f", "k", 2)], ALL, "asc", refOf);
 		expect(shape(visits)).toEqual([
 			["r.min.max", null, "c"],
 			["r.c.f", "c", "f"],
@@ -103,7 +103,7 @@ describe("planRangeFrontier", () => {
 	});
 
 	it("selects the deepest learned slice that contains a segment", () => {
-		const visits = plan([base(null, null)], [learned("c", "k", 1), learned("f", "k", 2)], ALL, false, refOf);
+		const visits = plan([base(null, null)], [learned("c", "k", 1), learned("f", "k", 2)], ALL, "asc", refOf);
 		expect(shape(visits)).toEqual([
 			["r.min.max", null, "c"],
 			["r.c.k", "c", "f"],
@@ -113,7 +113,7 @@ describe("planRangeFrontier", () => {
 	});
 
 	it("bypasses the root when the learned leaves cover the whole interval", () => {
-		const visits = plan([base(null, null)], [learned(null, "m", 1), learned("m", null, 1)], ALL, false, refOf);
+		const visits = plan([base(null, null)], [learned(null, "m", 1), learned("m", null, 1)], ALL, "asc", refOf);
 		expect(shape(visits)).toEqual([
 			["r.min.m", null, "m"],
 			["r.m.max", "m", null],
@@ -121,7 +121,7 @@ describe("planRangeFrontier", () => {
 	});
 
 	it("ignores a learned slice that is not a strict sub-slice of a base, such as an ancestor or the base itself", () => {
-		const visits = plan([base("c", "k")], [learned(null, null, 0), learned("c", "k", 1)], ALL, false, refOf);
+		const visits = plan([base("c", "k")], [learned(null, null, 0), learned("c", "k", 1)], ALL, "asc", refOf);
 		expect(shape(visits)).toEqual([["r.c.k", "c", "k"]]);
 	});
 
@@ -132,7 +132,7 @@ describe("planRangeFrontier", () => {
 			bases,
 			rows,
 			{ lower: { value: kb("d"), inclusive: true }, upper: { value: kb("y"), inclusive: false } },
-			false,
+			"asc",
 			refOf,
 		);
 		// Every segment touches the interval, and consecutive segments share their boundary.
@@ -149,7 +149,7 @@ describe("planRangeFrontier", () => {
 	});
 
 	it("reverses the order for a descending request", () => {
-		const visits = plan([base(null, "m"), base("m", null)], [learned("c", "f", 2)], ALL, true, refOf);
+		const visits = plan([base(null, "m"), base("m", null)], [learned("c", "f", 2)], ALL, "desc", refOf);
 		expect(shape(visits)).toEqual([
 			["r.m.max", "m", null],
 			["r.min.m", "f", "m"],
@@ -159,7 +159,7 @@ describe("planRangeFrontier", () => {
 	});
 
 	it("marks every visit of a speculative base as speculative", () => {
-		const visits = plan([base(null, null, "ref", true)], [learned("c", "f", 2)], ALL, false, refOf);
+		const visits = plan([base(null, null, "ref", true)], [learned("c", "f", 2)], ALL, "asc", refOf);
 		expect(visits.map((v) => v.visit.speculative)).toEqual([true, true, true]);
 		expect(visits.every((v) => v.base.speculative)).toBe(true);
 	});
@@ -171,7 +171,7 @@ describe("planRangeFrontier", () => {
 	// The reader is interval-based instead, and a slice narrower than the request can only ever
 	// overlay its own segment.
 	it("keeps the base cover beside a left-edge slice that a point read taught", () => {
-		const visits = plan([base(null, null)], [learned(null, "c", 2)], ALL, false, refOf);
+		const visits = plan([base(null, null)], [learned(null, "c", 2)], ALL, "asc", refOf);
 		expect(shape(visits)).toEqual([
 			["r.min.c", null, "c"],
 			["r.min.max", "c", null],
@@ -183,7 +183,7 @@ describe("planRangeFrontier", () => {
 
 	it("picks the deepest left-edge slice that fully contains each segment, and covers the rest from the base", () => {
 		// Two levels on the left edge, as a tree whose first leaf split again would teach them.
-		const visits = plan([base(null, null)], [learned(null, "f", 1), learned(null, "c", 2)], ALL, false, refOf);
+		const visits = plan([base(null, null)], [learned(null, "f", 1), learned(null, "c", 2)], ALL, "asc", refOf);
 		expect(shape(visits)).toEqual([
 			["r.min.c", null, "c"],
 			["r.min.f", "c", "f"],
@@ -194,7 +194,7 @@ describe("planRangeFrontier", () => {
 	});
 
 	it("plans one local visit for a leaf", () => {
-		expect(shape(plan([base("c", "k", "local")], [], ALL, false, refOf))).toEqual([["local", "c", "k"]]);
+		expect(shape(plan([base("c", "k", "local")], [], ALL, "asc", refOf))).toEqual([["local", "c", "k"]]);
 	});
 });
 
@@ -205,7 +205,7 @@ describe("planRangeFrontier with two hash keys in one routingHash", () => {
 		{ target: { partitionId: "right", doName: "right" }, start: split, end: null, speculative: false },
 	];
 	const targets = (hashKey: string, interval: SkInterval) =>
-		planRangeFrontier(bases, [], hashKeyInterval(kb(hashKey), interval), false, () => {
+		planRangeFrontier(bases, [], hashKeyInterval(kb(hashKey), interval), "asc", () => {
 			throw new Error("no learned slice");
 		})
 			.map((p) => onHashKey(kb(hashKey), p))
@@ -225,7 +225,7 @@ describe("planRangeFrontier with two hash keys in one routingHash", () => {
 			endBoundary: { hk: kb("i"), sk: KeyCodec.encodeOptional(undefined) },
 			depth: 1,
 		};
-		const visits = planRangeFrontier([root], [slice], hashKeyInterval(kb("h"), ALL), false, () => ({ partitionId: "g-i", doName: "g-i" }));
+		const visits = planRangeFrontier([root], [slice], hashKeyInterval(kb("h"), ALL), "asc", () => ({ partitionId: "g-i", doName: "g-i" }));
 		expect(visits.map((v) => v.segment.target)).toEqual([{ partitionId: "g-i", doName: "g-i" }]);
 		expect(visits[0].learned).toBe(slice);
 	});
@@ -235,7 +235,7 @@ describe("planRangeFrontier with two hash keys in one routingHash", () => {
 			{ ...bases[0], end: { hk: kb("a"), sk: kb("m") } },
 			{ ...bases[1], start: { hk: kb("a"), sk: kb("m") } },
 		];
-		const visits = planRangeFrontier(inside, [], hashKeyInterval(kb("a"), ALL), false, () => {
+		const visits = planRangeFrontier(inside, [], hashKeyInterval(kb("a"), ALL), "asc", () => {
 			throw new Error("no learned slice");
 		}).map((p) => ({ visit: onHashKey(kb("a"), p) }));
 		expect(
@@ -249,7 +249,7 @@ describe("planRangeFrontier with two hash keys in one routingHash", () => {
 		]);
 		// The other hash key is fully above the boundary.
 		expect(
-			planRangeFrontier(inside, [], hashKeyInterval(kb("b"), ALL), false, () => ({ partitionId: "", doName: "" })).map(
+			planRangeFrontier(inside, [], hashKeyInterval(kb("b"), ALL), "asc", () => ({ partitionId: "", doName: "" })).map(
 				(v) => v.segment.target,
 			),
 		).toEqual([inside[1].target]);
@@ -311,12 +311,12 @@ describe("planRangeFrontier against a brute-force cover", () => {
 		hashKey: fc.constantFrom(...HASH_KEYS, "bb"),
 		lower: bound,
 		upper: bound,
-		descending: fc.boolean(),
+		order: fc.constantFrom("asc" as const, "desc" as const),
 	});
 
 	it("covers each key of the interval exactly once, in order, with the deepest learned slice that holds each segment", () => {
 		fc.assert(
-			fc.property(arbitrary, ({ choices, baseLevel, learnedMask, hashKey, lower, upper, descending }) => {
+			fc.property(arbitrary, ({ choices, baseLevel, learnedMask, hashKey, lower, upper, order }) => {
 				const root = tree(choices);
 				const baseNodes = baseLevel === 0 || root.children.length === 0 ? [root] : root.children;
 				const bases: FrontierBase[] = baseNodes.map((n) => ({
@@ -341,8 +341,8 @@ describe("planRangeFrontier against a brute-force cover", () => {
 					b === undefined ? undefined : { value: b.sk === "" ? KeyCodec.encodeOptional(undefined) : kb(b.sk), inclusive: b.inclusive };
 				const interval: CompositeInterval = hashKeyInterval(kb(hashKey), { lower: toBound(lower), upper: toBound(upper) });
 
-				const visits = planRangeFrontier(bases, learnedSlices, interval, descending, (s) => ref(s.startBoundary, s.endBoundary));
-				const ordered = descending ? [...visits].reverse() : visits;
+				const visits = planRangeFrontier(bases, learnedSlices, interval, order, (s) => ref(s.startBoundary, s.endBoundary));
+				const ordered = order === "desc" ? [...visits].reverse() : visits;
 
 				// Each visit intersects the interval, and the visits are disjoint and in order.
 				for (const [i, v] of ordered.entries()) {

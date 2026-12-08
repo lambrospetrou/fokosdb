@@ -91,7 +91,7 @@ function holds(
  *    every learned boundary inside it.
  * 3. For each segment that intersects the interval, select the deepest learned slice that contains the
  *    whole segment, or keep the base target.
- * 4. Merge adjacent segments with one target, and order the visits by `descending`.
+ * 4. Merge adjacent segments with one target, and put the visits in `order`.
  *
  * `bases` must be disjoint and in ascending boundary order. `refOf` builds the reference of a learned
  * slice, because only the runtime holds the route context that names a range partition. A segment is
@@ -101,7 +101,7 @@ export function planRangeFrontier(
 	bases: readonly FrontierBase[],
 	learned: readonly LearnedRangeSlice[],
 	interval: CompositeInterval,
-	descending: boolean,
+	order: "asc" | "desc",
 	refOf: (slice: LearnedRangeSlice) => FokosPartitionRef,
 ): PlannedVisit[] {
 	const visits: PlannedVisit[] = [];
@@ -192,7 +192,7 @@ export function planRangeFrontier(
 			visits.push(previous);
 		}
 	}
-	return descending ? visits.reverse() : visits;
+	return order === "desc" ? visits.reverse() : visits;
 }
 
 function sameTarget(a: FokosPartitionRef | "local", b: FokosPartitionRef | "local"): boolean {

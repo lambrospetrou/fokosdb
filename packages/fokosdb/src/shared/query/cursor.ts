@@ -14,7 +14,7 @@ export const CURSOR_VERSION = 1;
 
 export type DecodedCursor = {
 	version: number;
-	direction: "fwd" | "rev";
+	direction: "asc" | "desc";
 	fingerprint: bigint;
 	queryIdx: number;
 	inner: { hashKey: KeyBytes; sortKey: KeyBytes; inclusive: boolean } | null;
@@ -22,7 +22,7 @@ export type DecodedCursor = {
 
 type CursorWire = {
 	v: number;
-	d: "fwd" | "rev";
+	d: "asc" | "desc";
 	fp: string;
 	qi: number;
 	inner: { hk: string; sk: string; incl: boolean } | null;
@@ -63,7 +63,7 @@ export function decodeCursor(s: string): DecodedCursor {
 			attributes: { version: wire.v },
 		});
 	}
-	if (wire.d !== "fwd" && wire.d !== "rev") {
+	if (wire.d !== "asc" && wire.d !== "desc") {
 		throw cursorMalformed("cursor has invalid direction");
 	}
 	if (!Number.isSafeInteger(wire.qi) || wire.qi < 0) {
