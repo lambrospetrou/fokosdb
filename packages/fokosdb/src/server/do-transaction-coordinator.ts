@@ -69,6 +69,7 @@ import {
 	type FokosErrorWire,
 } from "../shared/errors.js";
 import invariant from "../shared/invariant.js";
+import { parseWithBytes, stringifyWithBytes } from "../shared/json-bytes.js";
 import { exists, one, tryOne } from "../shared/sql-cursor.js";
 import { hashTransactionOperations } from "../shared/transaction-idempotency.js";
 import { unexpectedTransactionStateError, withExpressionErrors } from "../shared/errors-operations.js";
@@ -107,7 +108,7 @@ type TcStateRow = {
 	/** The earliest time at which the `tx_recovery` job drives the transaction. NULL once it is complete. */
 	next_recovery_at: number | null;
 	/**
-	 * The first chunk of the tagged JSON text of the per-operation outcome array
+	 * The first chunk of the `stringifyWithBytes` text of the per-operation outcome array
 	 * (TransactWriteOperationResultEncoded[]), ordered by request opIndex. `tc_result_chunks` holds the
 	 * later chunks (`chunkResults`), and the text is JSON only after a reader joins all chunks in order.
 	 * Stores outcome codes, reasons (keys only), and itemOmitted markers. Item images are omitted and
@@ -139,7 +140,7 @@ type TcParticipantRow = {
 	commit_outcome: string | null;
 	cancel_outcome: string | null;
 	/**
-	 * The first chunk of the tagged JSON text of the results of a rejected prepare answer, with item
+	 * The first chunk of the `stringifyWithBytes` text of the results of a rejected prepare answer, with item
 	 * images stripped. `tc_answer_chunks` holds the later chunks (`chunkResults`), and the text is JSON
 	 * only after a reader joins all chunks in order. Retains opIndex, rejection reason
 	 * (keys only), and imageBytes for coordinator capping. NULL for an accepted participant, and NULL
@@ -260,24 +261,6 @@ type TcResultRow = {
 	image_data: string | ArrayBuffer;
 };
 
-// The participant answers and the results array can hold binary (Uint8Array) keys, which plain
-// JSON.stringify mangles. These tag them as base64url text and restore them, so a cancelled transaction
-// over binary keys still reports the exact key after reload. A stored error needs no tags: its record
-// holds its own bytes.
-function stringifyTagged(value: unknown): string {
-	return JSON.stringify(value, (_k, v) =>
-		v instanceof Uint8Array ? { $b64: v.toBase64({ alphabet: "base64url", omitPadding: true }) } : v,
-	);
-}
-
-function parseTagged<T>(json: string): T {
-	return JSON.parse(json, (_k, v) =>
-		v && typeof v === "object" && typeof (v as { $b64?: unknown }).$b64 === "string"
-			? Uint8Array.fromBase64((v as { $b64: string }).$b64, { alphabet: "base64url" })
-			: v,
-	) as T;
-}
-
 /**
  * The most UTF-8 bytes of one stored chunk of a results array. A chunk is one bound value, and the
  * limit of one string, BLOB or row in the SQLite storage of a Durable Object is 8 MB. 5 MiB leaves
@@ -286,12 +269,12 @@ function parseTagged<T>(json: string): T {
 const RESULT_CHUNK_MAX_BYTES = 5 * 1024 * 1024;
 
 /**
- * Splits the tagged JSON text of a results array into the chunks that storage holds, each at most
+ * Splits the `stringifyWithBytes` text of a results array into the chunks that storage holds, each at most
  * RESULT_CHUNK_MAX_BYTES of UTF-8. A chunk can end in the middle of an entry, but never in the middle
  * of a character. A reader joins the chunks in order and parses the text one time.
  */
 function chunkResults(entries: readonly unknown[]): string[] {
-	const text = stringifyTagged(entries);
+	const text = stringifyWithBytes(entries);
 	// One UTF-16 code unit is at most 3 bytes of UTF-8.
 	if (text.length * 3 <= RESULT_CHUNK_MAX_BYTES) {
 		return [text];
@@ -352,7 +335,7 @@ function transactionImageCap(
 			wireBytes(op.updateJson);
 		// 256: the most characters of one entry other than its keys. These are the outcome, the reason
 		// code, the indexes, `imageBytes`, `itemOmitted`, and a transaction id or an `error_id`.
-		entries += wireBytes(stringifyTagged(decodeItemKeys(op.hashKey, op.sortKey))) + 2 * 256;
+		entries += wireBytes(stringifyWithBytes(decodeItemKeys(op.hashKey, op.sortKey))) + 2 * 256;
 	}
 	for (const partitionId of participantIds) {
 		// 512: the overhead of one `tc_participants` row, with a stored prepare error in it.
@@ -468,7 +451,7 @@ const sqlMigrations: SQLSchemaMigration[] = [
                 -- transaction is complete. Each attempt moves it forward, so a transaction that stays
                 -- goes behind the others and does not use each step of the job.
                 next_recovery_at        INTEGER,
-                -- The first chunk of the tagged JSON text of the positional
+                -- The first chunk of the stringifyWithBytes text of the positional
                 -- TransactWriteOperationResultEncoded array. tc_result_chunks holds the later chunks.
                 -- Item images are omitted and stored in tc_results.
                 results_json            TEXT,
@@ -507,7 +490,7 @@ const sqlMigrations: SQLSchemaMigration[] = [
                 prepare_outcome         TEXT,
                 commit_outcome          TEXT,
                 cancel_outcome          TEXT,
-                -- The first chunk of the tagged JSON text of the results of a rejected prepare answer,
+                -- The first chunk of the stringifyWithBytes text of the results of a rejected prepare answer,
                 -- with item images stripped (imageBytes kept for capping). tc_answer_chunks holds the
                 -- later chunks.
                 answer_json             TEXT,
@@ -2521,7 +2504,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	/** The results of a cancelled transaction: the first chunk `first`, joined with the chunks of `tc_result_chunks` in order. */
 	private loadStoredResults(routingHash: RoutingHash, transactionId: string, first: string): TransactWriteOperationResultEncoded[] {
 		const chunks = this.loadResultChunks(routingHash, transactionId).map((chunk) => chunk.results_json);
-		return parseTagged<TransactWriteOperationResultEncoded[]>(first + chunks.join(""));
+		return parseWithBytes<TransactWriteOperationResultEncoded[]>(first + chunks.join(""));
 	}
 
 	/** The stored results of each rejected prepare answer, by the participant that gave it. */
@@ -2544,7 +2527,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 		}
 		const answers = new Map<number, ParticipantOperationResultEncoded[]>();
 		for (const [participantIdx, parts] of texts) {
-			answers.set(participantIdx, parseTagged<ParticipantOperationResultEncoded[]>(parts.join("")));
+			answers.set(participantIdx, parseWithBytes<ParticipantOperationResultEncoded[]>(parts.join("")));
 		}
 		return answers;
 	}

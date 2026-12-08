@@ -20,11 +20,12 @@
  * - A guard from `defineErrorGuard` holds for the codes of one union, and a switch on `_tag` then
  *   narrows `code` to the codes of that category.
  *
- * This module imports nothing, so any package can reuse it. A category whose fields depend on the
- * types of the library, such as `FokosConditionCheckError`, lives in `errors-operations.ts`.
+ * This module imports only `json-bytes.ts`, which uses no types of the library, so any package can
+ * reuse it. A category whose fields depend on the types of the library, such as
+ * `FokosConditionCheckError`, lives in `errors-operations.ts`.
  */
 
-import invariant from "./invariant.js";
+import { extractBytes, restoreBytes, setOwn } from "./json-bytes.js";
 
 export type FokosErrorOrigin = "caller" | "service" | "internal";
 
@@ -272,7 +273,7 @@ export abstract class FokosError<T extends string = string, C extends string = s
 	 */
 	static toWire(e: unknown): FokosErrorWire {
 		const bytes: NonNullable<FokosErrorWire["bytes"]> = [];
-		const wire = encodeBytes(plainWire(FokosError.wrap(e), 0), [], bytes) as FokosErrorWire;
+		const wire = extractBytes(plainWire(FokosError.wrap(e), 0), [], bytes) as FokosErrorWire;
 		return bytes.length === 0 ? wire : { ...wire, bytes };
 	}
 
@@ -394,61 +395,15 @@ function buildError(wire: FokosErrorWire): FokosError {
 	return err;
 }
 
-/**
- * A copy of `value` with `null` in place of each Uint8Array, and the path and the bytes of each one
- * in `out`. `Object.fromEntries` makes own properties, so a key `__proto__` stays data.
- */
-function encodeBytes(value: unknown, path: Array<string | number>, out: NonNullable<FokosErrorWire["bytes"]>): unknown {
-	if (value instanceof Uint8Array) {
-		out.push([path, value.toBase64({ alphabet: "base64url", omitPadding: true })]);
-		return null;
-	}
-	if (Array.isArray(value)) {
-		return value.map((item, i) => encodeBytes(item, [...path, i], out));
-	}
-	if (typeof value === "object" && value !== null) {
-		return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encodeBytes(item, [...path, key], out)]));
-	}
-	return value;
-}
-
-/** A copy of `wire` with each Uint8Array of `bytes` back at its path, and no `bytes`. */
+/** A copy of `wire` with each Uint8Array of `bytes` back at its path, and no `bytes`. The input can belong to the caller, so it is not changed. */
 function decodeBytes(wire: FokosErrorWire): FokosErrorWire {
 	if (wire.bytes === undefined) {
 		return wire;
 	}
 	const { bytes, ...rest } = wire;
 	const copy = structuredClone(rest);
-	for (const [path, data] of bytes) {
-		invariant(path.length > 0, "bytes path must not be empty");
-		let parent: unknown;
-		let node: unknown = copy;
-		for (const key of path) {
-			parent = node;
-			node = ownValue(node, key, path);
-		}
-		setOwn(parent as object, path.at(-1)!, Uint8Array.fromBase64(data, { alphabet: "base64url" }));
-	}
+	restoreBytes(copy, bytes);
 	return copy;
-}
-
-/**
- * The own property `key` of `node`. A path that does not end at an own property is a record that
- * `toWire` did not make, and a path through an inherited property would write outside the record.
- */
-function ownValue(node: unknown, key: string | number, path: Array<string | number>): unknown {
-	if (typeof node !== "object" || node === null || !Object.hasOwn(node, key)) {
-		throw new FokosInternalError(CORE_INTERNAL_CODES.invariant_failed, {
-			message: "an error record has a bytes path with no value",
-			attributes: { path },
-		});
-	}
-	return (node as Record<string | number, unknown>)[key];
-}
-
-/** Writes an own data property, as an assignment does. An assignment to `__proto__` would change the prototype instead. */
-function setOwn(target: object, key: string | number, value: unknown): void {
-	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
 /**
@@ -642,7 +597,7 @@ export const UNAVAILABLE_CODES = defineCodes(
 
 /**
  * The codes of the error system itself. `FokosError.wrap` raises `foreign_error`, and `invariant` raises
- * `invariant_failed`. They are here and not in `sharding/errors.ts`, because this module imports nothing.
+ * `invariant_failed`. They are here and not in `sharding/errors.ts`, because this module uses no types of the library.
  */
 export const CORE_INTERNAL_CODES = defineCodes("FokosInternalError", "internal", 500, {
 	invariant_failed: "85quf8",

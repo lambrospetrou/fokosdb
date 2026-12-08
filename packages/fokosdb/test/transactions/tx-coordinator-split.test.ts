@@ -61,7 +61,7 @@ function participantGroupsJson(db: FokosDB): string {
 function insertCommittedToken(db: FokosDB, instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState, token: string): void {
 	state.storage.sql.exec(
 		`INSERT INTO tc_state (routing_hash, transaction_id, idempotency_token, state, transaction_ts, created_at, completed_at, results_json, operations_hash, image_cap_bytes, participant_groups_json)
-		 VALUES (?, ?, ?, 'COMMITTED', 1, ?, ?, '[]', '0000000000000000', 0, ?)`,
+		 VALUES (?, ?, ?, 'COMMITTED', 1, ?, ?, '{"value":[]}', '0000000000000000', 0, ?)`,
 		fokosOf(instance).routingHashForKey(tokenKey(token).hashKey),
 		`tx-${crypto.randomUUID()}`,
 		token,
@@ -284,7 +284,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 		await runInDurableObject(coordinatorStub(root.doName), (instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) => {
 			state.storage.sql.exec(
 				`INSERT INTO tc_state (routing_hash, transaction_id, idempotency_token, state, transaction_ts, created_at, next_recovery_at, results_json, operations_hash, image_cap_bytes, participant_groups_json)
-				 VALUES (?, ?, ?, 'CANCELLING', 1, ?, ?, '[]', '0000000000000000', 0, ?)`,
+				 VALUES (?, ?, ?, 'CANCELLING', 1, ?, ?, '{"value":[]}', '0000000000000000', 0, ?)`,
 				fokosOf(instance).routingHashForKey(tokenKey(token).hashKey),
 				transactionId,
 				token,

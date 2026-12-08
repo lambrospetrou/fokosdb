@@ -32,6 +32,7 @@ import { IDEMPOTENCY_WINDOW_MS, MAX_CONDITION_CHECK_IMAGE_BYTES_PER_TX } from ".
 import { DEFAULT_COORDINATOR_CONFIG } from "./host-config.js";
 import { hashTransactionOperations } from "../shared/transaction-idempotency.js";
 import invariant from "../shared/invariant.js";
+import { stringifyWithBytes } from "../shared/json-bytes.js";
 import type {
 	InitiateWriteRequest,
 	InitiateWriteResponseEncoded,
@@ -179,7 +180,7 @@ function seed(
 		now,
 		now,
 		now + DEFAULT_COORDINATOR_CONFIG.staleTransactionMs,
-		results === undefined ? null : JSON.stringify(results),
+		results === undefined ? null : stringifyWithBytes(results),
 		// loadFinalResponse never reads the fingerprint; any non-null value satisfies the column.
 		"0000000000000000",
 		MAX_CONDITION_CHECK_IMAGE_BYTES_PER_TX,
@@ -254,7 +255,7 @@ function insertState(
 		options.createdAt,
 		options.completedAt ?? null,
 		options.completedAt == null ? options.createdAt + DEFAULT_COORDINATOR_CONFIG.staleTransactionMs : null,
-		options.results === undefined ? null : JSON.stringify(options.results),
+		options.results === undefined ? null : stringifyWithBytes(options.results),
 		options.operationsHash ?? "0000000000000000",
 		MAX_CONDITION_CHECK_IMAGE_BYTES_PER_TX,
 		TEST_PARTICIPANT_GROUPS_JSON,
@@ -279,7 +280,7 @@ function insertParticipant(
 		outcome.commit ?? null,
 		outcome.cancel ?? null,
 		// The stored answer is the results array of a rejected answer.
-		outcome.answer?.outcome === "rejected" ? JSON.stringify(outcome.answer.results) : null,
+		outcome.answer?.outcome === "rejected" ? stringifyWithBytes(outcome.answer.results) : null,
 		outcome.error === undefined ? null : JSON.stringify(outcome.error),
 	);
 }
@@ -1400,7 +1401,7 @@ describe("FokosDBTransactionCoordinatorDO - bounded transaction storage", () => 
 				TX_ID,
 				participantPartitionId(tc, 1),
 				// A participant answers for every operation it owns, not only the ones it rejected.
-				JSON.stringify([
+				stringifyWithBytes([
 					{
 						opIndex: 0,
 						outcome: "rejected",
@@ -1451,7 +1452,7 @@ describe("FokosDBTransactionCoordinatorDO - bounded transaction storage", () => 
 				P(tc),
 				TX_ID,
 				participantPartitionId(tc, 1),
-				JSON.stringify([{ opIndex: 1, outcome: "rejected", reason: { code: "condition_failed", hashKey: "hk2" } }]),
+				stringifyWithBytes([{ opIndex: 1, outcome: "rejected", reason: { code: "condition_failed", hashKey: "hk2" } }]),
 			);
 
 			tc.cancelTransactionInStore(P(tc), TX_ID, TOKEN);
@@ -2655,8 +2656,16 @@ describe("FokosDBTransactionCoordinatorDO - results and answers in more than one
 			tc.cancelTransactionInStore(P(tc), TX_ID, TOKEN);
 			expect(countRows(state, "tc_result_chunks")).toBeGreaterThan(0);
 			expect(maxChunkBytes(state)).toBeLessThanOrEqual(CHUNK_BYTES);
-			// The keys are base64url text, not arrays of numbers.
-			expect(state.storage.sql.exec<{ results_json: string }>(`SELECT results_json FROM tc_state`).one().results_json).toContain('"$b64"');
+			// The keys are base64url text in the bytes list, not arrays of numbers. The list is at the end of
+			// the text, so the check reads all chunks.
+			const resultsText = [
+				state.storage.sql.exec<{ results_json: string }>(`SELECT results_json FROM tc_state`).one().results_json,
+				...state.storage.sql
+					.exec<{ results_json: string }>(`SELECT results_json FROM tc_result_chunks ORDER BY chunk_index`)
+					.toArray()
+					.map((r) => r.results_json),
+			].join("");
+			expect(resultsText).toContain('"bytes":[[');
 
 			expectEveryKey(tc.loadFinalResponse(P(tc), TX_ID, TOKEN));
 		});

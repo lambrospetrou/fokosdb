@@ -4,7 +4,17 @@ import { defineConfig } from "oxlint";
  * The `shared/` modules that the sharding library can import. Keep this list equal to
  * `SHARDING_ALLOWED_SHARED` in `tsdown.config.ts`.
  */
-const SHARDING_ALLOWED_SHARED = ["errors", "invariant", "tsutils", "cache-lru", "sql-cursor", "cf-utils", "bloom-filter", "platform"];
+const SHARDING_ALLOWED_SHARED = [
+	"errors",
+	"json-bytes",
+	"invariant",
+	"tsutils",
+	"cache-lru",
+	"sql-cursor",
+	"cf-utils",
+	"bloom-filter",
+	"platform",
+];
 
 export default defineConfig({
 	ignorePatterns: ["dist/**", "node_modules/**"],

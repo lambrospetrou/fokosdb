@@ -44,6 +44,7 @@ const SHARDING_CLIENT_FORBIDDEN_SRC = [
  */
 const SHARDING_ALLOWED_SHARED = [
 	"src/shared/errors.ts",
+	"src/shared/json-bytes.ts",
 	"src/shared/invariant.ts",
 	"src/shared/tsutils.ts",
 	"src/shared/cache-lru.ts",
