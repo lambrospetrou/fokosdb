@@ -142,8 +142,22 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
 23. **GSI reads, GSI writes, and Materialization DOs omit the topology cache** (`client/db.ts`, `server/materialization/gsi-writer.ts`, `server/materialization/do-materialization.ts`).
     GSI partitions send split and promotion events to `FokosDBAutoAdminDO`, which builds GSI topology bodies, yet `FokosDB.#gsiClient` and `GsiWriter.#client` configure no `topologyCache` and always enter at a GSI root. Conversely, `FokosDBMaterializationDO` configures no `adminOutbox` and no `topologyCache`, while `db.destroy()` still calls `resetShardGroup` on materialization admin objects.
 
-24. **RPC and HTTP surfaces without `FokosRouteContext` for protocol versioning** (`server/do-transaction-coordinator.ts`, `sharding/repartition-types.ts`, `server/materialization/do-materialization.ts`, `sharding/topology-keeper.ts`).
-    `recoverTransactionForParticipant`, eight `FokosShardingRpc` methods (`fokosStartImport`, `fokosMigrationPull`, `fokosMigrationAck`, `fokosExecuteLocal`, `fokosRequestPromotion`, `fokosPromotions`, `fokosDestroy`, and `fokosStatus`/`fokosPrepareDestroy` when `rootContext` is absent), `fokosGsiTargetIds`, `FokosDBAutoAdminDO` methods, and `FokosDBTopologyCache.fetch` do not carry `FokosRouteContext`.
+24. (FUTURE-TODO) **RPC and HTTP surfaces without `FokosRouteContext` for protocol versioning** (`server/do-transaction-coordinator.ts`, `sharding/repartition-types.ts`, `server/materialization/do-materialization.ts`, `sharding/topology-keeper.ts`).
+    `recoverTransactionForParticipant`, eight actions of `fokosRpc` (`startImport`, `migrationPull`, `migrationAck`, `executeLocal`, `requestPromotion`, `promotions`, `destroy`, and `status`/`prepareDestroy` when `rootContext` is absent), `fokosGsiTargetIds`, `FokosDBAutoAdminDO` methods, and `FokosDBTopologyCache.fetch` do not carry `FokosRouteContext`.
+
+    A route context does not give a protocol version. No receiver reads its `schema` field. `#ensureIdentity` checks only the jurisdiction, the identity, and the topology, and `policyVersion` orders the changes of `rangeConfig` and `policy`. Thus a route context on these calls adds 390 to 590 bytes and no version check.
+    Each call has its own checks now:
+    - `init` carries the full route context of the target.
+    - `startImport`, `migrationPull`, `migrationAck`, and `executeLocal` carry a `repartitionId` and a partition ref, and the receiver finds both in its storage.
+    - `requestPromotion` compares its `target` ref with the stored identity.
+    - `status` and `prepareDestroy` carry `rootContext` for a root only, so a child call never creates an empty partition.
+    - `promotions` and `fokosGsiTargetIds` only read, and a partition with no identity gives an empty answer.
+    - `destroy` has no check. `FokosDB.destroy()` gets each stub from `node.ctx.doName`, so the object always has that name.
+    - `recoverTransactionForParticipant` routes with the stored route context of the coordinator, because the lock stores only the name of the coordinator and the token.
+    - `registerRepartition` rejects an event without `schema: 1`, the topology body has its own `schema`, and the topology path starts with `/internal/v1/`.
+    - `fokosRpc` rejects an unknown action with `sharding_operation_invalid`.
+
+    The future work is a wire protocol version check on all RPCs, not only on these calls. Each request carries a protocol version, from the `schema` of the route context or from a new field. Each receiver checks it and rejects an unknown version with a typed error that the caller can retry, so two versions of the code can run during a gradual deploy.
 
 25. (DONE) **Exact workerd error string match in `classifyBatchFailure`** (`shared/batch-failure.ts`).
     `isRpcTooLarge` matches the English prefix `"Serialized RPC arguments or return values are limited to "`. The prefix stops before the limit value (for example `32MiB`), so a change of the limit in `workerd` does not break the match. A wording change in `workerd` still turns oversized batch writes into `"unknown"` instead of `"rejected"`.
