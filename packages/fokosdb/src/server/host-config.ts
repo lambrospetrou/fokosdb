@@ -126,6 +126,13 @@ export type MaterializationDOConfig = Readonly<{
 	/** The cleanup of the finished change positions and of the tombstones that no target needs. */
 	cleanup: Readonly<MaterializationCleanupConfig>;
 	/**
+	 * The age of a topology cache entry that starts a refresh, in milliseconds. It applies when the
+	 * table has a `topologyEntrypoint`.
+	 */
+	topologyRefreshMs: number;
+	/** The time after which a topology refresh that did not end can start again, in milliseconds. */
+	topologyRefreshTimeoutMs: number;
+	/**
 	 * The base seed of the routingHashes of the deployment: `FokosDBOptions.routingHashBaseSeed`. Every
 	 * client and every Durable Object class of the deployment must give the same value, or none. It
 	 * must never change, because every stored routingHash depends on it. Default: none.
@@ -138,6 +145,8 @@ export type MaterializationDOConfigOverrides = {
 	promotionIndexFraction?: number;
 	targetRunner?: Partial<TargetRunnerConfig>;
 	cleanup?: Partial<MaterializationCleanupConfig>;
+	topologyRefreshMs?: number;
+	topologyRefreshTimeoutMs?: number;
 	routingHashBaseSeed?: string;
 };
 
@@ -265,6 +274,8 @@ export const DEFAULT_MATERIALIZATION_CONFIG: MaterializationDOConfig = deepFreez
 	// A step deletes a bounded number of rows, because one large delete holds each request of the
 	// partition until its write is durable.
 	cleanup: { deleteRows: 500, scanRows: 1_000 },
+	topologyRefreshMs: 10_000,
+	topologyRefreshTimeoutMs: 30_000,
 	routingHashBaseSeed: undefined,
 });
 
@@ -323,6 +334,8 @@ export function resolveMaterializationConfig(overrides: MaterializationDOConfigO
 		c.promotionIndexFraction > 0 && c.promotionIndexFraction <= 1,
 		() => `promotionIndexFraction must be in (0, 1], got ${c.promotionIndexFraction}`,
 	);
+	checkInteger(c, "topologyRefreshMs", 0);
+	checkInteger(c, "topologyRefreshTimeoutMs", 1);
 	checkRoutingHashBaseSeed(c.routingHashBaseSeed);
 	validateTargetRunnerConfig(c.targetRunner);
 	validateMaterializationCleanupConfig(c.cleanup);

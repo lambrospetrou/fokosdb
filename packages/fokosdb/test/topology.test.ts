@@ -185,6 +185,25 @@ describe("FokosDB — encoded topology", () => {
 		);
 	});
 
+	it("reports a materialization split to the admin of the materialization shard group", async () => {
+		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
+		const matShardGroup = `fokos.m.${tableName}.${namespaceFingerprint(env.PARTITION_DO, undefined)}`;
+		const db = new FokosDB(
+			options(tableName, {
+				namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
+				captureChanges: true,
+			}),
+		);
+		// The materialization keeps the full image of each item, so these items split its root.
+		for (let i = 0; i < 10; i++) {
+			await untilAvailable(() => db.putItem({ hashKey: `item-${i}`, sortKey: "s", data: { status: `s${i}`, at: "t", pad: ITEM_DATA } }));
+		}
+		await vi.waitFor(
+			async () => expect(await servedBitCount(matShardGroup, env.GSI_MATERIALIZATION_DO)).toBeGreaterThanOrEqual(1 + 2),
+			WAIT,
+		);
+	});
+
 	it("with useTopologyCache false, a request enters at the root", async () => {
 		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
 		const shardGroup = `fokos.p.${tableName}`;

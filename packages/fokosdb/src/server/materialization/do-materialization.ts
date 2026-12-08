@@ -17,7 +17,9 @@ import { identityDepth } from "../../sharding/partition-id.js";
 import { materializationStubByName, partitionStubByName } from "../../shared/do-stubs.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../../shared/namespaces.js";
 import { hostNamespaceResolver } from "../host-namespaces.js";
-import { topologyCacheFor } from "../../shared/topology-hooks.js";
+import { topologyCacheFor, type TopologyRefreshSettings } from "../../shared/topology-hooks.js";
+import { adminOutboxFor } from "../admin-outbox.js";
+import { TopologyCacheMemo } from "../topology-cache-memo.js";
 import { resolveLimits } from "../../shared/transaction-limits.js";
 import { GsiWriter } from "./gsi-writer.js";
 import { checkGsiPlans, desiredGsiEntry, type GsiPlans } from "./gsi-target.js";
@@ -185,7 +187,8 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 			routingHashSeedResolver: this.#seedResolver,
 			platform: this.#platform,
 			// The GSI partitions report their splits to the admin of the GSI shard group.
-			topologyCache: (table) => topologyCacheFor(table, "nsFp", (promise) => ctx.waitUntil(promise), this.#platform),
+			topologyCache: (table) =>
+				topologyCacheFor(table, "nsFp", (promise) => ctx.waitUntil(promise), this.#platform, this.#topologyRefresh()),
 		});
 		this.#runner = new TargetRunner({
 			store: this.#store,
@@ -221,6 +224,7 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 			logParams: () => this.logParams(),
 			platform: this.#platform,
 		});
+		const topologyCache = new TopologyCacheMemo((promise) => ctx.waitUntil(promise), "nsMatFp", this.#platform);
 		// The runtime runs the sharding migrations in its own blockConcurrencyWhile, before the host's.
 		this.fokos = new FokosShardingRuntime<FokosDBPolicy, MaterializationOps>({
 			ctx,
@@ -231,6 +235,9 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 			config: () => this.fokosRuntimeConfig(),
 			hostInitError: () => this.#initError,
 			platform: this.#platform,
+			// The table options select both. The runtime asks only after this partition has its identity.
+			adminOutbox: () => adminOutboxFor(this.fokos.routeContext(), "nsMatFp", this.#namespaces),
+			topologyCache: () => topologyCache.get(this.fokos.routeContext(), this.#topologyRefresh()),
 		});
 		void ctx.blockConcurrencyWhile(async () => {
 			try {
@@ -599,6 +606,12 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 			this.#initError = error;
 			throw error;
 		}
+	}
+
+	/** The refresh settings of the topology caches of this object: its own and those of the GSI tables. */
+	#topologyRefresh(): TopologyRefreshSettings {
+		const config = this.config();
+		return { refreshMs: config.topologyRefreshMs, refreshTimeoutMs: config.topologyRefreshTimeoutMs };
 	}
 
 	private logParams(): Record<string, unknown> {
