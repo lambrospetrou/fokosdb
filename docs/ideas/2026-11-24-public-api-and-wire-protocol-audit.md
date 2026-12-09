@@ -70,8 +70,13 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
    `docs/agent-plans/2026-11-26-read-result-shape.md` gives every read the same item shape and removes `"found"`. `"applied"` was only a wrong word in the doc comment of `BatchWriteItemResult`, and the comment now says `ok`.
    The other names stay. `"passed"` is in the error of a cancelled transaction, where nothing was written, so `"ok"` would be misleading. DynamoDB also gives `Code: "None"` there. `unprocessedKeys` and `unprocessedItems` follow DynamoDB `BatchGetItem` and `BatchWriteItem`: a read sends keys again, and a write sends items again. `results[i]` of a write is the result of an operation, not an item.
 
-9. **Split pagination rules between `queryItems` and `scanItems`, and single-version cursors** (`shared/query/cursor.ts`, `shared/query/scan-cursor.ts`).
+9. (DONE) **Split pagination rules between `queryItems` and `scanItems`, and single-version cursors** (`shared/query/cursor.ts`, `shared/query/scan-cursor.ts`).
    `queryItems` takes only `cursor` and fingerprints `filter` and `projection`, so neither can change between pages. `scanItems` takes `exclusiveStartKey` or `cursor` (with no `lastEvaluatedKey`) and fingerprints only `shardGroup` and `segment`, so `filter` and `projection` can change between pages. Both decoders accept only version `1`, so a format bump breaks in-flight pagination during a gradual deploy.
+
+   **Resolution:**
+   - The fingerprint of the `queryItems` cursor covers only the queries now, as the `scanItems` cursor covers only the shard group and the segment. Each cursor holds a position. A filter never changes which rows are candidates, and a rejected row still moves the position, so a position is valid with each filter and projection. Thus `filter` and `projection` can change between pages of both calls.
+   - The ways to start a page stay different. A query starts after a key with its sort-key condition (`gt`, or `range` with an exclusive bound), and one start key cannot name one of its sub-queries. A scan has no sort-key condition, so it takes `exclusiveStartKey`. A scan gives no `lastEvaluatedKey`, because a page can stop at a hash partition boundary, which no key has. `docs/agent-plans/2026-11-20-scan-items.md` gives the reasons.
+   - (FUTURE-TODO) The single cursor version. The first change of a cursor format must first deploy a decoder that accepts the old and the new version, and only then an encoder that writes the new version. This is future work, as the version check of item 24 is.
 
 10. (DONE) **`FokosDBAPI` omits `scanItems` and `gsi`** (`shared/transaction-api-types.ts`).
     `FokosDBAPI` includes put, get, delete, query, transaction, and batch interfaces, and omits `scanItems` and `gsi(indexName)`.

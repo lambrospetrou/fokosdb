@@ -11,23 +11,12 @@ const queries = () => [
 ];
 
 describe("computeCursorFingerprint", () => {
-	it("produces equal fingerprints for equal queries and equal identities", () => {
-		expect(computeCursorFingerprint(queries(), "f", "p")).toBe(computeCursorFingerprint(queries(), "f", "p"));
+	it("produces equal fingerprints for equal queries", () => {
 		expect(computeCursorFingerprint(queries())).toBe(computeCursorFingerprint(queries()));
 	});
 
-	it("differs when the projection identity differs", () => {
-		expect(computeCursorFingerprint(queries(), null, "p1")).not.toBe(computeCursorFingerprint(queries(), null, "p2"));
-	});
-
-	it("differs between an absent filter and an absent projection identity", () => {
-		expect(computeCursorFingerprint(queries(), "x", null)).not.toBe(computeCursorFingerprint(queries(), null, "x"));
-	});
-
-	it("both null identities keep the legacy fingerprint bytes", () => {
-		const legacy = computeCursorFingerprint(queries());
-		expect(computeCursorFingerprint(queries(), null, null)).toBe(legacy);
-		expect(computeCursorFingerprint(queries(), "f", null)).not.toBe(legacy);
-		expect(computeCursorFingerprint(queries(), null, "p")).not.toBe(legacy);
+	it("differs when the direction of a query differs", () => {
+		const desc = queries().map((q) => ({ ...q, direction: "desc" as const }));
+		expect(computeCursorFingerprint(desc)).not.toBe(computeCursorFingerprint(queries()));
 	});
 });

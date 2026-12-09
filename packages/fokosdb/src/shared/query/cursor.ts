@@ -93,17 +93,11 @@ export function decodeCursor(s: string): DecodedCursor {
 /**
  * Fingerprint over the request's identity-determining fields ONLY — the ordered sub-query list
  * (each hashKey + its normalized interval bounds/inclusivity + direction, with empty intervals
- * marked), then the filter and projection identities of the compiled plan. Deliberately excludes
- * limit, maxResponseBytes, select, and cursor, which may change between pages.
- *
- * After the query list, each identity appends one byte 0 when absent, or one byte 1, a u32le byte
- * length, and its UTF-8 bytes when present: filter first, then projection. Both absent appends
- * nothing, so a request without a plan keeps the bytes a two-argument call produced.
+ * marked). Deliberately excludes limit, maxResponseBytes, select, filter, projection, and cursor,
+ * which may change between pages: the cursor holds a position, and a position is valid with each of them.
  */
 export function computeCursorFingerprint(
 	queries: Array<{ hashKey: KeyBytes; interval: SkInterval | null; direction: "asc" | "desc" }>,
-	filterIdentity: string | null = null,
-	projectionIdentity: string | null = null,
 ): bigint {
 	const sizeOfBound = (b: { value: KeyBytes } | undefined) => (b ? 1 + 4 + b.value.byteLength : 0);
 	const sizeOfInterval = (q: (typeof queries)[number]) => {
@@ -113,17 +107,9 @@ export function computeCursorFingerprint(
 		return 1 + sizeOfBound(q.interval.lower) + 1 + sizeOfBound(q.interval.upper) + 1;
 	};
 
-	const identities =
-		filterIdentity === null && projectionIdentity === null
-			? []
-			: [filterIdentity, projectionIdentity].map((id) => (id === null ? null : encoder.encode(id)));
-
 	let total = 4;
 	for (const q of queries) {
 		total += 4 + q.hashKey.byteLength + sizeOfInterval(q);
-	}
-	for (const id of identities) {
-		total += id === null ? 1 : 1 + 4 + id.byteLength;
 	}
 
 	const buf = new Uint8Array(total);
@@ -165,13 +151,6 @@ export function computeCursorFingerprint(
 			writeBytes(up.value);
 		}
 		writeU8(q.direction === "asc" ? 0 : 1);
-	}
-	for (const id of identities) {
-		writeU8(id ? 1 : 0);
-		if (id) {
-			writeU32le(id.byteLength);
-			writeBytes(id);
-		}
 	}
 	return hash64(buf);
 }

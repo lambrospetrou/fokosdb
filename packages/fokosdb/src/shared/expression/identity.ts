@@ -4,14 +4,7 @@ import { ExpressionError } from "./errors.js";
 import { EXPRESSION_LIMITS } from "./limits.js";
 import { validateScalarLiteral } from "./literal.js";
 import { validateReadJsonPath, validateWriteJsonPath } from "./path.js";
-import type {
-	ConditionExpression,
-	ExpressionReference,
-	ExpressionValue,
-	ProjectionExpression,
-	UpdateAction,
-	UpdateTarget,
-} from "./types.js";
+import type { ConditionExpression, ExpressionReference, ExpressionValue, UpdateAction, UpdateTarget } from "./types.js";
 import { isArray } from "../tsutils.js";
 import { utf8WithinLimit } from "./utf8.js";
 
@@ -87,23 +80,6 @@ class IdentityWriter {
 			}
 		}
 		this.#out += "]}";
-	}
-
-	writeProjection(projection: readonly ProjectionExpression[]): void {
-		this.#out += "[";
-		for (let i = 0; i < projection.length; i++) {
-			const entry = projection[i];
-			if (i > 0) {
-				this.#out += ",";
-			}
-			this.#out += '{"expr":';
-			this.writeValue(entry.expr);
-			if (entry.as !== undefined) {
-				this.#out += `,"as":${JSON.stringify(entry.as)}`;
-			}
-			this.#out += "}";
-		}
-		this.#out += "]";
 	}
 
 	#writeTarget(target: UpdateTarget, allowAppend: boolean): void {
@@ -189,17 +165,10 @@ export function canonicalValueIdentity(value: ExpressionValue): string {
 	return writer.finish();
 }
 
-/** Returns canonical identity text for condition idempotency and cursor fingerprints. */
+/** Returns canonical identity text for condition idempotency. */
 export function canonicalConditionIdentity(condition: ConditionExpression): string {
 	const writer = new IdentityWriter();
 	writer.writeCondition(condition);
-	return writer.finish();
-}
-
-/** Returns canonical identity text for an ordered projection list. */
-export function canonicalProjectionIdentity(projection: readonly ProjectionExpression[]): string {
-	const writer = new IdentityWriter();
-	writer.writeProjection(projection);
 	return writer.finish();
 }
 

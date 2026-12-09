@@ -92,6 +92,7 @@ types, the statement shape, the binding layout, and the projected result types.
     a rejected candidate advances the cursor and consumes both evaluated budgets, and consumes zero response
     bytes.
 11. The cursor fingerprint must cover the filter identity and the projection identity.
+    Changed by item 9 of `docs/ideas/2026-11-24-public-api-and-wire-protocol-audit.md`: the fingerprint covers neither.
 12. A cursor from a request without a filter and without a projection must stay valid across this change.
 13. The `transactGetItems` conflict detection must keep `version` and `deleteRevision` for a projected item.
 14. Split forwarding, promotion, range-tree routing, and the migration fallback must carry the plans unchanged.

@@ -165,7 +165,7 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 				).rejects.toThrow(fokosErrorWith("query_projection_with_count"));
 			});
 
-			it("rejects a cursor resumed with another projection or none", async () => {
+			it("resumes a cursor with another projection or none, with no gap or duplicate", async () => {
 				const db = makeDB();
 				for (const sk of ["a1", "a2", "a3", "a4"]) {
 					await db.putItem({ hashKey: "alice", sortKey: sk, data: "x" });
@@ -180,25 +180,15 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 				]);
 				expect(first.cursor).toBeDefined();
 
-				await expect(db.queryItems({ queries: [{ hashKey: "alice" }], projection: projectionB, cursor: first.cursor })).rejects.toThrow(
-					fokosErrorWith("cursor_fingerprint_mismatch"),
-				);
-				await expect(db.queryItems({ queries: [{ hashKey: "alice" }], cursor: first.cursor })).rejects.toThrow(
-					fokosErrorWith("cursor_fingerprint_mismatch"),
-				);
+				// The cursor holds a position, so the next page can have another projection.
+				const second = await db.queryItems({ queries: [{ hashKey: "alice" }], projection: projectionB, limit: 1, cursor: first.cursor });
+				expect(second.items).toEqual([{ kind: "projected", data: { sk: "a3" } }]);
+				expect(second.cursor).toBeDefined();
 
-				// The same projection resumes without a gap or a duplicate.
-				const got: unknown[] = first.items.map((item) => item.data.id);
-				let cursor = first.cursor;
-				for (;;) {
-					const res = await db.queryItems({ queries: [{ hashKey: "alice" }], projection: projectionA, cursor });
-					got.push(...res.items.map((item) => item.data.id));
-					if (res.cursor === undefined) {
-						break;
-					}
-					cursor = res.cursor;
-				}
-				expect(got).toEqual(["a1", "a2", "a3", "a4"]);
+				// The next page can also have no projection.
+				const third = await db.queryItems({ queries: [{ hashKey: "alice" }], cursor: second.cursor });
+				expect(sksOf(third)).toEqual(["a4"]);
+				expect(third.cursor).toBeUndefined();
 			});
 
 			it("paginates projected rows across sub-queries without gaps or duplicates", async () => {
@@ -581,41 +571,28 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 				expect(res.count).toBeLessThan(res.scannedCount);
 			});
 
-			it("rejects a filtered cursor resumed with another filter or none", async () => {
+			it("resumes a filtered cursor with another filter or none, with no gap or duplicate", async () => {
 				const db = makeDB();
 				for (const sk of ["a1", "a2", "a3", "a4"]) {
 					await db.putItem({ hashKey: "alice", sortKey: sk, data: "x" });
 				}
 				const filterA: ConditionExpression = { op: "gte", args: [{ ref: "sortKey" }, { val: "a2" }] };
-				const filterB: ConditionExpression = { op: "gte", args: [{ ref: "sortKey" }, { val: "a1" }] };
+				const filterB: ConditionExpression = { op: "ne", args: [{ ref: "sortKey" }, { val: "a3" }] };
 
 				// limit 2 evaluates two candidates: a1 is rejected and a2 is matched, so one item returns.
 				const first = await db.queryItems({ queries: [{ hashKey: "alice" }], filter: filterA, limit: 2 });
 				expect(sksOf(first)).toEqual(["a2"]);
 				expect(first.cursor).toBeDefined();
 
-				await expect(db.queryItems({ queries: [{ hashKey: "alice" }], filter: filterB, cursor: first.cursor })).rejects.toThrow(
-					fokosErrorWith("cursor_fingerprint_mismatch"),
-				);
-				await expect(db.queryItems({ queries: [{ hashKey: "alice" }], cursor: first.cursor })).rejects.toThrow(
-					fokosErrorWith("cursor_fingerprint_mismatch"),
-				);
+				// The cursor holds a position, so the next page can have another filter. a3 is rejected and a4 is matched.
+				const second = await db.queryItems({ queries: [{ hashKey: "alice" }], filter: filterB, limit: 2, cursor: first.cursor });
+				expect(sksOf(second)).toEqual(["a4"]);
+				expect(second.scannedCount).toBe(2);
 
-				// The same filter resumes without a gap or a duplicate.
-				const got: Array<string | Uint8Array | undefined> = sksOf(first);
-				let cursor = first.cursor;
-				let pages = 1;
-				for (;;) {
-					const res = await db.queryItems({ queries: [{ hashKey: "alice" }], filter: filterA, cursor });
-					got.push(...sksOf(res));
-					pages++;
-					if (res.cursor === undefined) {
-						break;
-					}
-					cursor = res.cursor;
-					expect(pages).toBeLessThan(50);
-				}
-				expect(got).toEqual(["a2", "a3", "a4"]);
+				// The next page can also have no filter. It starts after a2, so it returns a3 and a4.
+				const third = await db.queryItems({ queries: [{ hashKey: "alice" }], cursor: first.cursor });
+				expect(sksOf(third)).toEqual(["a3", "a4"]);
+				expect(third.cursor).toBeUndefined();
 			});
 
 			it("a filter and a projection compose in one request", async () => {

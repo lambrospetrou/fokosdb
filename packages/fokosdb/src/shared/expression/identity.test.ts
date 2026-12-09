@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { ConditionExpression, ExpressionValue, ProjectionExpression, UpdateAction } from "./types.js";
+import type { ConditionExpression, ExpressionValue, UpdateAction } from "./types.js";
 import { EXPRESSION_LIMITS } from "./limits.js";
-import { canonicalConditionIdentity, canonicalProjectionIdentity, canonicalUpdateIdentity, canonicalValueIdentity } from "./identity.js";
+import { canonicalConditionIdentity, canonicalUpdateIdentity, canonicalValueIdentity } from "./identity.js";
 
 const versionEqualsOne: ConditionExpression = { op: "eq", args: [{ ref: "version" }, { val: 1 }] };
 
@@ -50,14 +50,6 @@ describe("canonical expression identity", () => {
 
 	it("distinguishes a complete data reference from a root JSON path", () => {
 		expect(canonicalValueIdentity({ ref: "data" })).not.toBe(canonicalValueIdentity({ ref: "data", path: "$" }));
-	});
-
-	it("generates stable projection identity with fixed field order", () => {
-		const projection: readonly ProjectionExpression[] = [
-			{ as: "id", expr: { ref: "hashKey" } },
-			{ expr: { ref: "data", path: "$.email" } },
-		];
-		expect(canonicalProjectionIdentity(projection)).toBe('[{"expr":{"ref":"hashKey"},"as":"id"},{"expr":{"ref":"data","path":"$.email"}}]');
 	});
 
 	it.each([

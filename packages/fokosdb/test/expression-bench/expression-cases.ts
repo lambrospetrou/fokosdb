@@ -13,7 +13,7 @@ import {
 	compileQueryExpression,
 	compileUpdateExpression,
 } from "../../src/shared/expression/compiler.js";
-import { canonicalConditionIdentity, canonicalProjectionIdentity, canonicalUpdateIdentity } from "../../src/shared/expression/identity.js";
+import { canonicalConditionIdentity, canonicalUpdateIdentity } from "../../src/shared/expression/identity.js";
 import { composeConditionStatement, composeProjectionStatement, composeQueryStatement } from "../../src/shared/expression/plan.js";
 import {
 	validateConditionExpression,
@@ -211,6 +211,7 @@ export function validateCase(c: ExpressionCase): unknown {
 	}
 }
 
+/** The idempotency identity of a condition or an update. A projection and a query have none. */
 export function identityCase(c: ExpressionCase): unknown {
 	switch (c.kind) {
 		case "condition":
@@ -218,12 +219,8 @@ export function identityCase(c: ExpressionCase): unknown {
 		case "update":
 			return canonicalUpdateIdentity(c.tree);
 		case "projection":
-			return canonicalProjectionIdentity(c.tree);
 		case "query":
-			return [
-				c.tree.filter && canonicalConditionIdentity(c.tree.filter),
-				c.tree.projection && canonicalProjectionIdentity(c.tree.projection),
-			];
+			return null;
 	}
 }
 

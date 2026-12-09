@@ -319,6 +319,10 @@ export type QueryItemsOptions = {
 	limit?: number;
 	/** Materialized item bytes per page. Defaults to DEFAULT_RESPONSE_BYTES_PER_PAGE, clamped to MAX_RESPONSE_BYTES_PER_PAGE. */
 	maxResponseBytes?: number;
+	/**
+	 * The `cursor` of the previous page, sent back unchanged with the same `queries`. `limit`,
+	 * `maxResponseBytes`, `select`, `filter`, and `projection` can change between pages.
+	 */
 	cursor?: string;
 	/** Defaults to "projection". "count" returns `items: []` and the matched count of one page. */
 	select?: QuerySelect;

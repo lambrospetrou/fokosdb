@@ -179,7 +179,6 @@ import {
 	MAX_RESPONSE_BYTES_PER_PAGE,
 	QueryPageBudget,
 } from "../shared/query/page-budget.js";
-import { canonicalConditionIdentity, canonicalProjectionIdentity } from "../shared/expression/identity.js";
 import { validateConditionExpression, validateProjectionExpression, validateUpdateExpression } from "../shared/expression/semantic.js";
 import type { ConditionExpression, ProjectionExpression } from "../shared/expression/types.js";
 import { projectedItemFromWireRow, type ProjectedWireRow } from "../shared/expression/projection.js";
@@ -1504,7 +1503,7 @@ export class FokosDB implements FokosDBAPI {
 		if (opts.queries.length === 0) {
 			throw new FokosValidationError(VALIDATION_CODES.query_queries_empty, { message: "queries must not be empty" });
 		}
-		const { select, expressions, filterIdentity, projectionIdentity, projectionNames, budget } = parseOptionsAndPrepareBudget(opts);
+		const { select, expressions, projectionNames, budget } = parseOptionsAndPrepareBudget(opts);
 
 		const normalizedQueries = opts.queries.map((q) => {
 			const direction = (q.scanIndexForward ?? true) ? ("asc" as const) : ("desc" as const);
@@ -1518,7 +1517,7 @@ export class FokosDB implements FokosDBAPI {
 				direction,
 			};
 		});
-		const fingerprint = computeCursorFingerprint(normalizedQueries, filterIdentity, projectionIdentity);
+		const fingerprint = computeCursorFingerprint(normalizedQueries);
 
 		let startQueryIdx = 0;
 		let startInner: DecodedCursor["inner"] = null;
@@ -1537,7 +1536,7 @@ export class FokosDB implements FokosDBAPI {
 			}
 			if (decoded.fingerprint !== fingerprint) {
 				throw new FokosValidationError(VALIDATION_CODES.cursor_fingerprint_mismatch, {
-					message: "cursor fingerprint mismatch — re-send the same request",
+					message: "cursor fingerprint mismatch — send the cursor with the same queries",
 				});
 			}
 			startQueryIdx = decoded.queryIdx;
@@ -2033,7 +2032,7 @@ function gsiKeys(physicalSk: KeyBytes): { sortKey?: SortKey; baseHashKey: HashKe
 
 /**
  * The checks of the page options that `queryItems` and `scanItems` share, the plan that the partition
- * compiles, the identities of the plan for the `queryItems` cursor, and the budget of the page.
+ * compiles, and the budget of the page.
  */
 function parseOptionsAndPrepareBudget(opts: Pick<QueryItemsOptions, "limit" | "maxResponseBytes" | "select" | "filter" | "projection">) {
 	if (opts.limit !== undefined && (!Number.isSafeInteger(opts.limit) || opts.limit <= 0)) {
@@ -2062,18 +2061,14 @@ function parseOptionsAndPrepareBudget(opts: Pick<QueryItemsOptions, "limit" | "m
 		});
 	}
 	// The partition gets the expression trees and compiles them. The client validates them, which
-	// gives the names of the projection, and computes their identities for the cursor.
+	// gives the names of the projection.
 	const { filter, projection } = opts;
 	const expressions = filter === undefined && projection === undefined ? null : { filter, projection };
-	const { filterIdentity, projectionIdentity, projectionNames } = withExpressionErrors(() => {
+	const projectionNames = withExpressionErrors(() => {
 		if (filter !== undefined) {
 			validateConditionExpression(filter, "filter");
 		}
-		return {
-			filterIdentity: filter === undefined ? null : canonicalConditionIdentity(filter),
-			projectionNames: projection === undefined ? null : validateProjectionExpression(projection).names,
-			projectionIdentity: projection === undefined ? null : canonicalProjectionIdentity(projection),
-		};
+		return projection === undefined ? null : validateProjectionExpression(projection).names;
 	});
 
 	const budget = new QueryPageBudget({
@@ -2083,7 +2078,7 @@ function parseOptionsAndPrepareBudget(opts: Pick<QueryItemsOptions, "limit" | "m
 		remainingPartitionVisits: MAX_PARTITION_VISITS_PER_PAGE,
 		allowOversizedFirstItem: true,
 	});
-	return { select, expressions, filterIdentity, projectionIdentity, projectionNames, budget };
+	return { select, expressions, projectionNames, budget };
 }
 
 /** Appends the items of one partition answer to the public page: projected items, or decoded items. */
