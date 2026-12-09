@@ -304,7 +304,7 @@ One snapshot of a 1 GiB DO, in seconds:
 
 This spec does not deliver these items. Each one belongs to the spec of the feature that needs it.
 
-- **Split and promotion by snapshot.** A new spec. It specifies how a child removes the copied `fokos_` rows and the
+- **Split and promotion by snapshot.** See `docs/agent-plans/2026-12-09-repartition-copy-by-snapshot.md`. A new spec. It specifies how a child removes the copied `fokos_` rows and the
   rows outside its slice (section 4.2.7), and the differences of section 4.2.8 that the split needs.
 - **Backup and restore.** The snapshot calls behind `FokosBackupStorage` in the runtime (the backup RFC, section
   4.2.14). Backup also needs `snapshot({ bookmark })` and a restore from a bookmark (section 4.2.8).

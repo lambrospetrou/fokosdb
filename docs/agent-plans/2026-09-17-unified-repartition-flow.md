@@ -778,6 +778,8 @@ paths must catch this post-write failure because their item transaction already 
 
 ### 4.5 Target state machine
 
+> UPDATE: see `docs/agent-plans/2026-12-09-repartition-copy-by-snapshot.md` for the snapshot copy and `trimming`.
+
 The target transitions are:
 
 - `awaiting_data`: `fokosInit` writes identity, depth, ancestors, and the import record.
