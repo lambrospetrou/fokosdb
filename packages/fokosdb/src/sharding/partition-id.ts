@@ -236,6 +236,14 @@ export function resolveDescendantHashPartitionContext<P>(parent: FokosRouteConte
 }
 
 /**
+ * The reference of the partition `partitionId` of the shard group `shardGroup`. The DO name is a
+ * function of the two values, so a reader makes it again and does not read a stored name.
+ */
+export function partitionRefOf(shardGroup: string, partitionId: string): FokosPartitionRef {
+	return { partitionId, doName: PartitionIdHelper.doName(shardGroup, PartitionIdHelper.partitionIdToBytes(partitionId)) };
+}
+
+/**
  * Decodes the stored identity of a partition from its route context. `seedResolver` gives the stored
  * routingHash seed. A range partition also needs the depth and the ancestors that only its
  * `init` action carries.
@@ -247,13 +255,12 @@ export function partitionIdentityFrom(
 ): FokosPartitionIdentity {
 	const bytes = PartitionIdHelper.partitionIdToBytes(ctx.partitionId);
 	const decoded = PartitionIdHelper.decode(bytes);
-	const ref = { partitionId: ctx.partitionId, doName: ctx.doName };
+	// A reader of the stored identity makes the DO name again from the shard group and the partition
+	// ID, and `hashDescendantId` builds the DO name of a descendant from the DO name of this partition.
+	// Thus the DO name of the request must be the one that these two values give.
+	const ref = { partitionId: ctx.partitionId, doName: PartitionIdHelper.doName(ctx.topology.shardGroup, bytes) };
+	invariant(ctx.doName === ref.doName, "fokos/topology.partitionIdentityFrom: the DO name does not match the partition ID");
 	if (decoded.schema === PartitionIdHelper.SCHEMA_HASH_V1) {
-		// `hashDescendantId` builds the DO name of a descendant from the DO name of this partition.
-		invariant(
-			ctx.doName === PartitionIdHelper.doName(ctx.topology.shardGroup, bytes),
-			"fokos/topology.partitionIdentityFrom: the DO name does not match the partition ID",
-		);
 		checkHashDepth(decoded.depth, ctx.topology);
 		const path = Array.from(bytes.subarray(4, 4 + decoded.depth));
 		const { rootTreesN, hashSplitN } = ctx.topology;

@@ -70,15 +70,15 @@ function assertOwnershipAgrees<TPolicy, Ops extends FokosOperationSpec>(
 	expect(fokos.lifecycle().role).toBe("router");
 	const targets = source
 		.splitTargets()
-		.map((t) => ({ doName: t.doName, belongs: source.belongsToTarget(source.materializeSlice(t.slice)) }));
+		.map((t) => ({ partitionId: t.partitionId, belongs: source.belongsToTarget(source.materializeSlice(t.slice)) }));
 	expect(targets.length).toBeGreaterThan(1);
 
 	fc.assert(
 		fc.property(keys, (key) => {
 			const owner = fokos.resolveOwner(key);
 			expect(owner).toMatchObject({ kind: "remote", speculative: false });
-			const accepted = targets.filter((t) => t.belongs(key)).map((t) => t.doName);
-			expect(accepted).toEqual([owner.kind === "remote" ? owner.target.doName : null]);
+			const accepted = targets.filter((t) => t.belongs(key)).map((t) => t.partitionId);
+			expect(accepted).toEqual([owner.kind === "remote" ? owner.target.partitionId : null]);
 		}),
 		{ numRuns: PROPERTY_RUNS },
 	);

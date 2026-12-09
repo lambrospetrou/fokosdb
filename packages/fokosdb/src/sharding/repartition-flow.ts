@@ -35,7 +35,13 @@ import invariant from "../shared/invariant.js";
 import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
 
 import { refOf, type FokosPartitionIdentity, type FokosRouteContext } from "./route-context.js";
-import { identityDepth, PartitionIdHelper, resolveHashChildPartitionContexts, resolveRangePartitionContext } from "./partition-id.js";
+import {
+	identityDepth,
+	PartitionIdHelper,
+	partitionRefOf,
+	resolveHashChildPartitionContexts,
+	resolveRangePartitionContext,
+} from "./partition-id.js";
 import { selectRangeAncestors } from "./range-ancestors.js";
 import { FokosInternalError, FokosUnavailableError, FokosError } from "../shared/errors.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
@@ -147,6 +153,15 @@ export class RepartitionSource {
 		private readonly store: FokosShardingStore,
 		private readonly deps: RepartitionSourceDeps,
 	) {}
+
+	/** The reference of the target `partitionId`. A target is in the shard group of its source. */
+	#targetRef(partitionId: string): FokosPartitionRef {
+		return partitionRefOf(this.#shardGroup(), partitionId);
+	}
+
+	#shardGroup(): string {
+		return this.deps.identity().identity.topology.shardGroup;
+	}
 
 	/** The split this source queued, if it ever queued one. */
 	splitRepartition(): RepartitionRow | undefined {
@@ -307,7 +322,7 @@ export class RepartitionSource {
 			kind: row.kind,
 			source: refOf(ctx),
 			targets: this.store.listRepartitionTargets(row.id, row.kind).map((t) => ({
-				ref: { partitionId: t.partitionId, doName: t.doName },
+				ref: this.#targetRef(t.partitionId),
 				slice: this.materializeSlice(t.slice),
 			})),
 			sourceAfterCutover: row.kind === "key_promotion" ? "retains_others" : "router",
@@ -509,7 +524,7 @@ export class RepartitionSource {
 		// keeps its own durable retry state, so a success advances even when a sibling fails.
 		const results = await Promise.allSettled(
 			due.map(async (target) => {
-				const peer = this.deps.getPeer({ partitionId: target.partitionId, doName: target.doName });
+				const peer = this.deps.getPeer(this.#targetRef(target.partitionId));
 				await peer.fokosRpc("init", {
 					repartitionId: row.id,
 					source: refOf(ctx),
@@ -606,7 +621,7 @@ export class RepartitionSource {
 
 		const results = await Promise.allSettled(
 			due.map(async (target) => {
-				const peer = this.deps.getPeer({ partitionId: target.partitionId, doName: target.doName });
+				const peer = this.deps.getPeer(this.#targetRef(target.partitionId));
 				await peer.fokosRpc("startImport", { repartitionId: row.id, source: sourceRef });
 			}),
 		);
@@ -717,7 +732,7 @@ export class RepartitionSource {
 			repartitionId: row.id,
 			kind: row.kind,
 			state: row.state,
-			target: { doName: target.doName, partitionId: target.partitionId, index: target.targetIndex },
+			target: { ...this.#targetRef(target.partitionId), index: target.targetIndex },
 			attempts: target.attempts + 1,
 			error: String(error),
 		});
@@ -725,7 +740,8 @@ export class RepartitionSource {
 
 	/** The split of this partition with its targets, as `FokosStatusPage.split` gives it. */
 	splitEntries(): FokosStatusEntry[] {
-		return this.store.querySplitStatusRows().map(toStatusEntry);
+		const shardGroup = this.#shardGroup();
+		return this.store.querySplitStatusRows().map((r) => toStatusEntry(r, shardGroup));
 	}
 
 	/**
@@ -742,9 +758,10 @@ export class RepartitionSource {
 	): { entries: FokosStatusEntry[]; nextCursor: FokosPromotionsCursor | null } {
 		const rows = this.store.queryPromotionStatusPage(cursor?.seq ?? null, limit);
 		const entries: FokosStatusEntry[] = [];
+		const shardGroup = this.#shardGroup();
 		let bytes = 0;
 		for (const r of rows) {
-			const entry = toStatusEntry(r);
+			const entry = toStatusEntry(r, shardGroup);
 			bytes += statusEntryBytes(entry);
 			if (bytes > maxBytes && entries.length > 0) {
 				break;
@@ -835,8 +852,9 @@ export class RepartitionSource {
 		}
 		const target = this.store.getRepartitionTarget(repartitionId, ref.partitionId, row.kind);
 		// Both halves must match. A doName alone is a value the caller chose, and an id alone does not
-		// prove which DO is asking.
-		if (!target || target.doName !== ref.doName) {
+		// prove which DO is asking. The DO name of a target comes from the shard group of this source and
+		// the partition ID of the target.
+		if (!target || this.#targetRef(target.partitionId).doName !== ref.doName) {
 			throw new FokosInternalError(SHARDING_INTERNAL_CODES.repartition_target_unknown, {
 				message: "the caller is not a target of this repartition",
 				attributes: { repartitionId, caller: ref.doName, callerPartitionId: ref.partitionId },
@@ -955,6 +973,11 @@ export class RepartitionTarget {
 		private readonly deps: RepartitionTargetDeps,
 	) {}
 
+	/** The reference of the source of `rec`. The source is in the shard group of this target. */
+	#sourceRef(rec: FokosImportRecord): FokosPartitionRef {
+		return partitionRefOf(this.deps.identity().identity.topology.shardGroup, rec.source.partitionId);
+	}
+
 	/**
 	 * Pulls one page and commits it with its cursor. One step applies at most one page and never
 	 * prefetches: two decoded 20 MiB pages would not fit beside each other in a 128 MB isolate, and the
@@ -969,7 +992,7 @@ export class RepartitionTarget {
 			return "idle";
 		}
 
-		const peer = this.deps.getPeer(rec.source);
+		const peer = this.deps.getPeer(this.#sourceRef(rec));
 		let page: FokosMigrationPage;
 		try {
 			page = await peer.fokosRpc("migrationPull", {
@@ -1197,17 +1220,18 @@ export class RepartitionTarget {
 
 	#assertInitMatches(existing: FokosImportRecord, req: FokosInitRequest): void {
 		const sameSlice = slicesEqual(existing.slice, req.slice);
+		const source = this.#sourceRef(existing);
 		if (
 			existing.repartitionId !== req.repartitionId ||
-			existing.source.partitionId !== req.source.partitionId ||
-			existing.source.doName !== req.source.doName ||
+			source.partitionId !== req.source.partitionId ||
+			source.doName !== req.source.doName ||
 			!sameSlice
 		) {
 			throw new FokosInternalError(SHARDING_INTERNAL_CODES.partition_context_mismatch, {
 				message: "the init action conflicts with the import this partition already holds",
 				attributes: {
 					repartitionId: [existing.repartitionId, req.repartitionId],
-					source: [existing.source.doName, req.source.doName],
+					source: [source.doName, req.source.doName],
 					sliceMatches: sameSlice,
 				},
 			});
@@ -1223,10 +1247,11 @@ export class RepartitionTarget {
 				attributes: { repartitionId: req.repartitionId },
 			});
 		}
-		if (rec.source.partitionId !== req.source.partitionId || rec.source.doName !== req.source.doName) {
+		const source = this.#sourceRef(rec);
+		if (source.partitionId !== req.source.partitionId || source.doName !== req.source.doName) {
 			throw new FokosInternalError(SHARDING_INTERNAL_CODES.partition_context_mismatch, {
 				message: "the startImport action came from a different source than the stored one",
-				attributes: { repartitionId: req.repartitionId, stored: rec.source.doName, received: req.source.doName },
+				attributes: { repartitionId: req.repartitionId, stored: source.doName, received: req.source.doName },
 			});
 		}
 		if (rec.state === "imported" || rec.state === "active") {
@@ -1259,7 +1284,7 @@ export class RepartitionTarget {
 			return "idle";
 		}
 
-		const peer = this.deps.getPeer(rec.source);
+		const peer = this.deps.getPeer(this.#sourceRef(rec));
 		try {
 			await peer.fokosRpc("migrationAck", {
 				repartitionId: rec.repartitionId,
@@ -1325,7 +1350,7 @@ export class RepartitionTarget {
 			...this.deps.logParams(),
 			message: "fokos/repartition: an import step failed.",
 			repartitionId: rec.repartitionId,
-			source: rec.source.doName,
+			source: this.#sourceRef(rec).doName,
 			phase: rec.cursor?.phase ?? "overrides",
 			cursor: rec.cursor,
 			attempts,
@@ -1375,15 +1400,16 @@ function notCutOver(repartitionId: string): FokosUnavailableError {
 	});
 }
 
-function toStatusEntry(r: RepartitionStatusRow): FokosStatusEntry {
+/** The status entry of one row. `shardGroup` is the shard group of the source, which is also the group of its targets. */
+function toStatusEntry(r: RepartitionStatusRow, shardGroup: string): FokosStatusEntry {
 	return {
 		repartition: { id: r.id, seq: r.seq, kind: r.kind, state: r.state, routingHash: r.routingHash },
 		target:
-			r.targetIndex < 0 || r.partitionId === null || r.doName === null || r.initialization === null
+			r.targetIndex < 0 || r.partitionId === null || r.initialization === null
 				? null
 				: {
 						index: r.targetIndex,
-						ref: { partitionId: r.partitionId, doName: r.doName },
+						ref: partitionRefOf(shardGroup, r.partitionId),
 						initialization: r.initialization,
 						acknowledged: r.acknowledged,
 					},

@@ -36,6 +36,7 @@ import {
 	isRangePartition,
 	partitionIdentityFrom,
 	PartitionIdHelper,
+	partitionRefOf,
 	resolveDescendantHashPartitionContext,
 	resolveRangePartitionContext,
 } from "./partition-id.js";
@@ -193,12 +194,13 @@ const HINTED_NO_BLOOM: ResolveOptions = { bloom: false, learnedRange: true };
 /**
  * The router facts of this partition, read once for one synchronous pass over many keys. No other
  * request runs until the pass yields, so one read gives the same answer as one read for each key. Do
- * not keep a view across an `await`.
+ * not keep a view across an `await`: an owner can become a router at a cutover. The runtime keeps the
+ * view of a router for all requests, so a caller must not change it.
  */
 type RouterView = {
-	router: boolean;
+	readonly router: boolean;
 	/** The direct range children. Empty on a hash partition, which routes with the hash arena. */
-	rangeChildren: FokosChild[];
+	readonly rangeChildren: readonly FokosChild[];
 };
 
 const NOT_ROUTER: RouterView = { router: false, rangeChildren: [] };
@@ -355,6 +357,13 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	#rangeAncestors: RangeAncestorInfo[] = [];
 	#hashArena: HashTopology | null = null;
 	#bloom: PartialRangeTopology | null = null;
+	/**
+	 * The router view, from the first read that finds this partition a router. It never changes after
+	 * that: a router never becomes an owner again, and the partition ID and the slice of a split target
+	 * never change. The cutover transaction reads no router view after it moves the state to `cutover`,
+	 * so a cutover that rolls back cannot put a view here.
+	 */
+	#routerViewOfRouter: RouterView | null = null;
 
 	/** Writes the Bloom filter at most once per `promotionBloomFlushMs`, in a timer task of its own. */
 	readonly #bloomFlushThrottled: ReturnType<typeof throttleTrailing>;
@@ -1644,8 +1653,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	}
 
 	#splitChildren(): FokosChild[] {
+		// A split target is in the shard group of this partition.
+		const { shardGroup } = this.identity().topology;
 		return this.#source.splitTargets().map((t) => ({
-			ref: { partitionId: t.partitionId, doName: t.doName },
+			ref: partitionRefOf(shardGroup, t.partitionId),
 			start: t.slice.kind === "range" ? t.slice.start : null,
 			end: t.slice.kind === "range" ? t.slice.end : null,
 		}));
@@ -1653,10 +1664,14 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 
 	/** Reads the router facts once. A caller that resolves many keys in one synchronous pass passes the view to each `#resolve`. */
 	#routerView(): RouterView {
+		if (this.#routerViewOfRouter) {
+			return this.#routerViewOfRouter;
+		}
 		if (!this.#source.routerRole()) {
 			return NOT_ROUTER;
 		}
-		return { router: true, rangeChildren: this.identity().kind === "range" ? this.#splitChildren() : [] };
+		this.#routerViewOfRouter = { router: true, rangeChildren: this.identity().kind === "range" ? this.#splitChildren() : [] };
+		return this.#routerViewOfRouter;
 	}
 
 	/**
@@ -3182,7 +3197,8 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 
 	#logParams(): Record<string, unknown> {
 		const identity = this.#identity;
-		const importSource = this.#target.importRecord()?.source;
+		// A source is in the shard group of its target, and a partition with an import has an identity.
+		const importSource = identity && this.#target.importRecord()?.source;
 		return {
 			actorId: this.#actorId,
 			actorName: this.#ctx.id.name,
@@ -3191,7 +3207,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			kind: identity?.kind,
 			depth: identity ? identityDepth(identity) : undefined,
 			range: rangeForLog(identity),
-			...(importSource ? { importSource: importSource.doName } : {}),
+			...(importSource ? { importSource: partitionRefOf(identity.topology.shardGroup, importSource.partitionId).doName } : {}),
 		};
 	}
 }

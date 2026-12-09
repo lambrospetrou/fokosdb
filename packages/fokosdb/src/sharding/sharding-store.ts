@@ -21,6 +21,7 @@ import { asRoutingHash, type RoutingHash } from "./hash-primitives.js";
 import type { HashTopologySnapshot } from "./hash-topology.js";
 import type { PartialRangeTopologySnapshot } from "./partial-range-topology.js";
 import type { FokosPartitionIdentity, FokosStoredPolicy } from "./route-context.js";
+import { partitionRefOf } from "./partition-id.js";
 import type { FokosImportRecord, FokosStoredRepartitionPlan } from "./repartition-types.js";
 
 // ---------------------------------------------------------------------------
@@ -98,10 +99,10 @@ export type RepartitionRow = {
 	nextAttemptAt: number;
 };
 
+/** One target of a repartition. It has no DO name: a reader makes it from its own shard group and `partitionId`. */
 export type RepartitionTargetRow = {
 	repartitionId: string;
 	partitionId: string;
-	doName: string;
 	targetIndex: number;
 	slice: RepartitionSlice;
 	initialization: TargetInitialization;
@@ -129,7 +130,6 @@ export type RepartitionStatusRow = {
 	routingHash: RoutingHash | null;
 	targetIndex: number;
 	partitionId: string | null;
-	doName: string | null;
 	initialization: TargetInitialization | null;
 	acknowledged: boolean;
 };
@@ -198,7 +198,7 @@ const REPARTITION_SELECT = `SELECT r.id, r.seq, r.kind, r.state, r.queued_at, r.
 	r.attempts, r.next_attempt_at, r.routing_hash FROM fokos_repartitions r`;
 
 const TARGET_SELECT = `SELECT repartition_id, target_index, initialization, start_notified, acknowledged, attempts, next_attempt_at,
-	slice_child_idx, partition_id, do_name, slice_routing_hash, slice_start_hk, slice_start_sk, slice_end_hk, slice_end_sk
+	slice_child_idx, partition_id, slice_routing_hash, slice_start_hk, slice_start_sk, slice_end_hk, slice_end_sk
 	FROM fokos_repartition_targets`;
 
 /** The slice kind each repartition kind hands its targets. The one place the relation is written down. */
@@ -231,7 +231,6 @@ type SqlTargetRow = {
 	next_attempt_at: number;
 	slice_child_idx: number | null;
 	partition_id: string;
-	do_name: string;
 	slice_routing_hash: ArrayBuffer | null;
 	slice_start_hk: ArrayBuffer | null;
 	slice_start_sk: ArrayBuffer | null;
@@ -277,7 +276,6 @@ function toTargetRow(r: SqlTargetRow, kind: RepartitionKind): RepartitionTargetR
 	return {
 		repartitionId: r.repartition_id,
 		partitionId: r.partition_id,
-		doName: r.do_name,
 		targetIndex: r.target_index,
 		slice: toTargetSlice(r, kind),
 		initialization: r.initialization,
@@ -505,8 +503,10 @@ export class FokosShardingStore {
 
 	// ─── KV: identity and policy ────────────────────────────────────────────
 
+	/** The stored identity. Its DO name comes from the shard group and the partition ID, not from the stored name. */
 	getIdentity(): FokosPartitionIdentity | undefined {
-		return this.#storage.kv.get<FokosPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY);
+		const identity = this.#storage.kv.get<FokosPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY);
+		return identity && { ...identity, ref: partitionRefOf(identity.topology.shardGroup, identity.ref.partitionId) };
 	}
 
 	putIdentity(identity: FokosPartitionIdentity): void {
@@ -1048,12 +1048,11 @@ export class FokosShardingStore {
 				routing_hash: ArrayBuffer | null;
 				target_index: number | null;
 				partition_id: string | null;
-				do_name: string | null;
 				initialization: TargetInitialization | null;
 				acknowledged: number | null;
 			}>(
 				`SELECT r.id, r.seq, r.kind, r.state, r.routing_hash, t.target_index,
-				        t.partition_id, t.do_name, t.initialization, t.acknowledged
+				        t.partition_id, t.initialization, t.acknowledged
 				   FROM fokos_repartitions r
 				   LEFT JOIN fokos_repartition_targets t ON t.repartition_id = r.id
 				  WHERE ${whereAndOrder}`,
@@ -1068,7 +1067,6 @@ export class FokosShardingStore {
 				routingHash: r.routing_hash === null ? null : asRoutingHash(fromSqlBytes(r.routing_hash)),
 				targetIndex: r.target_index ?? -1,
 				partitionId: r.partition_id,
-				doName: r.do_name,
 				initialization: r.initialization,
 				acknowledged: r.acknowledged === 1,
 			}));

@@ -29,6 +29,7 @@ import { ALL_ROWS } from "../routing-hash.js";
 import type { KeyBytes } from "../../src/sharding/key-codec.js";
 import invariant from "../../src/shared/invariant.js";
 import { compositeInInterval } from "../../src/sharding/repartition-slice.js";
+import { partitionRefOf } from "../../src/sharding/partition-id.js";
 import { TransactionParticipant } from "../../src/shared/partition/transaction-participant.js";
 import { DEFAULT_STALE_TRANSACTION_MS } from "../../src/shared/transaction-limits.js";
 import type { FokosShardingStore, RepartitionKind } from "../../src/sharding/sharding-store.js";
@@ -219,15 +220,17 @@ describe("Repartition — initialization and cutover", () => {
 		const c = makeCluster({ hashSplitN: 3 });
 		const root = c.hashNode([0]);
 		await plan(root, { kind: "hash_split" });
-		const failing = await root.enter(({ sharding }) => sharding.listRepartitionTargets("r1", "hash_split")[1].doName);
-		c.failNextInit(failing);
+		const failing = await root.enter(({ sharding }) =>
+			partitionRefOf(c.base.topology.shardGroup, sharding.listRepartitionTargets("r1", "hash_split")[1].partitionId),
+		);
+		c.failNextInit(failing.doName);
 		let failedDeadline = 0;
 
 		await root.enter(async ({ source, sharding }) => {
 			expect(await source.sourceStep(T0)).toBe("progressed");
-			const byName = new Map(sharding.listRepartitionTargets("r1", "hash_split").map((t) => [t.doName, t]));
-			for (const [name, t] of byName) {
-				if (name === failing) {
+			const byId = new Map(sharding.listRepartitionTargets("r1", "hash_split").map((t) => [t.partitionId, t]));
+			for (const [id, t] of byId) {
+				if (id === failing.partitionId) {
 					// It stays `initializing`: the call may have arrived and lost its reply, so the retry
 					// repeats the same idempotent the init action rather than treating it as never started.
 					expect(t.initialization).toBe("initializing");
@@ -235,7 +238,7 @@ describe("Repartition — initialization and cutover", () => {
 					expectBackoffWindow(t.nextAttemptAt, T0, 1);
 					failedDeadline = t.nextAttemptAt;
 				} else {
-					expect(t.initialization, name).toBe("initialized");
+					expect(t.initialization, id).toBe("initialized");
 				}
 			}
 			// The repartition's own deadline follows the one target that still needs a call.
@@ -260,12 +263,12 @@ describe("Repartition — initialization and cutover", () => {
 		await root.enter(async ({ source, sharding }) => {
 			expect(await source.sourceStep(T0)).toBe("progressed");
 			const targets = sharding.listRepartitionTargets("r1", "hash_split");
-			const conflicted = targets.find((t) => t.doName === child.doName)!;
+			const conflicted = targets.find((t) => t.partitionId === child.ref.partitionId)!;
 			expect(conflicted.initialization).toBe("initializing");
 			expect(conflicted.attempts).toBe(1);
 			// A context conflict answers the same on every retry, so the wait is the long one.
 			expect(conflicted.nextAttemptAt).toBe(T0 + 123_000);
-			expect(targets.find((t) => t.doName !== child.doName)!.initialization).toBe("initialized");
+			expect(targets.find((t) => t.partitionId !== child.ref.partitionId)!.initialization).toBe("initialized");
 
 			// The repartition keeps its rows and follows the conflicted target's deadline.
 			expect(sharding.getRepartition("r1")!.state).toBe("planned");
@@ -356,8 +359,10 @@ describe("Repartition — initialization and cutover", () => {
 		const c = makeCluster({ hashSplitN: 3 });
 		const root = c.hashNode([0]);
 		await plan(root, { kind: "hash_split" });
-		const failing = await root.enter(({ sharding }) => sharding.listRepartitionTargets("r1", "hash_split")[2].doName);
-		c.failNextInit(failing);
+		const failing = await root.enter(({ sharding }) =>
+			partitionRefOf(c.base.topology.shardGroup, sharding.listRepartitionTargets("r1", "hash_split")[2].partitionId),
+		);
+		c.failNextInit(failing.doName);
 
 		await root.enter(async ({ source, sharding }) => {
 			await source.sourceStep(T0);
@@ -450,8 +455,8 @@ describe("Repartition — the migration protocol", () => {
 		await cutOver(root);
 
 		const targets = await root.enter(({ sharding }) => sharding.listRepartitionTargets("r1", "hash_split"));
-		const childA = c.node({ ...c.base, doName: targets[0].doName, partitionId: targets[0].partitionId });
-		const childB = c.node({ ...c.base, doName: targets[1].doName, partitionId: targets[1].partitionId });
+		const childA = c.node({ ...c.base, ...partitionRefOf(c.base.topology.shardGroup, targets[0].partitionId) });
+		const childB = c.node({ ...c.base, ...partitionRefOf(c.base.topology.shardGroup, targets[1].partitionId) });
 
 		// Each child pulls one page at a time until its own record says imported.
 		for (const child of [childA, childB]) {
@@ -503,7 +508,7 @@ describe("Repartition — the migration protocol", () => {
 		const root = c.hashNode([0]);
 		await plan(root, { kind: "hash_split" });
 		const target = await root.enter(({ sharding }) => sharding.listRepartitionTargets("r1", "hash_split")[0]);
-		const ref = { partitionId: target.partitionId, doName: target.doName };
+		const ref = partitionRefOf(c.base.topology.shardGroup, target.partitionId);
 
 		await root.enter(({ source }) => {
 			expect(() => source.servePage({ repartitionId: "r1", target: ref, cursor: null })).toThrow(
@@ -521,7 +526,9 @@ describe("Repartition — the migration protocol", () => {
 	it("resolves a read-through slice after a split completes, but not after a promotion reclaimed its rows", async () => {
 		const split = makeCluster().hashNode([0]);
 		await plan(split, { kind: "hash_split" });
-		const splitTarget = await split.enter(({ sharding }) => sharding.listRepartitionTargets("r1", "hash_split")[0]);
+		const splitTarget = await split.enter(({ sharding }) =>
+			partitionRefOf(split.ctx.topology.shardGroup, sharding.listRepartitionTargets("r1", "hash_split")[0].partitionId),
+		);
 
 		await split.enter(({ source, sharding }) => {
 			sharding.setRepartitionState("r1", "completed");
@@ -532,7 +539,9 @@ describe("Repartition — the migration protocol", () => {
 		const promo = makeCluster().hashNode([0]);
 		const key = kb("alice");
 		await plan(promo, { kind: "key_promotion", routingHash: P(key) });
-		const promoTarget = await promo.enter(({ sharding }) => sharding.listRepartitionTargets("r1", "key_promotion")[0]);
+		const promoTarget = await promo.enter(({ sharding }) =>
+			partitionRefOf(promo.ctx.topology.shardGroup, sharding.listRepartitionTargets("r1", "key_promotion")[0].partitionId),
+		);
 
 		await promo.enter(({ source, sharding }) => {
 			sharding.setRepartitionState("r1", "cleaned");
@@ -547,7 +556,9 @@ describe("Repartition — the migration protocol", () => {
 		const c = makeCluster();
 		const root = c.hashNode([0]);
 		await cutOver(root, { kind: "hash_split" });
-		const targetRow = await root.enter(({ sharding }) => sharding.listRepartitionTargets("r1", "hash_split")[0]);
+		const targetRow = await root.enter(({ sharding }) =>
+			partitionRefOf(c.base.topology.shardGroup, sharding.listRepartitionTargets("r1", "hash_split")[0].partitionId),
+		);
 
 		await root.enter(({ source }) => {
 			expect(() => source.servePage({ repartitionId: "nope", target: targetRow, cursor: null })).toThrow(
@@ -1227,7 +1238,7 @@ describe("Repartition — range splits", () => {
 			const slice = t.slice;
 			invariant(slice.kind === "range", "a range split has range slices");
 			const child = c.rangeNode(rangeRoot.ctx, kb("alice"), slice.start, slice.end);
-			expect(child.doName).toBe(t.doName);
+			expect(child.doName).toBe(partitionRefOf(rangeRoot.ctx.topology.shardGroup, t.partitionId).doName);
 			const pulls = await pullsByStream(child);
 			expect(pulls.items, `${child.doName}: items`).toBe(1);
 			expect(pulls.pending_tx, `${child.doName}: locks`).toBe(1);
@@ -1456,14 +1467,14 @@ async function targetNode(c: ReturnType<typeof makeCluster>, source: Node, index
 		const split = sharding.getSplitRepartition()!;
 		return sharding.listRepartitionTargets(split.id, split.kind)[index];
 	});
-	return c.node({ ...c.base, doName: row.doName, partitionId: row.partitionId });
+	return c.node({ ...c.base, ...partitionRefOf(c.base.topology.shardGroup, row.partitionId) });
 }
 
 /** The request the source would send, rebuilt from its own rows. */
 async function initRequestFor(source: Node, target: Node) {
 	return await source.enter(({ source: src, ctx, sharding }) => {
 		const split = sharding.getSplitRepartition()!;
-		const row = sharding.listRepartitionTargets(split.id, split.kind).find((t) => t.doName === target.doName)!;
+		const row = sharding.listRepartitionTargets(split.id, split.kind).find((t) => t.partitionId === target.ref.partitionId)!;
 		return { repartitionId: split.id, source: ctx, target: target.ctx, slice: src.materializeSlice(row.slice) };
 	});
 }

@@ -2,9 +2,9 @@
  * The fake snapshot API on partitions of 1 MiB, 100 MiB and 1 GiB, in each backend.
  *
  * A partition gets three items through its API, and then a `filler` table of 64 KiB random blobs
- * until it has the size. The test takes a snapshot, restores it into a DO with a new name, and
- * overwrites the identity of the copy with `kvData`. The restored DO must hold the same rows, and it
- * must serve the items under its new name.
+ * until it has the size. The test takes a snapshot, restores it into the same partition of a new
+ * table, and overwrites the identity of the copy with `kvData`. The restored DO must hold the same
+ * rows, and it must serve the items under its new name.
  *
  * `pnpm test` runs 1 MiB in each backend and 100 MiB in the memory backend.
  * `FOKOS_SNAPSHOT_SIZES=all` runs every size in every backend. It takes about 2 minutes and 1.5 GB of memory.
@@ -13,6 +13,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, it } from "vitest";
 import { FOKOS_KV_KEYS } from "../../src/sharding/sharding-store.js";
 import type { FokosPartitionIdentity } from "../../src/sharding/route-context.js";
+import { partitionRefOf } from "../../src/sharding/partition-id.js";
 import { kb, makeStub, openedRpc } from "../partition-do/helpers.js";
 import { clearFakeSnapshots, setFakeSnapshotBackend, type FakeSnapshotBackend } from "./fake-snapshots.js";
 import { errorOf, restart, snapshotStub, userTableNames } from "./helpers.js";
@@ -111,7 +112,10 @@ describe("fake Durable Object snapshots of large partitions", () => {
 			setFakeSnapshotBackend(c.backend);
 			// The size cap must be above the size of the test, or the partition refuses the late write.
 			const { ctx, rpc } = makeStub({ ns: "SNAPSHOT_PARTITION_DO", hashSplitConditions: { maxSizeMb: 4096 } });
-			const targetName = `${ctx.doName}~copy`;
+			// The copy is the same partition of a new table. A DO name comes from the shard group and the
+			// partition ID, so a new name needs a new shard group.
+			const targetTopology = { ...ctx.topology, shardGroup: `${ctx.topology.shardGroup}.copy` };
+			const targetName = partitionRefOf(targetTopology.shardGroup, ctx.partitionId).doName;
 			used.push(ctx.doName, targetName);
 			for (const sk of ["a", "b", "c"]) {
 				await rpc.apiPutItem(ctx, { hashKey: kb("hk"), sortKey: kb(sk), data: `value-${sk}`, kind: "text" });
@@ -125,9 +129,13 @@ describe("fake Durable Object snapshots of large partitions", () => {
 			await rpc.apiPutItem(ctx, { hashKey: kb("hk"), sortKey: kb("late"), data: "late", kind: "text" });
 
 			// The copy holds the identity of the source. kvData replaces it with the identity of the
-			// target, as a split by snapshot must do.
+			// target, as a restore into a new table must do.
 			const identity = atSnapshot.kv[FOKOS_KV_KEYS.IDENTITY] as FokosPartitionIdentity;
-			const targetIdentity: FokosPartitionIdentity = { ...identity, ref: { ...identity.ref, doName: targetName } };
+			const targetIdentity: FokosPartitionIdentity = {
+				...identity,
+				ref: { ...identity.ref, doName: targetName },
+				topology: targetTopology,
+			};
 			await snapshotStub(targetName).debugRestoreFrom(handle, {
 				[FOKOS_KV_KEYS.IDENTITY]: targetIdentity,
 				"__test/restored-from": ctx.doName,
@@ -145,7 +153,7 @@ describe("fake Durable Object snapshots of large partitions", () => {
 
 			// With the new identity, the copy serves the items of the source under its own name, and it
 			// refuses the context of the source.
-			const targetCtx = { ...ctx, doName: targetName };
+			const targetCtx = { ...ctx, doName: targetName, topology: targetTopology };
 			const targetRpc = openedRpc(target);
 			expect(await targetRpc.apiGetItem(targetCtx, { hashKey: kb("hk"), sortKey: kb("b") })).toMatchObject({
 				found: true,
