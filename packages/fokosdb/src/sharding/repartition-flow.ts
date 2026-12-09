@@ -468,7 +468,6 @@ export class RepartitionSource {
 					repartitionId: row.id,
 					kind: row.kind,
 					partitionId: t.ref.partitionId,
-					doName: t.ref.doName,
 					targetIndex: index,
 					slice: t.slice,
 					nextAttemptAt: now,
@@ -974,7 +973,7 @@ export class RepartitionTarget {
 	) {}
 
 	/** The reference of the source of `rec`. The source is in the shard group of this target. */
-	#sourceRef(rec: FokosImportRecord): FokosPartitionRef {
+	sourceRef(rec: FokosImportRecord): FokosPartitionRef {
 		return partitionRefOf(this.deps.identity().identity.topology.shardGroup, rec.source.partitionId);
 	}
 
@@ -992,7 +991,7 @@ export class RepartitionTarget {
 			return "idle";
 		}
 
-		const peer = this.deps.getPeer(this.#sourceRef(rec));
+		const peer = this.deps.getPeer(this.sourceRef(rec));
 		let page: FokosMigrationPage;
 		try {
 			page = await peer.fokosRpc("migrationPull", {
@@ -1141,7 +1140,6 @@ export class RepartitionTarget {
 				repartitionId: id,
 				kind: "key_promotion",
 				partitionId: root.partitionId,
-				doName: root.doName,
 				targetIndex: 0,
 				slice: { kind: "promoted_routing_hash", routingHash },
 				initialization: "initialized",
@@ -1186,7 +1184,7 @@ export class RepartitionTarget {
 			// and the slice are not, and the check above has already proved they are unchanged.
 			this.store.transactionSync(() => {
 				commitIdentity = this.deps.applyTargetIdentity(req);
-				this.#putImport({ ...existing, source: req.source, updatedAt: now });
+				this.#putImport({ ...existing, source: { partitionId: req.source.partitionId }, updatedAt: now });
 			});
 		} else {
 			if (this.deps.hasIdentity()) {
@@ -1201,7 +1199,7 @@ export class RepartitionTarget {
 					schema: 2,
 					state: "awaiting_data",
 					repartitionId: req.repartitionId,
-					source: req.source,
+					source: { partitionId: req.source.partitionId },
 					slice: req.slice,
 					cursor: null,
 					attempts: 0,
@@ -1220,7 +1218,7 @@ export class RepartitionTarget {
 
 	#assertInitMatches(existing: FokosImportRecord, req: FokosInitRequest): void {
 		const sameSlice = slicesEqual(existing.slice, req.slice);
-		const source = this.#sourceRef(existing);
+		const source = this.sourceRef(existing);
 		if (
 			existing.repartitionId !== req.repartitionId ||
 			source.partitionId !== req.source.partitionId ||
@@ -1247,7 +1245,7 @@ export class RepartitionTarget {
 				attributes: { repartitionId: req.repartitionId },
 			});
 		}
-		const source = this.#sourceRef(rec);
+		const source = this.sourceRef(rec);
 		if (source.partitionId !== req.source.partitionId || source.doName !== req.source.doName) {
 			throw new FokosInternalError(SHARDING_INTERNAL_CODES.partition_context_mismatch, {
 				message: "the startImport action came from a different source than the stored one",
@@ -1284,7 +1282,7 @@ export class RepartitionTarget {
 			return "idle";
 		}
 
-		const peer = this.deps.getPeer(this.#sourceRef(rec));
+		const peer = this.deps.getPeer(this.sourceRef(rec));
 		try {
 			await peer.fokosRpc("migrationAck", {
 				repartitionId: rec.repartitionId,
@@ -1350,7 +1348,7 @@ export class RepartitionTarget {
 			...this.deps.logParams(),
 			message: "fokos/repartition: an import step failed.",
 			repartitionId: rec.repartitionId,
-			source: this.#sourceRef(rec).doName,
+			source: this.sourceRef(rec).doName,
 			phase: rec.cursor?.phase ?? "overrides",
 			cursor: rec.cursor,
 			attempts,

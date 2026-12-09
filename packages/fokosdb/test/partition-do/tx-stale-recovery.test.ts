@@ -123,7 +123,6 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 					repartitionId: "r1",
 					kind: "hash_split",
 					partitionId: child.partitionId,
-					doName: child.doName,
 					targetIndex: index,
 					slice: { kind: "hash_child", childIndex: index },
 					initialization: "initialized",

@@ -12,7 +12,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, it } from "vitest";
 import { FOKOS_KV_KEYS } from "../../src/sharding/sharding-store.js";
-import type { FokosPartitionIdentity } from "../../src/sharding/route-context.js";
+import type { FokosStoredPartitionIdentity } from "../../src/sharding/route-context.js";
 import { partitionRefOf } from "../../src/sharding/partition-id.js";
 import { kb, makeStub, openedRpc } from "../partition-do/helpers.js";
 import { clearFakeSnapshots, setFakeSnapshotBackend, type FakeSnapshotBackend } from "./fake-snapshots.js";
@@ -129,13 +129,11 @@ describe("fake Durable Object snapshots of large partitions", () => {
 			await rpc.apiPutItem(ctx, { hashKey: kb("hk"), sortKey: kb("late"), data: "late", kind: "text" });
 
 			// The copy holds the identity of the source. kvData replaces it with the identity of the
-			// target, as a restore into a new table must do.
-			const identity = atSnapshot.kv[FOKOS_KV_KEYS.IDENTITY] as FokosPartitionIdentity;
-			const targetIdentity: FokosPartitionIdentity = {
-				...identity,
-				ref: { ...identity.ref, doName: targetName },
-				topology: targetTopology,
-			};
+			// target, as a restore into a new table must do. The stored identity has no DO name, so the
+			// new shard group is the only change.
+			const identity = atSnapshot.kv[FOKOS_KV_KEYS.IDENTITY] as FokosStoredPartitionIdentity;
+			expect(identity.ref).toEqual({ partitionId: ctx.partitionId });
+			const targetIdentity: FokosStoredPartitionIdentity = { ...identity, topology: targetTopology };
 			await snapshotStub(targetName).debugRestoreFrom(handle, {
 				[FOKOS_KV_KEYS.IDENTITY]: targetIdentity,
 				"__test/restored-from": ctx.doName,

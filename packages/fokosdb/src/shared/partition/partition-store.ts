@@ -186,7 +186,16 @@ export type MigratedItem = StoredItem & { routingHash: RoutingHash; item_id: Ite
 export type PendingTxInfo = {
 	transaction_id: string;
 	transaction_ts: number;
-	/** The JSON `CoordinatorRef` of the coordinator that drives the transaction. */
+	/**
+	 * The JSON `CoordinatorRef` of the coordinator that drives the transaction.
+	 *
+	 * FIXME: the reference stores the full DO name of the coordinator. The name contains the table name
+	 * and the namespace fingerprint, so a restore into a new table or a new namespace must rewrite it.
+	 * A partition stores no DO name of a partition, because it makes the name from the shard group and
+	 * the partition ID. Decide the stored form of the coordinator when cross-table transactions are
+	 * designed: a coordinator of a cross-table transaction is not always in the coordinator group of the
+	 * table of this partition, so the reference must give the group, or a value that gives it.
+	 */
 	coordinator_json: string;
 	created_at: number;
 	guarded_at: number | null;

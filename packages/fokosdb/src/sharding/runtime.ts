@@ -653,7 +653,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		collector.countForward();
 		let result: FokosEnvelope<unknown>;
 		try {
-			result = await this.#peer(record.source).fokosRpc("executeLocal", {
+			result = await this.#peer(this.#target.sourceRef(record)).fokosRpc("executeLocal", {
 				op,
 				repartitionId: record.repartitionId,
 				caller: this.identity().ref,
@@ -1567,7 +1567,17 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			get import() {
 				if (imported === undefined) {
 					const record = target.importRecord();
-					imported = record ? { state: record.state, source: record.source, slice: record.slice } : null;
+					// The checks of the jobs read only `state`, so the DO name of the source is made only when a
+					// caller reads `source`.
+					imported = record
+						? {
+								state: record.state,
+								get source() {
+									return target.sourceRef(record);
+								},
+								slice: record.slice,
+							}
+						: null;
 				}
 				return imported;
 			},

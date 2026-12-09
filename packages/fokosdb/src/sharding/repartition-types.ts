@@ -62,13 +62,14 @@ export type FokosStoredRepartitionPlan<TPolicy = unknown> = {
  * accepted that acknowledgement.
  *
  * `source` is a reference: the target reaches the source through its own stored route context, so
- * it needs no stored remote context.
+ * it needs no stored remote context. It has no DO name: the source is in the shard group of the
+ * target, so the target makes the DO name from that group and the partition ID.
  */
 export type FokosImportRecord = {
 	schema: 2;
 	state: FokosImportState;
 	repartitionId: string;
-	source: FokosPartitionRef;
+	source: Pick<FokosPartitionRef, "partitionId">;
 	slice: FokosSlice;
 	cursor: FokosMigrationCursor | null;
 	attempts: number;

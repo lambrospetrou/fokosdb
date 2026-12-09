@@ -388,6 +388,8 @@ export class TransactionParticipant {
 		invariant(request.coordinator?.v === COORDINATOR_REF_VERSION, "fokos/partition.prepare: the coordinator reference version is required");
 		invariant(request.coordinator.idempotencyToken, "fokos/partition.prepare: the coordinator idempotencyToken is required");
 		invariant(request.coordinator.doName, "fokos/partition.prepare: the coordinator doName is required");
+		// FIXME: the stored reference holds the full DO name of the coordinator. Decide its stored form
+		// when cross-table transactions are designed. See `PendingTxInfo.coordinator_json`.
 		const coordinatorJson = JSON.stringify(request.coordinator);
 		// The version-reference check refuses a request that is not valid, before every other answer.
 		const plan = sequencePlanOf(request.items, this.#routingHashForKey);

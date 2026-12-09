@@ -32,7 +32,9 @@ import { compositeInInterval } from "../../src/sharding/repartition-slice.js";
 import { partitionRefOf } from "../../src/sharding/partition-id.js";
 import { TransactionParticipant } from "../../src/shared/partition/transaction-participant.js";
 import { DEFAULT_STALE_TRANSACTION_MS } from "../../src/shared/transaction-limits.js";
-import type { FokosShardingStore, RepartitionKind } from "../../src/sharding/sharding-store.js";
+import { FOKOS_KV_KEYS, type FokosShardingStore, type RepartitionKind } from "../../src/sharding/sharding-store.js";
+import type { FokosStoredPartitionIdentity } from "../../src/sharding/route-context.js";
+import type { FokosImportRecord } from "../../src/sharding/repartition-types.js";
 
 /**
  * Asserts a jittered retry deadline. `jitterBackoff` picks uniformly from [0, 2^attempt * base) and
@@ -600,6 +602,21 @@ describe("Repartition — the migration protocol", () => {
 			// the ingest inserts an absent row rather than failing on it.
 			expect(await target.importOnePage()).toBe("idle");
 			expect([...store.queryItemsPage(null, 10, ALL_ROWS)]).toHaveLength(0);
+		});
+	});
+
+	it("stores no DO name in the identity or the import record of a target", async () => {
+		const c = makeCluster();
+		const root = c.hashNode([0]);
+		await cutOver(root, { kind: "hash_split" });
+		const child = await firstChild(c, root);
+
+		await child.enter(({ target, storage }) => {
+			expect(storage.kv.get<FokosStoredPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY)!.ref).toEqual({ partitionId: child.ref.partitionId });
+			const rec = storage.kv.get<FokosImportRecord>(FOKOS_KV_KEYS.IMPORT)!;
+			expect(rec.source).toEqual({ partitionId: root.ref.partitionId });
+			// The target makes the DO name of its source from its own shard group.
+			expect(target.sourceRef(rec)).toEqual(root.ref);
 		});
 	});
 

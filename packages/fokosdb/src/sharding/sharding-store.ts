@@ -20,7 +20,7 @@ import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js"
 import { asRoutingHash, type RoutingHash } from "./hash-primitives.js";
 import type { HashTopologySnapshot } from "./hash-topology.js";
 import type { PartialRangeTopologySnapshot } from "./partial-range-topology.js";
-import type { FokosPartitionIdentity, FokosStoredPolicy } from "./route-context.js";
+import type { FokosPartitionIdentity, FokosStoredPartitionIdentity, FokosStoredPolicy } from "./route-context.js";
 import { partitionRefOf } from "./partition-id.js";
 import type { FokosImportRecord, FokosStoredRepartitionPlan } from "./repartition-types.js";
 
@@ -300,9 +300,10 @@ const sqlMigrations: SQLSchemaMigration[] = [
 		//
 		// Column order in both rowid tables: SQLite reads a record from the start until it has every
 		// column the query needs, so the wide columns go LAST and a query that reads only the small ones
-		// never touches their overflow pages. The wide columns are the keys and the derived names: a hash
-		// key can be a kilobyte or more, and a range partition_id and doName both encode the two
-		// boundaries, so each can be kilobytes. The columns the hot paths read — the due-row scan, the
+		// never touches their overflow pages. The wide columns are the keys and the partition IDs: a hash
+		// key can be a kilobyte or more, and a range partition_id encodes the two boundaries, so it can
+		// be kilobytes. A target row stores no DO name, because the source makes it from its own shard
+		// group and the partition ID. The columns the hot paths read — the due-row scan, the
 		// alarm deadline, and the target counts — all sit before them. The order of a PRIMARY KEY or
 		// UNIQUE declaration is independent of it, so the indexes are unaffected.
 		//
@@ -377,7 +378,6 @@ const sqlMigrations: SQLSchemaMigration[] = [
                 next_attempt_at    INTEGER NOT NULL,
                 slice_child_idx    INTEGER,
                 partition_id       TEXT    NOT NULL,
-                do_name            TEXT    NOT NULL,
                 slice_routing_hash BLOB,
                 slice_start_hk     BLOB,
                 slice_start_sk     BLOB,
@@ -503,14 +503,18 @@ export class FokosShardingStore {
 
 	// ─── KV: identity and policy ────────────────────────────────────────────
 
-	/** The stored identity. Its DO name comes from the shard group and the partition ID, not from the stored name. */
+	/** The stored identity, with the DO name that the shard group and the partition ID give. */
 	getIdentity(): FokosPartitionIdentity | undefined {
-		const identity = this.#storage.kv.get<FokosPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY);
+		const identity = this.#storage.kv.get<FokosStoredPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY);
 		return identity && { ...identity, ref: partitionRefOf(identity.topology.shardGroup, identity.ref.partitionId) };
 	}
 
+	/** Stores the identity without its DO name, which `getIdentity` makes again. */
 	putIdentity(identity: FokosPartitionIdentity): void {
-		this.#storage.kv.put<FokosPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY, identity);
+		this.#storage.kv.put<FokosStoredPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY, {
+			...identity,
+			ref: { partitionId: identity.ref.partitionId },
+		});
 	}
 
 	getPolicy<TPolicy>(): FokosStoredPolicy<TPolicy> | undefined {
@@ -762,7 +766,6 @@ export class FokosShardingStore {
 		/** The parent repartition's kind. It fixes the slice kind, which the target row does not store. */
 		kind: RepartitionKind;
 		partitionId: string;
-		doName: string;
 		targetIndex: number;
 		slice: RepartitionSlice;
 		initialization?: TargetInitialization;
@@ -778,8 +781,8 @@ export class FokosShardingStore {
 		this.#storage.sql.exec(
 			`INSERT INTO fokos_repartition_targets
 			   (repartition_id, target_index, initialization, start_notified, acknowledged, attempts, next_attempt_at,
-			    slice_child_idx, partition_id, do_name, slice_routing_hash, slice_start_hk, slice_start_sk, slice_end_hk, slice_end_sk)
-			 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
+			    slice_child_idx, partition_id, slice_routing_hash, slice_start_hk, slice_start_sk, slice_end_hk, slice_end_sk)
+			 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
 			target.repartitionId,
 			target.targetIndex,
 			target.initialization ?? "pending",
@@ -788,7 +791,6 @@ export class FokosShardingStore {
 			target.nextAttemptAt,
 			s.kind === "hash_child" ? s.childIndex : null,
 			target.partitionId,
-			target.doName,
 			s.kind === "hash_child" ? null : s.routingHash,
 			s.kind === "range" && s.start ? s.start.hk : null,
 			s.kind === "range" && s.start ? s.start.sk : null,

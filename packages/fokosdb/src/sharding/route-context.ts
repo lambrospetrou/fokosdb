@@ -86,7 +86,10 @@ export type FokosRouteContext<TPolicy> = {
 /** The immutable identity of one partition. A name alone is a value the caller chose. */
 export type FokosPartitionRef = Pick<FokosRouteContext<unknown>, "partitionId" | "doName">;
 
-/** The identity a partition stores under `__fokos/identity`, written once at bootstrap or by the `init` action. */
+/**
+ * The identity of a partition in memory. The partition stores it under `__fokos/identity` as a
+ * `FokosStoredPartitionIdentity`, written once at bootstrap or by the `init` action.
+ */
 export type FokosPartitionIdentity = {
 	schema: 1;
 	ref: FokosPartitionRef;
@@ -116,6 +119,12 @@ export type FokosPartitionIdentity = {
 	 */
 	routingHashSeed: string;
 };
+
+/**
+ * The identity as `__fokos/identity` stores it. It has no DO name: the DO name comes from
+ * `topology.shardGroup` and `ref.partitionId`, so a reader makes it again.
+ */
+export type FokosStoredPartitionIdentity = Omit<FokosPartitionIdentity, "ref"> & { ref: Pick<FokosPartitionRef, "partitionId"> };
 
 /** The mutable part of the last route context a partition received, under `__fokos/policy`. */
 export type FokosStoredPolicy<TPolicy> = { rangeConfig: FokosRangeConfig; policy: TPolicy; policyVersion: number };
