@@ -1,7 +1,5 @@
 # Rules for Agents
 
-You MUST ALWAYS follow the rules below.
+@AGENTS.md
 
-## CRITICAL
-
-- If you are working inside a directory that has an AGENTS.md or CLAUDE.md files, READ THEM FIRST!
+- Read AGENTS.md in the repository root before you start work. When you work in a directory that has its own AGENTS.md or CLAUDE.md, read it before you change files there.

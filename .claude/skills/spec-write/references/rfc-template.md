@@ -14,11 +14,12 @@ able to read it from the top and understand why the change is worth doing.
 2. Table of Contents
 3. Overview and Context
 4. Goals and Requirements
-5. Timeline and Milestones
+5. Milestones
 6. Proposed Solution
 7. Alternative Options (optional)
 8. Frequently Asked Questions
-9. Appendix (optional)
+9. References
+10. Appendix (optional)
 
 ---
 

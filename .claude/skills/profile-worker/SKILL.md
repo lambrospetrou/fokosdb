@@ -134,7 +134,7 @@ How to read the result:
 - **CPU counts JS on-CPU time only.** RPC plumbing and the SQLite call run outside JS, so most
   request latency is invisible to the sampler. A few percent of wall time is normal for an I/O-bound
   worker. Low total samples mean low JS work, not a broken capture — concentrate the load on one DO
-  (`--roots 1`) to raise density.
+  (`-e ROOTS=1`) to raise density.
 - **Heap is `alloc_space`: allocations, not retained memory.** It samples one stack per ~512 kB
   allocated. It does not show what stays live; a leak needs a different investigation.
 - Frames show `<unknown>` when the deployed version has no source maps

@@ -131,12 +131,12 @@ The failure modes this codebase repeats. Check each spec against all of them.
 1. **Migration guard.** Every operation of `PartitionDO` declares `whileMigrating`
    in its descriptor. A target that imports holds incomplete data and incomplete
    locks, so a write or transaction operation must use `"throw"` and answer
-   `partition_migrating`. Only a read-only `point`, `group` or `range` operation
-   that tolerates stale data can use `"read_source"`.
+   `partition_migrating`. Only an operation with `readOnly: true` that tolerates
+   stale data can use `"read_source"`.
 2. **Split routing.** A router (a source after the cutover, which `status`
    reports as `split_started` or `split_completed`) owns no keys. Writes, locks,
    and `txCancel` must reach the current owners, or pending rows leak forever.
-   Each owner must receive its keys in one sub-request of a `group` dispatch.
+   Each owner must receive its keys in one sub-request of a `fan_out` execution.
 3. **Swallowed fan-out errors.** When the code forwards to several owners, it
    must attempt every owner, collect the failures, and rethrow
    (`failurePolicy: "attempt_all"`, `partition_fanout_failed`). A swallowed error
@@ -155,7 +155,7 @@ The failure modes this codebase repeats. Check each spec against all of them.
 7. **Write-ahead order.** The coordinator writes each state transition to SQLite
    before it sends the outbound RPC.
 8. **`COMMITTING` is final.** It is the point of no return. A transaction in
-   `COMMITTING` (or `PREPARED` from older code) must commit. No path may cancel
+   `COMMITTING` must commit. No path may cancel
    it. Only `markCommitting` and the `CANCELLING` write decide, and both require
    `PREPARING`.
 9. **Idempotency token.** The `clientRequestToken` is the route key of the
@@ -167,4 +167,4 @@ The failure modes this codebase repeats. Check each spec against all of them.
 11. **Durable Object limits.** 10 GB per object, one thread, an alarm at a time.
     Check the current Cloudflare limits page; do not trust memory.
 12. **Internal columns are not public.** `last_read_ts`, `last_write_ts`, `data_kind`, and
-    `est_row_bytes` must not become part of a public interface.
+    `item_bytes` must not become part of a public interface.
