@@ -68,6 +68,11 @@ export const SHARDING_INTERNAL_CODES = defineCodes("FokosInternalError", "intern
 	sharding_local_must_be_sync: "5zt4je",
 	/** A descriptor is inconsistent, or the `executeLocal` action named an unknown or non-`readOnly` operation. */
 	sharding_operation_invalid: "fdqcab",
+	/**
+	 * A stored record has a `schema` that this code does not know, for example after a rollback to an
+	 * older version. The partition does not use the record, because it can read it wrong.
+	 */
+	stored_record_schema_unknown: "w2kx7d",
 });
 
 /** Every code table of this module. */

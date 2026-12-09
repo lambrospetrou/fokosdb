@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { FokosDBPartitionDO } from "../server/do-partition.js";
 import { testPartitionStub } from "../../test/stub-helpers.js";
 import { KeyCodec } from "./key-codec.js";
-import { invariantFailure } from "../../test/errors-matchers.js";
+import { fokosErrorWith, invariantFailure } from "../../test/errors-matchers.js";
 import { asRoutingHash } from "./hash-primitives.js";
 import { FOKOS_KV_KEYS, FokosShardingStore, type FokosShardingStoreOptions } from "./sharding-store.js";
 import { DEFAULT_RUNTIME_CONFIG } from "./runtime-config.js";
@@ -317,6 +317,25 @@ describe("FokosShardingStore - KV records", () => {
 			store.setDestroying();
 			expect(store.isDestroying()).toBe(true);
 			expect(state.storage.kv.get(FOKOS_KV_KEYS.DESTROYING)).toBe(true);
+		});
+	});
+
+	it("refuses an identity, an import record, or a plan head with a schema that it does not know", async () => {
+		await withStore((store, state) => {
+			const planKey = FOKOS_KV_KEYS.planHead("r1");
+			state.storage.kv.put(FOKOS_KV_KEYS.IDENTITY, { schema: 2 });
+			state.storage.kv.put(FOKOS_KV_KEYS.IMPORT, { schema: 3 });
+			state.storage.kv.put(planKey, { schema: 2, nextKey: null });
+
+			expect(() => store.getIdentity()).toThrow(
+				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.IDENTITY, schema: 2, expected: 1 }),
+			);
+			expect(() => store.getImport()).toThrow(
+				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.IMPORT, schema: 3, expected: 2 }),
+			);
+			expect(() => store.getPlanHead("r1")).toThrow(
+				fokosErrorWith("stored_record_schema_unknown", { key: planKey, schema: 2, expected: 1 }),
+			);
 		});
 	});
 

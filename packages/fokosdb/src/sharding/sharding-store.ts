@@ -13,7 +13,9 @@
  * - Row-reading methods return `KeyBytes`, never ArrayBuffer.
  */
 import { SQLSchemaMigration, SQLSchemaMigrations } from "durable-utils/sql-migrations";
+import { FokosInternalError } from "../shared/errors.js";
 import invariant from "../shared/invariant.js";
+import { SHARDING_INTERNAL_CODES } from "./errors.js";
 import { DEFAULT_RUNTIME_CONFIG } from "./runtime-config.js";
 import { one, tryOne } from "../shared/sql-cursor.js";
 import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
@@ -192,6 +194,27 @@ function boundaryOf(hk: ArrayBuffer | Uint8Array, sk: ArrayBuffer | Uint8Array):
 /** A stored routingHash as bytes. */
 function fromSqlBytes(value: ArrayBuffer | Uint8Array): Uint8Array {
 	return value instanceof Uint8Array ? value : new Uint8Array(value);
+}
+
+/**
+ * Throws `stored_record_schema_unknown` when the record under `key` exists and its `schema` is not
+ * `expected`. A newer version of the code can write a record with a higher schema. Older code that
+ * reads it, for example after a rollback, must stop and not read the record wrong.
+ */
+function checkSchema(key: string, record: { schema: number } | undefined, expected: number): void {
+	if (record === undefined || record.schema === expected) {
+		return;
+	}
+	const attributes = { key, schema: record.schema, expected };
+	console.error({
+		message:
+			"fokos/sharding-store: a stored record has a schema that this code does not know. Deploy the code version that wrote it, or a later one.",
+		...attributes,
+	});
+	throw new FokosInternalError(SHARDING_INTERNAL_CODES.stored_record_schema_unknown, {
+		message: `the stored record ${key} has the schema ${record.schema}, and this code knows only ${expected}`,
+		attributes,
+	});
 }
 
 const REPARTITION_SELECT = `SELECT r.id, r.seq, r.kind, r.state, r.queued_at, r.cutover_at, r.completed_at,
@@ -506,6 +529,7 @@ export class FokosShardingStore {
 	/** The stored identity, with the DO name that the shard group and the partition ID give. */
 	getIdentity(): FokosPartitionIdentity | undefined {
 		const identity = this.#storage.kv.get<FokosStoredPartitionIdentity>(FOKOS_KV_KEYS.IDENTITY);
+		checkSchema(FOKOS_KV_KEYS.IDENTITY, identity, 1);
 		return identity && { ...identity, ref: partitionRefOf(identity.topology.shardGroup, identity.ref.partitionId) };
 	}
 
@@ -528,7 +552,9 @@ export class FokosShardingStore {
 	// ─── KV: import, plan, destroy fence ────────────────────────────────────
 
 	getImport(): FokosImportRecord | undefined {
-		return this.#storage.kv.get<FokosImportRecord>(FOKOS_KV_KEYS.IMPORT);
+		const record = this.#storage.kv.get<FokosImportRecord>(FOKOS_KV_KEYS.IMPORT);
+		checkSchema(FOKOS_KV_KEYS.IMPORT, record, 2);
+		return record;
 	}
 
 	putImport(record: FokosImportRecord): void {
@@ -536,7 +562,10 @@ export class FokosShardingStore {
 	}
 
 	getPlanHead<TPolicy = unknown>(repartitionId: string): FokosStoredRepartitionPlan<TPolicy> | undefined {
-		return this.#storage.kv.get<FokosStoredRepartitionPlan<TPolicy>>(FOKOS_KV_KEYS.planHead(repartitionId));
+		const key = FOKOS_KV_KEYS.planHead(repartitionId);
+		const head = this.#storage.kv.get<FokosStoredRepartitionPlan<TPolicy>>(key);
+		checkSchema(key, head, 1);
+		return head;
 	}
 
 	putPlanHead(repartitionId: string, head: FokosStoredRepartitionPlan): void {
