@@ -379,7 +379,6 @@ The code has `FIXME` and `TODO` items as well, so check those periodically too.
 
 - Implement the splits with the new Durable Object Snapshot API (needs mocking locally or using the existing approach).
 - Battle test the topology Worker Cache parameters (expiration TTL and stale-while-revalidate).
-- Enable cached topology for the GSI writers and `db.gsi()` client.
 - Extend the topology caching in clients from responses.
 - Allow transactional reads during a migration by falling back to the parent partition, as `getItem` and `queryItems` already do.
 - Fix transaction coordinator scaling for transactions without idempotency tokens (`docs/agent-plans/2026-08-31-dynamic-transaction-coordinator-pool.md`).
@@ -392,8 +391,8 @@ The code has `FIXME` and `TODO` items as well, so check those periodically too.
 
 ### Features
 
-- Cleanup the public API, both for `do-partition.ts` and `db.ts`.
-- Refactor the Fokos Sharding Runtime RPCs to be a single internal RPC function that switches on the requested action.
+- Batch delete items by prefix.
+- Query items in a consistent snapshot across pages.
 - Allow online configuration (adding/removing/changing) global eventual indexes (DynamoDB GSIs) and push targets.
 - Add operation hooks that run during request forwarding and on the final serving partition (before, after, etc).
 - Allow custom FokosDB partition classes to add their own migration hooks in addition to the FokosDB items, so that custom data also moves to child partitions. When using the Snapshot API the hooks should configure what to delete.
