@@ -1,7 +1,8 @@
 # Typed expression engine
 
 Date: 2026-08-29  
-Status: **accepted design; M0-M6 implemented**
+**State:** Implemented. M0–M7 are built: M7 through `2026-09-14-read-projections-and-query-filters.md`. M8, the
+composite JSON literal bindings, is not built.
 
 Projections (section 8) and query filters (section 9) are carried forward by
 `2026-09-14-read-projections-and-query-filters.md`. That RFC is the document the implementation

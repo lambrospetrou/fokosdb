@@ -1,6 +1,6 @@
 # `queryItems` Design Plan
 
-Status: **design / not yet implemented**. This plan defines a `queryItems` operation alongside
+**State:** Implemented. This plan defines a `queryItems` operation alongside
 `putItem`/`getItem`/`deleteItem`, modeled on the DynamoDB `Query` operation and adapted to fokosdb's
 hash-partition + promoted-range topology.
 

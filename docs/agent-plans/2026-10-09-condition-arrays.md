@@ -1,6 +1,6 @@
 # RFC — A write condition as an array of condition expressions
 
-**State:** Draft
+**State:** Abandoned
 **Date:** 2026-10-09
 **Author:** Lambros
 

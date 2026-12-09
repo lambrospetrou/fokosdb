@@ -4,7 +4,7 @@
 **Date:** 2026-11-01
 **Author:** Lambros Petrou
 
-**Status:** Nothing is built. "Today" means the code on `main` at the date of this document.
+**Status:** All milestones are built. Section 1 and the word "today" describe the code before this spec.
 
 **Later change:** [The seed-scope RFC](2026-11-17-routing-hash-seed-scope.md) changes the derivation of the seed. The
 seed comes from the seed scope of the shard group, not from its whole name. It changes G1, I1 and Section 4.2.4 of

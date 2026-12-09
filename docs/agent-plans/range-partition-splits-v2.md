@@ -1,5 +1,7 @@
 # Range Partition Splits — Implementation Plan v2
 
+**State:** Implemented
+
 This is the authoritative implementation plan for splitting a single hash key's data along the sort
 key axis. It is self-contained: it specifies the data model, routing, transactions, migration,
 lifecycle, and an ordered set of implementation phases.

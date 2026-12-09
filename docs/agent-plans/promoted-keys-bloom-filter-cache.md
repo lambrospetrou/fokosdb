@@ -1,5 +1,7 @@
 # Promoted Keys Bloom Filter Cache — Implementation Plan
 
+**State:** Implemented
+
 Each hash partition maintains a bloom filter of hash keys that have been promoted into their own
 range partitions. This enables ancestor (router) hash partitions to skip intermediate hops through
 child hash partitions and route directly to the range root DO for promoted keys.

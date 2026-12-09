@@ -1,6 +1,6 @@
 # RFC — Coalesced materialization for global secondary indexes and push targets
 
-**State:** Draft
+**State:** Implemented
 **Date:** 2026-10-17
 **Author:** Lambros Petrou
 **Status:** Milestones 1 to 4 are built. Milestone 5 is deferred.

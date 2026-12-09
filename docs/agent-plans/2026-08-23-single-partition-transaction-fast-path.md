@@ -1,5 +1,7 @@
 # Single-Partition Transaction Fast Path — Implementation Plan
 
+**State:** Implemented
+
 A transaction whose items are all owned by one partition DO does not need two-phase commit. That DO
 can validate and apply the whole set inside one `storage.transactionSync`, so it can answer in a
 single round trip. This plan specifies the eligibility rule, the participant primitive, the failure

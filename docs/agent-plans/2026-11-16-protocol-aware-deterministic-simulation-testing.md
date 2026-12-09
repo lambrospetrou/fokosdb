@@ -4,7 +4,7 @@
 **Date:** 2026-11-16
 **Author:** Lambros Petrou
 
-**Status:** Nothing is built. Scratch tests outside the repository verified the workerd facts of section 4.2.2.
+**Status:** M1 and the fix are built. M2 is in progress on the branch `dst-platform-m2`. M3–M6 are not built. Scratch tests outside the repository verified the workerd facts of section 4.2.2.
 
 ## Table of contents
 
@@ -106,8 +106,8 @@ non-determinism, it reads the protocol state of every node, and it checks invari
 
 | Milestone | Delivers | Where |
 | --- | --- | --- |
-| M1 | `FokosPlatform`, with the production default, wired into every call site of section 4.2.1. No behavior change. | `src/` |
-| M2 | `fokosInspect` on the partition and the coordinator, with `selfCheck`. | `src/` |
+| M1 (DONE) | `FokosPlatform`, with the production default, wired into every call site of section 4.2.1. No behavior change. | `src/` |
+| M2 (IN PROGRESS, branch `dst-platform-m2`) | `fokosInspect` on the partition and the coordinator, with `selfCheck`. | `src/` |
 | M3 | `withDst`, the simulator, the faults, the checkers and the seeded defects for 2PC with no split: partitions and the coordinator. | `test/` |
 | M4 | The topology admin: `fokosInspect` on the admin Durable Object, its checkers and its quiescence. | `src/`, `test/` |
 | M5 | Materialization, GSIs and push targets: `fokosInspect` on the materialization Durable Object, the checkers of guarantee 1f. | `src/`, `test/` |

@@ -1,6 +1,7 @@
 # Item data kinds: bytes / text / JSONB
 
-Status: proposed
+**State:** Implemented
+
 Scope: `items` (and `pending_transactions`) data storage, the `db.ts` client boundary, the
 partition store read/write paths, size estimation, and DO→DO migration. Filtering/query features
 that consume JSONB are **out of scope** here but this design is the foundation they build on.

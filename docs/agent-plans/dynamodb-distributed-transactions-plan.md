@@ -1,5 +1,7 @@
 # Implementation Plan: DynamoDB-Style Distributed Transactions
 
+**State:** Implemented. Later plans changed the design, so some unchecked boxes below no longer apply.
+
 **Source spec:** `docs/ideas/dynamodb-distributed-transactions.md`
 **Status tracking:** Each milestone has a `[ ]` checkbox. Mark `[x]` when the milestone is reviewed and merged.
 

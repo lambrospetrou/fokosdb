@@ -1,5 +1,7 @@
 # Implementation Plan: `KeyCodec` + canonical UTF-8 `KeyBytes`
 
+**State:** Implemented
+
 **Read first:** `docs/ideas/key-ordering-utf8-convergence.md` — the SPEC. It owns the *why* and all the
 *decisions* (byte ordering, `0xFF`-tag binary, `[]` for absent key, reject empty/lone-surrogate, BLOB
 schema, depth-seeded hashing, DO-name percent-encoding, never-compare-raw invariant). This document is

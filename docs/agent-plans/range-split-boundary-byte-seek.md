@@ -1,5 +1,7 @@
 # Range split boundary computation: byte-seek optimization
 
+**State:** Superseded by section 4.2.9 of [the item size facts RFC](2026-10-31-item-size-facts-and-range-split.md).
+
 ## Problem
 
 `PartitionStore.computeRangeSplitBoundaries` (`src/lib/partition/partition-store.ts:416`) computes

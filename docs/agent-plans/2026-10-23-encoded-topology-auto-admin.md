@@ -1,10 +1,10 @@
 # RFC — Encoded topology: an admin Durable Object, Workers Cache, and a caller-side topology cache
 
-**State:** Draft
+**State:** Implemented
 **Date:** 2026-10-23
 **Author:** Lambros Petrou
 
-**Status:** M1–M5 are built. M6 is not built. Section 3 lists the milestones.
+**Status:** M1–M5 are built. M6 is MAYBE-FUTURE: it is not built, and no work on it is planned. Section 3 lists the milestones.
 
 ## Table of contents
 
@@ -191,12 +191,28 @@ deepest known hash partition, also for keys that its own traffic never showed.
 The `topology.GetForRange` read and the range part of the topology cache. A caller with a Bloom hit then enters at
 the deepest known range partition of the promoted key, or at its range root when it has no range entry yet.
 
-### M6 — The runtime forwards with the range topology (optional)
+### M6 — The runtime forwards with the range topology (MAYBE-FUTURE)
 
 A partition reads the range part of the topology cache and the promoted-key Bloom filter of the hash body when it
 forwards a promoted key. A hash partition and a range router then forward to the deepest known range partition of
 the key, also for keys and intervals that their own forwards never showed, and the range root receives less
 traffic. Section 4.2.9 gives the details. The range frontier (`rangeVisits`) is not in this milestone.
+
+This milestone is MAYBE-FUTURE, for these reasons:
+
+- Since M5, a caller with a warm topology cache enters at the deepest known range partition. A partition forwards
+  a promoted key only when the cache of the caller is cold, old, or not enabled.
+- A partition forwards only the keys that it owns. The response of each forward has a node for each partition on
+  the path, and the partition learns each range slice on that path. While the rows stay in `fokos_range_hierarchy`,
+  a partition sends at most about `rangeSplitN` forwards of one promoted routingHash to the range root, and it
+  learns each range partition of the tree one time only.
+- Without M6, a partition fetches no range body and keeps none in memory.
+- The Bloom step needs no range body, because the hash body is already in the cache for M3. But it saves at most
+  one hop for each promoted routingHash on each hash router, before the Bloom filter of the router learns the
+  promotion from the first response.
+
+Do this milestone when the metrics show many forwards to a range root, or many evictions from
+`fokos_range_hierarchy` on a hash partition that holds the route overrides of many large range trees.
 
 ## 4. Proposed solution
 
@@ -1124,7 +1140,7 @@ The hash key goes in the query as base64url. The maximum length of the URL of a 
 `TODO: measure`, and it limits the length of the hash key that this read supports. A longer key uses the hash
 path.
 
-**The runtime (M6, optional).** M3 gives the runtime the hash topology only. A promoted key still goes to the
+**The runtime (M6, MAYBE-FUTURE).** M3 gives the runtime the hash topology only. A promoted key still goes to the
 deepest learned slice of `fokos_range_hierarchy`, or to the range root. The learned slices come only from the
 responses to the forwards of the partition, and `rangeHierarchyMaxRows` bounds them. So the range root receives
 the traffic of each caller with a cold cache, of each hash partition with no learned slice for the key, and of each
@@ -1228,7 +1244,7 @@ a hash key with a new interval gets a new range body. A table with
   A root refusal propagates, and a nested initialization error does not start a fallback.
 - **No cache.** With `useTopologyCache: false`, `FokosDB` sends no topology fetch and every request enters at
   the root.
-- **Runtime range topology (M6, optional).** Section 4.2.9 lists the tests.
+- **Runtime range topology (M6, MAYBE-FUTURE).** Section 4.2.9 lists the tests.
 - **End to end.** In the vitest pool, a table splits to depth 2, the keeper receives the reports, and a new client
   enters at the leaf with `forwardCount` 0. The tests call the entrypoint helper and the keeper directly.
 - **Range lookup (M5).** A property test makes random range trees with `rangeSplitN` 2 to 4, also trees of

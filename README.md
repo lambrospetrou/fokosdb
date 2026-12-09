@@ -391,8 +391,10 @@ The code has `FIXME` and `TODO` items as well, so check those periodically too.
 
 ### Features
 
+- Implement wire protocol versioning to enable proper backwards compatible releases.
 - Batch delete items by prefix.
 - Query items in a consistent snapshot across pages.
+- Batch update items operation.
 - Allow online configuration (adding/removing/changing) global eventual indexes (DynamoDB GSIs) and push targets.
 - Add operation hooks that run during request forwarding and on the final serving partition (before, after, etc).
 - Allow custom FokosDB partition classes to add their own migration hooks in addition to the FokosDB items, so that custom data also moves to child partitions. When using the Snapshot API the hooks should configure what to delete.
