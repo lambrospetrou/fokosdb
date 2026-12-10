@@ -3,6 +3,8 @@ import { HTTPException } from "hono/http-exception";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { FokosConditionCheckError, FokosError, FokosTransactionCancelledError } from "fokosdb/client";
 import { FokosDBAutoAdminDO, FokosDBPartitionDO, FokosDBTransactionCoordinatorDO } from "fokosdb/server";
+import { counterOperations } from "./counters/operations.js";
+import { counterRoutes } from "./counters/routes.js";
 import { databasesRoutes } from "./databases/routes.js";
 import { demo2Routes } from "./demo2/index.js";
 import { helloRoutes } from "./hello/routes.js";
@@ -91,6 +93,7 @@ api.route("/hello", helloRoutes);
 api.route("/databases", databasesRoutes);
 api.route("/rpc", rpcRoutes);
 api.route("/demo2", demo2Routes);
+api.route("/counters", counterRoutes);
 
 export default {
 	async fetch(request, env, ctx): Promise<Response> {
@@ -100,4 +103,9 @@ export default {
 
 // TESTING THE FokosDBPartitionDO override capabilities.
 
-export class CustomPartitionDO extends FokosDBPartitionDO {}
+// The partition class of the tables of `makeFokosDB`. It adds the custom operations of the `/counters` routes.
+export class CustomPartitionDO extends FokosDBPartitionDO {
+	protected fokosCustomOperations() {
+		return counterOperations();
+	}
+}

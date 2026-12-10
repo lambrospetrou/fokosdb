@@ -16,6 +16,10 @@ import { testCoordinatorRef } from "../stub-helpers.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import type { ScriptRequest, ScriptResponse, ScriptStep } from "../custom-ops.js";
 import { kb, makeStub, type OpenedPartitionRpc } from "./helpers.js";
+import { FokosDB } from "../../src/client/db.js";
+import type { TestCustomOps } from "../custom-ops.js";
+import { testNamespaces } from "../namespaces.js";
+import { owningPartition } from "../transactions/tx-helpers.js";
 import {
 	CONTROLLED_NS,
 	makePartition,
@@ -69,7 +73,7 @@ describe("custom operations on one partition", () => {
 		expect(second.meta.partitions).toHaveLength(1);
 		expect(second.meta.partitions[0].rowsRead).toBeGreaterThan(0);
 		expect(second.meta.partitions[0].rowsWritten).toBeGreaterThan(0);
-		expect(await dataOf(target, "user#1", "counter")).toEqual(JSON.stringify({ value: 3 }));
+		expect(await dataOf(target, "user#1")).toEqual(JSON.stringify({ value: 3 }));
 	});
 
 	it("gives the route key as the client gave it", async () => {
@@ -375,5 +379,34 @@ describe("custom operations after a repartition", () => {
 		});
 		const owner = await partition.leafOwning(names[0]);
 		expect(await dataOf(owner as TestPartition, names[0], "s")).toBe(names[0]);
+	});
+
+	it("the client sends a write operation again after partition_migrating, until the import completes", async () => {
+		const db = new FokosDB<TestCustomOps>({
+			table: { name: `ops.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
+			namespaces: testNamespaces("CONTROLLED_PARTITION_DO"),
+			hashSplitConditions: { maxSizeMb: 1 },
+		});
+		const { pCtx, stub } = owningPartition(db, { hashKey: "any", sortKey: "sk" });
+		const root = TestPartition.at(pCtx, stub);
+		await db.callPartition({ operation: "increment", hashKey: "user#1", request: { by: 1 } });
+		let call: Promise<unknown> | undefined;
+		await withMigrationHeld(root, async (waitForAllChildRequests) => {
+			await root.triggerHashSplit();
+			await root.awaitSplitStarted();
+			await waitForAllChildRequests();
+			const child = await root.childOwning("user#1");
+			// The child imports, so it refuses a write operation before its handler runs.
+			await expect(
+				child.rpc.apiCustom(child.ctx, {
+					name: "increment",
+					route: { kind: "key", hashKey: KeyCodec.encode("user#1"), sortKey: KeyCodec.encodeOptional(undefined) },
+					req: { by: 1 },
+				}),
+			).rejects.toThrow(fokosErrorWith("partition_migrating"));
+			call = db.callPartition({ operation: "increment", hashKey: "user#1", request: { by: 1 } });
+			call.catch(() => {});
+		});
+		await expect(call).resolves.toMatchObject({ value: { value: 2 } });
 	});
 });

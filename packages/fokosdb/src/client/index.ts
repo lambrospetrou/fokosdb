@@ -105,7 +105,7 @@ export type {
 
 // ─── Custom partition operations ──────────────────────────────────────────────
 
-export type { FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
+export type { CallPartitionOptions, CallPartitionResult, FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
 
 // ─── Expressions ──────────────────────────────────────────────────────────────
 

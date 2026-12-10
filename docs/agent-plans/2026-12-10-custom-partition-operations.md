@@ -308,7 +308,7 @@ CustomOperationRpcResponse }`.
 ```ts
 type CustomOperationRoute = { kind: "key"; hashKey: KeyBytes; sortKey: KeyBytes };
 type CustomOperationRpcRequest = { name: string; route: CustomOperationRoute; req: unknown };
-type CustomOperationRpcResponse = { value: unknown; partitions: WirePartitionMeta[] };
+type CustomOperationRpcResponse = { value: unknown; partitions: ItemRpcPartitions };
 ```
 
 `route` is a tagged union with one kind, `"key"`. A later version can add a kind, for example a route that the partition
@@ -507,7 +507,9 @@ const { value, meta } = await db.callPartition({
 The method name says that the call runs on one partition. `FokosDB` gets a type parameter for the custom operations:
 `FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>>`. A `FokosDB` instance serves one table, and the
 table has one partition class, so the operations belong to the instance. With the default, `callPartition` accepts no
-name. The parameter has a default, so the change does not break existing code.
+name. The parameter has a default, so the change does not break existing code. A private field of the type only, with no
+value at run time, makes the parameter checked: a `FokosDB` with no operations, or with other request types, is not
+assignable to a `FokosDB<Ops>`.
 
 ```ts
 type CallPartitionOptions<Ops extends FokosCustomOperationSpec, K extends keyof Ops & string> = {

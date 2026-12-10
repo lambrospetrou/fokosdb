@@ -1,6 +1,8 @@
 import { waitUntil } from "cloudflare:workers";
 import {
 	DeleteItemOptions,
+	HashKey,
+	SortKey,
 	DeleteItemResult,
 	FokosMeta,
 	GetItemOptions,
@@ -49,6 +51,7 @@ import type {
 	BatchWriteItemsResult,
 } from "../shared/batch-api-types.js";
 import { isRpcTooLarge } from "../shared/batch-failure.js";
+import type { CallPartitionOptions, CallPartitionResult, FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
 import {
 	appendPageItems,
 	batchGetItemsRequest,
@@ -499,7 +502,17 @@ function validateRetryOptions(retry: Required<FokosDBRetryOptions>): void {
 	}
 }
 
-export class FokosDB implements FokosDBAPI {
+/**
+ * The client of one table. `Ops` lists the custom operations of the partition class of the table, for
+ * `callPartition`. The default has none.
+ */
+export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>> implements FokosDBAPI {
+	/**
+	 * Type only, with no value at run time. It makes the type parameter checked: a client of a subset of
+	 * the operations accepts this client, and a client with no operations or with other request types
+	 * does not.
+	 */
+	declare private readonly customOperations?: { [K in keyof Ops]: (req: Ops[K]["req"]) => Ops[K]["res"] };
 	#options: FokosDBResolvedOptions;
 	/** The route context parts of the table, which every coordinator request carries. */
 	#table: FokosDBTableConfig;
@@ -715,6 +728,23 @@ export class FokosDB implements FokosDBAPI {
 		return (await withFokosErrors(async () => await this.#deleteItem(opts))) as DeleteItemResult<T>;
 	}
 
+	/**
+	 * Runs the custom operation `operation` on the one partition that owns the route key, and returns the
+	 * value of its handler. The partition class declares the operation in `fokosCustomOperations()`, and
+	 * the type parameter `Ops` of this client checks the name, the request, and the value:
+	 *
+	 * ```ts
+	 * const db = new FokosDB<AppOps>(options);
+	 * const { value } = await db.callPartition({ operation: "incrementCounter", hashKey: "user#1", request: { by: 1 } });
+	 * ```
+	 *
+	 * The client sends the call again only after `partition_migrating`, which the partition answers
+	 * before the handler runs. A custom operation can write, so no other error sends it again.
+	 */
+	async callPartition<K extends keyof Ops & string>(opts: CallPartitionOptions<Ops, K>): Promise<CallPartitionResult<Ops[K]["res"]>> {
+		return (await withFokosErrors(async () => await this.#callPartition(opts))) as CallPartitionResult<Ops[K]["res"]>;
+	}
+
 	async transactWriteItems(opts: TransactWriteItemsOptions): Promise<TransactWriteItemsResult> {
 		return await withFokosErrors(async () => await this.#transactWriteItems(opts));
 	}
@@ -810,6 +840,24 @@ export class FokosDB implements FokosDBAPI {
 		});
 		const meta = singleMeta(res.partitions, routing);
 		return withAnswerMeta(meta, () => ({ ...getItemAnswer(opts, res, names), meta }) as GetItemResult | GetItemProjectedResult);
+	}
+
+	async #callPartition(opts: {
+		operation: string;
+		hashKey: HashKey;
+		sortKey?: SortKey;
+		request: unknown;
+	}): Promise<CallPartitionResult<unknown>> {
+		validateItemKeys(opts.hashKey, opts.sortKey);
+		const hashKey = encodeHashKey(opts.hashKey, this.#limits);
+		const sortKey = encodeSortKey(opts.sortKey, this.#limits);
+		const { value: res, routing } = await this.#partitions.call(
+			"apiCustom",
+			{ kind: "item", key: { hashKey, sortKey } },
+			{ name: opts.operation, route: { kind: "key", hashKey, sortKey }, req: opts.request },
+			{ retry: this.#retryPolicy(false) },
+		);
+		return { value: res.value, meta: singleMeta(res.partitions, routing) };
 	}
 
 	async #deleteItem(opts: DeleteItemOptions): Promise<DeleteItemResult> {

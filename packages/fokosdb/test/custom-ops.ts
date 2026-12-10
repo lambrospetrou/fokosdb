@@ -66,10 +66,10 @@ export function testCustomOperations(): FokosCustomOperations<TestCustomOps> {
 		increment: {
 			readOnly: false,
 			handle: (req, opCtx) => {
-				const key = { hashKey: opCtx.routeKey.hashKey, sortKey: "counter" };
-				const { item } = opCtx.local.getItem<Counter>(key);
+				// The counter is the item of the route key, so the scope of the call always holds it.
+				const { item } = opCtx.local.getItem<Counter>(opCtx.routeKey);
 				const value = (item?.kind === "json" ? item.data.value : 0) + req.by;
-				opCtx.local.putItem({ ...key, data: { value } });
+				opCtx.local.putItem({ ...opCtx.routeKey, data: { value } });
 				return { value };
 			},
 		},

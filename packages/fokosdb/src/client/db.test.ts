@@ -30,6 +30,9 @@ import { FokosUnavailableError, type FokosError } from "../shared/errors.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
 import { TestPartition } from "../../test/partition-do/partition-harness.js";
 import { owningPartition } from "../../test/transactions/tx-helpers.js";
+import { TARGET_WAIT } from "../../test/partition-do/helpers.js";
+import type { TestCustomOps } from "../../test/custom-ops.js";
+import type { CallPartitionResult } from "../shared/custom-operation-types.js";
 
 // Run the whole suite against every partition DO namespace so a divergence in a customer-provided
 // class (e.g. CUSTOM_PARTITION_DO) is caught as a regression. makeDB is the only namespace-coupled
@@ -1693,6 +1696,154 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			const res = await db.queryItems({ queries: [{ hashKey: "prefix-hk", sortKeyCondition: { op: "begins_with", prefix: "" } }] });
 			expect(res.items.map((i) => i.sortKey)).toEqual(["s1"]);
 		});
+	});
+});
+
+describe("FokosDB.callPartition", () => {
+	// The partition classes of these namespaces have the custom operations of `test/custom-ops.ts`.
+	function makeOpsDB(options: { ns?: PartitionNamespaceKey; maxSizeMb?: number; gsi?: true } = {}) {
+		return new FokosDB<TestCustomOps>({
+			table: { name: `ops.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
+			namespaces: testNamespaces(
+				options.ns ?? "CUSTOM_PARTITION_DO",
+				"TRANSACTION_COORDINATOR_DO",
+				options.gsi ? "GSI_MATERIALIZATION_DO" : undefined,
+			),
+			rangeSplitN: 2,
+			hashSplitConditions: { maxSizeMb: options.maxSizeMb ?? 500 },
+			rangeSplitConditions: { maxSizeMb: 500 },
+			...(options.gsi ? { captureChanges: true } : {}),
+		});
+	}
+
+	const putStep = (hashKey: string, sortKey: string, data: unknown) => ({ op: "putItem" as const, args: { hashKey, sortKey, data } });
+
+	it("runs the operation on the owner of the route key, and returns its value and the meta of that partition", async () => {
+		const db = makeOpsDB();
+		expect((await db.callPartition({ operation: "increment", hashKey: "user#1", request: { by: 2 } })).value).toEqual({ value: 2 });
+		const { value, meta } = await db.callPartition({ operation: "increment", hashKey: "user#1", request: { by: 3 } });
+
+		expect(value).toEqual({ value: 5 });
+		expect(meta.partitions).toEqual([
+			expect.objectContaining({
+				servedByActorName: owningPartition(db, { hashKey: "user#1", sortKey: "sk" }).pCtx.doName,
+				hashDepth: 0,
+			}),
+		]);
+		expect(meta.partitions[0].rowsWritten).toBeGreaterThan(0);
+		expect((await db.getItem({ hashKey: "user#1" })).item).toMatchObject({ kind: "json", data: { value: 5 } });
+		const echo = await db.callPartition({ operation: "script", hashKey: "h", sortKey: "s", request: { steps: [] } });
+		expect(echo.value.routeKey).toEqual({ hashKey: "h", sortKey: "s" });
+	});
+
+	it("checks the name and the request of the operation against the type of the client", () => {
+		const db = makeOpsDB();
+		expectTypeOf<Awaited<ReturnType<typeof db.callPartition<"increment">>>>().toEqualTypeOf<CallPartitionResult<{ value: number }>>();
+		// A client of a table holds the operations of that table, and a FokosDB without them is the same client.
+		expectTypeOf(db).toExtend<FokosDB>();
+		const check = () => {
+			// @ts-expect-error The request of increment has `by`.
+			void db.callPartition({ operation: "increment", hashKey: "h", request: { count: 1 } });
+			// @ts-expect-error The table has no operation with this name.
+			void db.callPartition({ operation: "nope", hashKey: "h", request: null });
+			// @ts-expect-error A client with no type parameter has no custom operation.
+			void makeDBFor("CUSTOM_PARTITION_DO").callPartition({ operation: "increment", hashKey: "h", request: { by: 1 } });
+		};
+		expect(check).toBeTypeOf("function");
+	});
+
+	it("answers the errors of the handler and of the partition with their codes", async () => {
+		const db = makeOpsDB();
+		await expect(db.callPartition({ operation: "script", hashKey: "h", request: { steps: [], throwAfter: "boom" } })).rejects.toThrow(
+			fokosErrorWith("custom_operation_failed", { operation: "script", message: "boom" }),
+		);
+		// The error names the partition that ran the handler.
+		const raised = await db
+			.callPartition({ operation: "script", hashKey: "h", request: { steps: [], throwAfter: "boom" } })
+			.catch((e: unknown) => e);
+		invariant(isFokosDBError(raised), "callPartition must raise a FokosDBError");
+		expect(raised.meta?.partitions).toEqual([
+			expect.objectContaining({ servedByActorName: owningPartition(db, { hashKey: "h", sortKey: "sk" }).pCtx.doName }),
+		]);
+		const base = makeDBFor("PARTITION_DO") as unknown as FokosDB<TestCustomOps>;
+		await expect(base.callPartition({ operation: "increment", hashKey: "h", request: { by: 1 } })).rejects.toThrow(
+			fokosErrorWith("custom_operation_unknown", { operation: "increment" }),
+		);
+		await expect(db.callPartition({ operation: "increment", hashKey: "", request: { by: 1 } })).rejects.toThrow(
+			fokosErrorWith("hash_key_empty"),
+		);
+	});
+
+	it("routes to the owner of the route key after a split and after a promotion", async () => {
+		const db = makeOpsDB({ maxSizeMb: 1 });
+		const { pCtx, stub } = owningPartition(db, { hashKey: "any", sortKey: "sk" });
+		const root = TestPartition.at(pCtx, stub);
+		await root.splitHash();
+		for (const hashKey of ["a", "b", "c", "d"]) {
+			const { value, meta } = await db.callPartition({ operation: "increment", hashKey, request: { by: 1 } });
+			expect(value).toEqual({ value: 1 });
+			expect(meta.partitions[0]).toMatchObject({ servedByActorName: (await root.childOwning(hashKey)).doName, hashDepth: 1 });
+		}
+
+		const leaf = await root.childOwning("alice");
+		await leaf.rpc.debugForcePromoteKey(leaf.ctx, { hashKey: KeyCodec.encode("alice") });
+		const rangeRoot = await leaf.awaitPromoted("alice");
+		const { value, meta } = await db.callPartition({
+			operation: "script",
+			hashKey: "alice",
+			sortKey: "s1",
+			request: { steps: [putStep("alice", "s1", "A"), { op: "owns", args: { hashKey: "alice", sortKey: "zzz" } }] },
+		});
+		expect(value.results).toMatchObject([{ ok: { version: expect.any(Number) } }, { ok: true }]);
+		expect(meta.partitions[0]).toMatchObject({ servedByActorName: rangeRoot.doName, rangeDepth: 0 });
+		expect((await db.getItem({ hashKey: "alice", sortKey: "s1" })).meta.partitions[0].servedByActorName).toBe(rangeRoot.doName);
+	});
+
+	it("gives a local query the same cursor as queryItems, so each one continues a page of the other", async () => {
+		const db = makeOpsDB();
+		for (const sk of ["s1", "s2", "s3", "s4", "s5"]) {
+			await db.putItem({ hashKey: "feed", sortKey: sk, data: sk });
+		}
+		const queries = [{ hashKey: "feed", sortKeyCondition: { op: "begins_with" as const, prefix: "s" } }];
+		const localQuery = async (cursor?: string) => {
+			const { value } = await db.callPartition({
+				operation: "readScript",
+				hashKey: "feed",
+				request: { steps: [{ op: "queryItems", args: { queries, limit: 2, ...(cursor === undefined ? {} : { cursor }) } }] },
+			});
+			const [result] = value.results;
+			invariant("ok" in result, "the local query succeeds");
+			return result.ok as { items: Array<{ sortKey?: unknown }>; cursor?: string };
+		};
+
+		// A page of the handler, then the client continues from its cursor.
+		const first = await localQuery();
+		expect(first.items.map((i) => i.sortKey)).toEqual(["s1", "s2"]);
+		invariant(first.cursor !== undefined, "the local page has a cursor");
+		const second = await db.queryItems({ queries, limit: 2, cursor: first.cursor });
+		expect(sksOf(second)).toEqual(["s3", "s4"]);
+
+		// The handler continues from the cursor of the client.
+		invariant(second.cursor !== undefined, "the client page has a cursor");
+		const third = await localQuery(second.cursor);
+		expect(third.items.map((i) => i.sortKey)).toEqual(["s5"]);
+		expect(third.cursor).toBeUndefined();
+
+		// The two paths give the same page and the same cursor for the same options.
+		expect((await db.queryItems({ queries, limit: 2 })).cursor).toBe(first.cursor);
+	});
+
+	it("sends a write of a handler to a GSI through the change capture", async () => {
+		const db = makeOpsDB({ gsi: true });
+		await db.callPartition({
+			operation: "script",
+			hashKey: "o1",
+			request: { steps: [putStep("o1", "s", { status: "OPEN", at: "t1", owner: "u" })] },
+		});
+		await vi.waitFor(async () => {
+			const page = await db.gsi("byStatus").queryItems({ queries: [{ hashKey: "OPEN" }] });
+			expect(page.items).toMatchObject([{ hashKey: "OPEN", sortKey: "t1", baseHashKey: "o1", baseSortKey: "s" }]);
+		}, TARGET_WAIT);
 	});
 });
 
