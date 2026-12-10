@@ -243,6 +243,12 @@ export type FokosLocalCall = {
 	 */
 	ownedSliceEnd(pos: FokosStoragePosition): FokosStoragePosition | null;
 	/**
+	 * True when the scope of this call holds the key: the owned interval of this partition, or the caller
+	 * slice during a read-through. A key of a promoted routingHash belongs to its range tree, and a router
+	 * owns no key. It throws in `beforeForward`, which serves no scope.
+	 */
+	owns(key: RouteKey): boolean;
+	/**
 	 * The spans of the footprint that this call serves: the spans of its sub-request, with each interval
 	 * clipped to the part that this partition serves. Empty for a `local` operation and for `beforeForward`.
 	 */

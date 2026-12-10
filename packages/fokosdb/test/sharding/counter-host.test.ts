@@ -1,6 +1,13 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { FokosError, FokosShardingStore, HashTopology, KeyCodec, SHARDING_UNAVAILABLE_CODES } from "../../src/sharding/index-server.js";
+import {
+	FokosError,
+	FokosShardingStore,
+	HashTopology,
+	KeyCodec,
+	SHARDING_UNAVAILABLE_CODES,
+	type FokosEnvelope,
+} from "../../src/sharding/index-server.js";
 import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { counterKey, makeCounterTable, stub } from "./counter-table.js";
@@ -49,6 +56,52 @@ describe.concurrent("Sharding runtime — counter host", () => {
 			const { end } = PartitionIdHelper.routingHashInterval(owner.routing.servedBy[0].ref.partitionId, table.root.topology);
 			expect(located.value).toEqual(end && { routingHash: end });
 		}
+		await table.settle();
+	});
+
+	it("answers call.owns in the scope of the call: on an owner, and on the source of a read-through", async () => {
+		const table = makeCounterTable();
+		const keys = Array.from({ length: 8 }, (_, i) => `own-${i}`);
+		const encoded = keys.map((key) => KeyCodec.encode(key));
+		const ownsFrom = async (key: string) =>
+			await table.client.call("ownsKeys", itemSpan(counterKey(key)), { hashKey: KeyCodec.encode(key), keys: encoded });
+
+		// One partition owns each key. `beforeForward` serves no scope, so `owns` throws there.
+		const single = await ownsFrom(keys[0]);
+		expect(single.value).toEqual({ owns: keys.map(() => true), beforeForwardThrew: true });
+
+		for (const key of keys) {
+			await table.increment(key);
+		}
+		await table.settle((n) => n[0].stats.role === "router");
+
+		// Each owner answers true for its own keys only.
+		const ownerOf = new Map<string, string>();
+		const answers = new Map<string, boolean[]>();
+		for (const key of keys) {
+			const result = await ownsFrom(key);
+			ownerOf.set(key, result.routing.servedBy[0].ref.doName);
+			answers.set(key, result.value.owns);
+		}
+		expect(new Set(ownerOf.values()).size).toBeGreaterThan(1);
+		for (const key of keys) {
+			expect(answers.get(key)).toEqual(keys.map((other) => ownerOf.get(other) === ownerOf.get(key)));
+		}
+
+		// The root is a router and owns no key. A read-through for one child answers in the slice of that child.
+		const nodes = await table.tree();
+		const child = nodes.find((n) => n.ref.doName === ownerOf.get(keys[0]))!.ref;
+		const repartitionId = await runInDurableObject(
+			stub(table.root.doName),
+			(_instance, state) => new FokosShardingStore(state.storage).getSplitRepartition()!.id,
+		);
+		const readThrough = (await callFokosRpc(stub(table.root.doName), "executeLocal", {
+			op: "ownsKeys",
+			repartitionId,
+			caller: child,
+			request: { hashKey: encoded[0], keys: encoded },
+		})) as FokosEnvelope<{ owns: boolean[] }>;
+		expect(readThrough.value.owns).toEqual(keys.map((key) => ownerOf.get(key) === child.doName));
 		await table.settle();
 	});
 
