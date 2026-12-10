@@ -444,6 +444,88 @@ The rules of a GSI:
 - When the GSI key of an item changes, a query can return the old entry and the new entry for a short time.
 - The GSI entries are in the partition namespace of the table (`namespaces.partitions`). `db.destroy()` also deletes each GSI.
 
+### Custom partition operations
+
+A custom operation is a function of your partition class that runs on the one partition that owns a
+key. It reads and writes items of that partition in one storage transaction, so a read-modify-write
+is one round trip and one atomic step. The client calls it with `db.callPartition()`.
+
+1. Declare the operations in one type. The Worker and the partition class import it as a type only:
+
+   ```ts
+   // src/ops.ts
+   export type AppOps = {
+   	incrementCounter: { req: { by: number }; res: { value: number } };
+   };
+   ```
+
+2. Return a handler for each operation from `fokosCustomOperations()` of your partition subclass:
+
+   ```ts
+   // src/index.ts
+   import { FokosDBPartitionDO, type FokosCustomOperations } from "fokosdb/server";
+   import type { AppOps } from "./ops.js";
+
+   export class MyPartitionDO extends FokosDBPartitionDO {
+   	protected fokosCustomOperations(): FokosCustomOperations<AppOps> {
+   		return {
+   			incrementCounter: {
+   				readOnly: false,
+   				handle: (req, opCtx) => {
+   					// The counter is the item of the route key.
+   					const { item } = opCtx.local.getItem<{ value: number }>(opCtx.routeKey);
+   					const value = (item?.kind === "json" ? item.data.value : 0) + req.by;
+   					opCtx.local.putItem({ ...opCtx.routeKey, data: { value } });
+   					return { value };
+   				},
+   			},
+   		};
+   	}
+   }
+   ```
+
+3. Call it with the client. The type parameter of `FokosDB` checks the name, the request, and the value:
+
+   ```ts
+   const db = new FokosDB<AppOps>(options);
+   const { value, meta } = await db.callPartition({
+   	operation: "incrementCounter",
+   	hashKey: "user#1",
+   	request: { by: 1 },
+   });
+   ```
+
+The client routes the call as `getItem` routes `{ hashKey, sortKey }`. `opCtx.local` has `getItem`,
+`batchGetItems`, `queryItems`, `putItem`, `deleteItem`, and `batchWriteItems`. Each has the options of the
+client method, runs synchronously, and returns the result of the client method without `meta`. A
+read-only operation (`readOnly: true`) gets only the read methods, and runs on the source of a split
+while its partition imports. A write operation waits for the import: the client sends it again after
+`partition_migrating`.
+
+Rules:
+
+- The request and the value of the handler travel over Workers RPC, so each must be data that structured
+  clone can copy.
+- The handler must be synchronous. A handler that returns a promise fails with
+  `sharding_local_must_be_sync`, and applies nothing.
+- When the handler throws, none of its writes apply. An error that the handler makes becomes
+  `custom_operation_failed`. A FokosDB error, for example a failed condition, keeps its code.
+- Each key of `opCtx.local` must be in the scope of the call, else the method throws
+  `custom_operation_key_not_owned`. A partition can hold a part of the sort keys of a large hash key.
+  The scope always holds the route key. Use the route key as the key of the items that one call must
+  change, or check another key with `opCtx.owns(key)`, and clip a query with `opCtx.ownedSortKeyEnd(key)`.
+- A write that throws writes nothing, for example after a failed condition or a lock of a transaction.
+  The handler can catch the error and go on, and its other writes commit when it returns. To roll back
+  the whole call, throw.
+- Read and write items only through `opCtx.local`. A direct write to `this.ctx.storage` skips the lock
+  check, the GSIs, the size checks, and the TTL, and a split does not move a table of your own.
+- A call has no limit on its reads and writes. All its writes are one storage transaction, and a large
+  transaction makes the other requests of the partition wait. Keep each call small.
+- The client does not send a custom operation again after an error other than `partition_migrating`.
+  A handler that must be safe to repeat stores its own idempotency key in an item.
+- The partition answers `custom_operation_unknown` for a name that its class does not have, for
+  example during a deploy. Add a version field to a request when you change its shape.
+
 ## Package layout
 
 `src/` splits four ways. `client/` and `server/` are the FokosDB build entries. `sharding/` is the

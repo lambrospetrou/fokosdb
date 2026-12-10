@@ -225,6 +225,7 @@ npx wrangler dev
 - **A fast path for one partition.** When one partition holds all the items of a transaction, FokosDB completes it in one round trip.
 - **Automatic partition splits.** When a partition gets too large, it splits into child partitions and moves its data in the background. Reads continue during the split, and you never reshard manually.
 - **Promotion of hot hash keys.** When one hash key gets too large, FokosDB moves it into a range tree of its own, which then splits by sort key. One large hash key does not stop your table from scaling.
+- **Custom partition operations.** Write your own operation in your partition class, and call it with `db.callPartition()`. It runs on the partition that owns its key, and reads and writes items in one atomic step, in one round trip.
 - **Global secondary indexes.** Define up to 10 GSIs. Each GSI gets its keys from an expression on the item data, and can keep a projection. FokosDB updates each GSI in the background.
 - **Push targets.** FokosDB sends the latest state of each changed item to your Worker or Durable Object over RPC. Feed a data lake or an external service, and your writes never wait for it.
 - **A topology cache.** Clients keep the partition map in Workers Cache and send most requests directly to the partition that holds the key.

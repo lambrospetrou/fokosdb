@@ -246,7 +246,7 @@ export type CustomOperationRoute = { kind: "key"; hashKey: KeyBytes; sortKey: Ke
 export type CustomOperationRpcRequest = { name: string; route: CustomOperationRoute; req: unknown };
 
 /** The RPC response of `apiCustom`: the value of the handler, and the meta of the partition that ran it. */
-export type CustomOperationRpcResponse = { value: unknown; partitions: WirePartitionMeta[] };
+export type CustomOperationRpcResponse = { value: unknown; partitions: ItemRpcPartitions };
 
 /**
  * One entry of a GSI write. `hashKey` is the GSI hash key and `sortKey` is the stored physical sort key

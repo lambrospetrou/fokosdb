@@ -5,6 +5,7 @@
 import type { BatchGetItemsOptions, BatchGetItemsResult, BatchWriteItemsOptions, BatchWriteItemsResult } from "./batch-api-types.js";
 import type {
 	DeleteItemOptions,
+	SinglePartitionMeta,
 	DeleteItemResult,
 	GetItemOptions,
 	GetItemProjectedOptions,
@@ -134,3 +135,20 @@ export type FokosCustomOperation<Req, Res> =
 export type FokosCustomOperations<Ops extends FokosCustomOperationSpec> = {
 	[K in keyof Ops & string]: FokosCustomOperation<Ops[K]["req"], Ops[K]["res"]>;
 };
+
+/** The options of `callPartition`: the operation, its route key, and its request. */
+export type CallPartitionOptions<Ops extends FokosCustomOperationSpec, K extends keyof Ops & string> = {
+	/** The name of the custom operation. */
+	operation: K;
+	/**
+	 * The route key. The client routes it as `getItem` routes its key, and the handler gets it as
+	 * `opCtx.routeKey`. No item has to exist at the route key.
+	 */
+	hashKey: HashKey;
+	sortKey?: SortKey;
+	/** The value that the handler gets as `req`. */
+	request: Ops[K]["req"];
+};
+
+/** The result of `callPartition`: the value that the handler returned, and the partition that ran it. */
+export type CallPartitionResult<Res> = { value: Res; meta: SinglePartitionMeta };

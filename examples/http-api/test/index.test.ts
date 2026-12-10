@@ -28,6 +28,25 @@ describe("http-api example worker", () => {
 		expect(await res.json()).toEqual({ message: "Hello, world!" });
 	});
 
+	it("increments a counter with a custom operation on its partition", async () => {
+		const table = `t-${crypto.randomUUID()}`;
+		const increment = async (by: unknown) =>
+			await exports.default.fetch(`https://example.com/api/counters/${table}/visits/increment`, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ by }),
+			});
+		expect(await (await increment(2)).json()).toEqual({ value: 2 });
+		expect(await (await increment(3)).json()).toEqual({ value: 5 });
+		expect((await increment("x")).status).toBe(400);
+
+		const read = await exports.default.fetch(`https://example.com/api/counters/${table}/visits`, { headers });
+		expect(await read.json()).toEqual({ value: 5 });
+		// The counter is an ordinary item, so the item API reads it too.
+		const get = await rpc(table, "getItem", { hashKey: "counter#visits" });
+		expect(await get.json()).toMatchObject({ item: { kind: "json", data: JSON.stringify({ value: 5 }) } });
+	});
+
 	it("round-trips an item through the partition Durable Objects", async () => {
 		const table = `t-${crypto.randomUUID()}`;
 
