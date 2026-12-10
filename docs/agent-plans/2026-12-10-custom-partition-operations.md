@@ -56,6 +56,11 @@ in the partition.
 - `conditionalWrite` runs the steps of one item in its own `transactionSync`.
 - The Durable Objects documentation states: "If `callback()` throws an exception, the transaction will be rolled
   back." The documentation does not describe a `transactionSync` call inside another `transactionSync` callback.
+- In workerd, `transactionSync` is a SQLite savepoint (`DurableObjectStorage::transactionSync` in
+  `src/workerd/api/actor-state.c++`): `SAVEPOINT _cf_sync_savepoint`, then `RELEASE`, or `ROLLBACK TO` and `RELEASE`
+  on a throw. Its comment states that the constant name "works at any nesting depth". So a nested `transactionSync`
+  that throws rolls back only its own writes, and the outer callback can catch the error and go on. After a critical
+  SQL error, each level refuses to commit.
 - The `admit` hook of the partition checks the size of the partition only for the admission tag `"write"`. The batch
   write uses the tag `"batch_write"`, and its handler checks the size for each put. So an over-size partition still
   applies a delete.
@@ -402,10 +407,10 @@ that looks complete would hide rows on another partition. The handler clips its 
 `FokosLocalItemsReader` has the reader methods. `FokosLocalItemsAPI` has all methods. When a read-only operation calls a
 write method at run time, for example from JavaScript with no types, the method throws `custom_operation_read_only`.
 
-A write method uses the same steps as the RPC handlers: `assertNotLocked`, the condition, `sizeRefusal` for a put, then
-`upsertNow` or `deleteNow`, and `signalGrowth` with the `call` of the dispatch. `PartitionStore` writes the change
-capture rows, so the materialization and the GSIs get each change. The local API does not call `conditionalWrite`,
-because `conditionalWrite` opens its own `transactionSync` (section 4.2.6).
+A write method calls the local handler of the RPC of the same name: `putItemLocal`, `deleteItemLocal`, or
+`batchWriteLocal`. So it uses the same steps: `assertNotLocked`, the condition, then `upsertNow` or `deleteNow` in
+`conditionalWrite`, and `signalGrowth` with the `call` of the dispatch. A put checks `sizeRefusal` before it calls the
+handler. `PartitionStore` writes the change capture rows, so the materialization and the GSIs get each change.
 
 An error of a write method keeps its FokosDB code. Examples: `item_locked_by_transaction`, a condition failure, and
 `partition_over_size`. The handler can catch it.
@@ -422,15 +427,11 @@ The `local` entry of the registry runs the handler inside one `ctx.storage.trans
 5. When the handler returns, the writes commit together. The entry returns `{ value, partitions }`. `partitions` has
    the rows that the local API read and wrote.
 
-The design does not nest `transactionSync`, because the Durable Objects documentation does not describe nesting. So a
-write method has no rollback of its own, and it must not leave a partial write behind when the handler catches its
-error. Two rules hold this:
-
-- A write method does each check before its first write statement: the ownership check, the lock check, the
-  condition, and the size check. A failed check writes nothing, so the handler can catch it and go on.
-- When a write statement throws after the first write statement of the method, the context marks the call as failed.
-  Each later method of the context throws, and step 5 throws the first error even when the handler returns. So the
-  whole call rolls back.
+`conditionalWrite` writes each item in its own `transactionSync`, as for an RPC. Inside the transaction of the call,
+that `transactionSync` is a savepoint (section 1.2). So a write method that throws writes nothing: a failed check and an
+error of a write statement both roll back only that item. The handler can catch the error and go on, and its other
+writes commit at step 5. To roll back the whole call, the handler throws. `PartitionStore.transactionSync` also restores
+its block of item ids when a nested callback throws, so the rollback of a reservation gives no id two times.
 
 A synchronous handler holds the Durable Object for its whole run. No other request runs between two local API calls,
 and the ownership of a key cannot change during the call.
@@ -606,7 +607,8 @@ The documentation of `fokosCustomOperations()` and `README.md` must state these 
   and two more for each failed condition.
 - The ownership check reads the router state one time for each handler call. On a hash partition, each key then reads
   its route override, which is one SQLite lookup. On a range partition, the check reads no row for each key.
-- A handler call opens one `transactionSync`. A `batchWriteItems` RPC today opens one for each item.
+- A handler call opens one `transactionSync`. Each item write in it is a savepoint: one `SAVEPOINT` and one
+  `RELEASE` statement, which read and write no rows. A `batchWriteItems` RPC opens one `transactionSync` for each item.
 
 #### 4.2.16 Testing
 
@@ -621,8 +623,9 @@ Milestone 3:
 
 - A handler that writes and then throws applies nothing.
 - A handler that catches a failed condition, or a lock refusal, goes on, and its other writes commit.
-- A write statement that throws after the first write statement fails the whole call, also when the handler catches
-  the error.
+- A write statement that throws rolls back only its item, and the handler can catch the error and go on.
+- `PartitionStore`: a nested `transactionSync` that throws rolls back only its own writes and its reservation of item
+  ids, and gives no id two times.
 - A handler that returns a thenable applies nothing.
 - A put to a locked item throws `item_locked_by_transaction`.
 - A write of a handler reaches a GSI through the change capture.
@@ -722,11 +725,13 @@ handler must handle in its own logic, for example on a range partition.
 A custom operation is not idempotent in general. A retry after an unknown outcome can apply the operation two times.
 `partition_migrating` proves that the handler did not run, so the client retries it.
 
-### Why does the design not nest `transactionSync`?
+### Why does the design nest `transactionSync`?
 
-The Durable Objects documentation does not describe a nested `transactionSync`. The design depends only on the
-documented rollback of one `transactionSync`, and on the rule that each write method checks everything before its
-first write statement.
+Each item write keeps its own `transactionSync`, as on the RPC path, so a write that throws never leaves a part of an
+item. Without nesting, a write statement that throws after another statement of the same item leaves that part in the
+transaction of the call, and the whole call must fail to remove it. The public documentation does not describe
+nesting, but workerd implements `transactionSync` as a savepoint that works at any depth (section 1.2). The
+`PartitionStore` test of milestone 3 checks the rollback of a nested block in workerd.
 
 ## 7. References
 

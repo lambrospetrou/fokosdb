@@ -111,9 +111,19 @@ import {
 	decodeItemKeys,
 	IDEMPOTENCY_WINDOW_MS,
 	MAX_PAYLOAD_BYTES_PER_BATCH,
+	resolveLimits,
 	txOrderTimestampNow,
 	validateTransactResponseBytes,
+	type FokosDBLimits,
 } from "../shared/transaction-limits.js";
+import {
+	checkCustomOperations,
+	CUSTOM_OPERATION_PREFIX,
+	customOperationEntry,
+	unknownCustomOperation,
+	type CustomOperationHost,
+} from "./custom-operations.js";
+import type { FokosCustomOperations, FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
 import {
 	CONFLICT_CODES,
 	FokosConflictError,
@@ -226,6 +236,17 @@ export type BatchWriteRpcItem = {
 } & ({ operation: "put"; data: string | Uint8Array; kind: DataKind; ttlAt?: number } | { operation: "delete" });
 
 export type BatchWriteItemsRpcRequest = { items: BatchWriteRpcItem[] };
+
+// ─── custom operation RPC types ───────────────────────────────────────────────
+
+/** The route key of a custom operation, encoded. The partition that owns the key runs the handler. */
+export type CustomOperationRoute = { kind: "key"; hashKey: KeyBytes; sortKey: KeyBytes };
+
+/** The RPC request of `apiCustom`. `req` is the request of the handler, in the format of the application. */
+export type CustomOperationRpcRequest = { name: string; route: CustomOperationRoute; req: unknown };
+
+/** The RPC response of `apiCustom`: the value of the handler, and the meta of the partition that ran it. */
+export type CustomOperationRpcResponse = { value: unknown; partitions: WirePartitionMeta[] };
 
 /**
  * One entry of a GSI write. `hashKey` is the GSI hash key and `sortKey` is the stored physical sort key
@@ -407,6 +428,8 @@ export type PartitionOps = {
 	apiScanItems: { req: ScanItemsRpcRequest; res: ScanItemsRpcResponse };
 	apiBatchGetItems: { req: BatchGetItemsRpcRequest; res: BatchGetItemsRpcResponse };
 	apiBatchWriteItems: { req: BatchWriteItemsRpcRequest; res: BatchWriteItemsRpcResponse };
+	/** Runs the custom operation `name`. The registry holds it as `custom.<name>`. */
+	apiCustom: { req: CustomOperationRpcRequest; res: CustomOperationRpcResponse };
 	gsiWriteEntries: { req: GsiWriteEntriesRequest; res: GsiWriteEntriesResponse };
 	txPrepare: { req: PrepareRequest; res: PrepareResponse };
 	txCommit: { req: CommitRequest; res: CommitResponse };
@@ -421,6 +444,14 @@ export type PartitionOps = {
 	status: { req: null; res: PartitionStatusView };
 	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. The promotion status this partition holds for one hash key. */
 	promotedKeyStatus: { req: { hashKey: KeyBytes }; res: PromotedKeyStatus | null };
+};
+
+/**
+ * The operations of the registry of the runtime. `apiCustom` is not one: it dispatches the operation
+ * `custom.<name>` that it names.
+ */
+export type PartitionRegistryOps = Omit<PartitionOps, "apiCustom"> & {
+	[K in `${typeof CUSTOM_OPERATION_PREFIX}${string}`]: { req: CustomOperationRpcRequest; res: CustomOperationRpcResponse };
 };
 
 /** The RPC surface of the class. `db.ts` and the coordinator type their stubs with it. */
@@ -452,7 +483,7 @@ const rowKeyOf = (row: { hk: KeyBytes; sk: KeyBytes }) => ({ hashKey: row.hk, so
 
 export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	/** The sharding runtime: identity, routing, repartitions, and the alarm. Every public method is one `dispatch`. */
-	protected readonly fokos: FokosShardingRuntime<FokosDBPolicy, PartitionOps>;
+	protected readonly fokos: FokosShardingRuntime<FokosDBPolicy, PartitionRegistryOps>;
 	/** The id of this instance as a string. The id never changes, so it is made one time. */
 	readonly #actorId: string;
 	#store: PartitionStore;
@@ -483,12 +514,20 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		fokosDBRoutingHashSeedResolverOf(this.config().routingHashBaseSeed)(shardGroup);
 	/** Finds the namespaces of the table by their fingerprints. */
 	readonly #namespaces: FokosNamespaceResolver;
+	/** The custom operations of this class, from `fokosCustomOperations()`. */
+	readonly #customOperations: ReadonlyMap<
+		string,
+		ReturnType<typeof checkCustomOperations> extends ReadonlyMap<string, infer D> ? D : never
+	>;
+	/** The key size limits of the policy, resolved one time for each policy object. */
+	#limits: { policy: FokosDBPolicy; limits: FokosDBLimits } | undefined;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		this.#platform = this.fokosPlatform(ctx);
 		this.#namespaces = hostNamespaceResolver(env, ctx.exports, (req) => this.fokosNamespace(req));
 		this.#actorId = ctx.id.toString();
+		this.#customOperations = checkCustomOperations(this.fokosCustomOperations());
 		// The runtime is created after this store. The callbacks run only when a statement or a
 		// decision needs the answer.
 		this.#store = new PartitionStore(ctx.storage, {
@@ -551,7 +590,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		});
 		const topologyCache = new TopologyCacheMemo((promise) => ctx.waitUntil(promise), "nsFp", this.#platform);
 		// The runtime runs the sharding migrations in its own blockConcurrencyWhile, before the host's.
-		this.fokos = new FokosShardingRuntime<FokosDBPolicy, PartitionOps>({
+		this.fokos = new FokosShardingRuntime<FokosDBPolicy, PartitionRegistryOps>({
 			ctx,
 			// Host code: it reads the fingerprint and the location hint from the policy and applies the jurisdiction.
 			stub: (routeCtx, doName) => partitionStubByName(this.#namespaces, routeCtx, doName),
@@ -619,6 +658,18 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 	async apiBatchWriteItems(ctx: FokosDBRouteContext, req: BatchWriteItemsRpcRequest) {
 		return await this.#api("apiBatchWriteItems", ctx, req);
+	}
+	/**
+	 * Runs a custom operation of this class on the partition that owns the route key. It refuses a name
+	 * that this class does not declare before the runtime routes the call.
+	 */
+	async apiCustom(ctx: FokosDBRouteContext, req: CustomOperationRpcRequest) {
+		this.#enterApi("apiCustom");
+		const name = typeof req?.name === "string" ? req.name : "";
+		if (!this.#customOperations.has(name)) {
+			throw unknownCustomOperation(name);
+		}
+		return await this.fokos.dispatch(`${CUSTOM_OPERATION_PREFIX}${name}`, ctx, req);
 	}
 	async gsiWriteEntries(ctx: FokosDBRouteContext, req: GsiWriteEntriesRequest) {
 		return await this.#api("gsiWriteEntries", ctx, req);
@@ -749,7 +800,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 * partition arms nothing: the `prepareDestroy` action disarms the sweep, and a request that
 	 * arrives between the fence and the `destroy` action must not start the timer again.
 	 */
-	#api<K extends keyof PartitionOps>(op: K, ctx: FokosDBRouteContext, req: PartitionOps[K]["req"]) {
+	#api<K extends keyof PartitionRegistryOps & keyof PartitionOps>(op: K, ctx: FokosDBRouteContext, req: PartitionOps[K]["req"]) {
+		this.#enterApi(op);
+		return this.fokos.dispatch(op, ctx, req);
+	}
+
+	/** The checks of `#api` before its dispatch. */
+	#enterApi(op: string): void {
 		this.#checkInit(op);
 		try {
 			if (!this.fokos.isFenced()) {
@@ -759,7 +816,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			// A config read that throws lands in `#initError`, which the check below answers.
 		}
 		this.#checkInit(op);
-		return this.fokos.dispatch(op, ctx, req);
 	}
 
 	/** True when the policy of this partition turns on the capture of item changes. */
@@ -873,6 +929,41 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 
 	/**
+	 * The custom operations of this class. The client calls one with `callPartition`, and the partition
+	 * that owns its route key runs its handler. The default has none. A subclass returns its handlers:
+	 *
+	 * ```ts
+	 * protected fokosCustomOperations(): FokosCustomOperations<AppOps> {
+	 *   return {
+	 *     incrementCounter: {
+	 *       readOnly: false,
+	 *       handle: (req, opCtx) => {
+	 *         const { item } = opCtx.local.getItem<{ value: number }>(opCtx.routeKey);
+	 *         const value = (item?.kind === "json" ? item.data.value : 0) + req.by;
+	 *         opCtx.local.putItem({ ...opCtx.routeKey, data: { value } });
+	 *         return { value };
+	 *       },
+	 *     },
+	 *   };
+	 * }
+	 * ```
+	 *
+	 * The base constructor calls this method one time, before the field initializers of the subclass run,
+	 * so it must not read a field of the subclass. A handler runs later, and can read them.
+	 *
+	 * A handler must be synchronous, and must read and write items only through `opCtx.local`. A direct
+	 * write to `this.ctx.storage` skips the lock check, the change capture, the size checks, and the TTL,
+	 * and a row of a table of its own stays on the source after a split. A key outside the scope of the
+	 * call throws: check it with `opCtx.owns`, and clip a query with `opCtx.ownedSortKeyEnd`. All writes
+	 * of one call are one storage transaction, and a large one makes the other requests of the partition
+	 * wait. A custom operation is not retried automatically, so a handler that must be safe to repeat
+	 * stores its own idempotency key in an item.
+	 */
+	protected fokosCustomOperations(): FokosCustomOperations<FokosCustomOperationSpec> {
+		return {};
+	}
+
+	/**
 	 * The order of the walk of a scan. A scan walks an interval across routingHashes, which the runtime
 	 * plans in ascending order only, so FokosDB always gives "asc". A test host overrides it to check that
 	 * the runtime refuses "desc" on every path.
@@ -962,8 +1053,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 
 	// ═══ operations ══════════════════════════════════════════════════════════
 
-	private operations(): FokosOperations<PartitionOps> {
+	private operations(): FokosOperations<PartitionRegistryOps> {
+		const host = this.#customOperationHost();
+		const custom = Object.fromEntries(
+			[...this.#customOperations].map(([name, decl]) => [CUSTOM_OPERATION_PREFIX + name, customOperationEntry(name, decl, host)]),
+		);
 		return {
+			...custom,
 			apiPutItem: {
 				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: req.sortKey } }],
 				execution: { kind: "one_owner" },
@@ -1400,6 +1496,30 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		};
 	}
 
+	/** The parts of this partition that a custom operation uses: the transaction of its call, and the local handlers. */
+	#customOperationHost(): CustomOperationHost {
+		return {
+			limits: () => {
+				const policy = this.fokos.policy();
+				if (this.#limits?.policy !== policy) {
+					this.#limits = { policy, limits: resolveLimits(policy.limits) };
+				}
+				return this.#limits.limits;
+			},
+			transactionSync: (fn) => this.#store.transactionSync(fn),
+			routingHashForKey: (hashKey) => this.fokos.routingHashForKey(hashKey),
+			readItem: (req) => this.readItemLocally(req),
+			batchGet: (req) => this.batchGetLocal(req),
+			query: (req) => this.queryItemsLocal(req),
+			put: (req, call) => this.putItemLocal(req, call),
+			delete: (req) => this.deleteItemLocal(req),
+			batchWrite: (req, call) => this.batchWriteLocal(req, call),
+			sizeRefusal: (op) => this.sizeRefusal(op, this.fokos.policy()),
+			requestSplitEvaluation: () => this.fokos.requestSplitEvaluation(),
+			answered: (counts) => this.answered(counts),
+		};
+	}
+
 	/**
 	 * Reports what a write handler learned and its response does not carry: the keys that grew past
 	 * their share of the cap, and that the partition may need a split. Promotions are reported first,
@@ -1466,6 +1586,8 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 * A failed condition writes nothing. It reads the old image when `wantsImage` is true and the item
 	 * exists. With `readOld`, a condition that passes reads the old row before `write`, so `old` is the
 	 * row that the write replaced. `putItem`, `deleteItem`, and each operation of a batch write share it.
+	 * A custom operation calls it inside the transaction of its call, where this `transactionSync` is a
+	 * savepoint: a throw rolls back this item only.
 	 */
 	private conditionalWrite<W>(
 		routingHash: RoutingHash,

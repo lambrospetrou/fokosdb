@@ -12,6 +12,7 @@
  */
 import { systemPlatform, type FokosPlatform } from "../src/shared/platform.js";
 import { FokosDBPartitionDO } from "../src/server/do-partition.js";
+import { testCustomOperations } from "./custom-ops.js";
 import { FokosUnavailableError } from "../src/shared/errors.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../src/sharding/errors.js";
 import type { FokosDBRouteContext } from "../src/shared/partition-context.js";
@@ -95,6 +96,11 @@ export type TxResponseRule<Op extends TxOp> = (
 ) & { times?: number };
 
 export class ControlledPartitionDO extends FokosDBPartitionDO {
+	/** The custom operations of the tests, so that a test can hold the import of a custom operation. */
+	protected fokosCustomOperations() {
+		return testCustomOperations();
+	}
+
 	#pullGate: (Gate & { spec: PullGateSpec }) | null = null;
 	#pullStats: PullStats = { calls: 0, heldTargets: [], pulls: [] };
 	#initGate: Gate | null = null;
