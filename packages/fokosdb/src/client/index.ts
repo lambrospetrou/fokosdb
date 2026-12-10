@@ -103,6 +103,10 @@ export type {
 	ItemBatcher,
 } from "../shared/batch-api-types.js";
 
+// ─── Custom partition operations ──────────────────────────────────────────────
+
+export type { FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
+
 // ─── Expressions ──────────────────────────────────────────────────────────────
 
 export type { JsonComposite, JsonPrimitive, JsonValue } from "../shared/json-types.js";

@@ -12,6 +12,7 @@ import { FOKOS_LIBRARY_CODE_TABLES, type FokosErrorCode } from "../src/shared/er
 import { SHARDING_INTERNAL_CODES } from "../src/sharding/errors.js";
 import type { PartitionDOConfigOverrides } from "../src/server/host-config.js";
 import { TEST_ROUTING_HASH_BASE_SEED } from "./routing-hash.js";
+import { testCustomOperations } from "./custom-ops.js";
 
 /** Every code definition of the library by its code. */
 export const CODE_DEFS: Record<FokosErrorCode, FokosCodeDef> = Object.assign({}, ...FOKOS_LIBRARY_CODE_TABLES);
@@ -27,8 +28,12 @@ export { FokosDBAutoAdminDO } from "../src/server/do-auto-admin.js";
 export { FokosDBTopologyCache } from "../src/server/topology-entrypoint.js";
 
 // db.test.ts runs its whole suite over CUSTOM_PARTITION_DO as well, so that a
-// subclassed FokosDBPartitionDO stays covered.
-export class CustomPartitionDO extends FokosDBPartitionDO {}
+// subclassed FokosDBPartitionDO stays covered. It has the custom operations of the tests.
+export class CustomPartitionDO extends FokosDBPartitionDO {
+	protected fokosCustomOperations() {
+		return testCustomOperations();
+	}
+}
 
 // The partition class of a deployment with its own `routingHashBaseSeed`. The value lives in the
 // code, so it stays the same after a restart, as a value from a Worker variable does.

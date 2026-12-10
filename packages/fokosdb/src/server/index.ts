@@ -5,6 +5,15 @@
  * find the classes its bindings name.
  */
 export { FokosDBPartitionDO } from "./do-partition.js";
+/** The types of the custom operations that a subclass returns from `fokosCustomOperations()`. */
+export type {
+	FokosCustomOperation,
+	FokosCustomOperationContext,
+	FokosCustomOperations,
+	FokosCustomOperationSpec,
+	FokosLocalItemsAPI,
+	FokosLocalItemsReader,
+} from "../shared/custom-operation-types.js";
 /** The return types of the `fokosConfig()` hook of each Durable Object class. */
 export type {
 	MaterializationDOConfigOverrides,

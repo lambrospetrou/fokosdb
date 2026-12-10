@@ -2622,6 +2622,32 @@ describe("PartitionStore - the item-id counter", () => {
 		});
 	});
 
+	// A custom operation writes each item in a nested `transactionSync`, which workerd makes a SQLite
+	// savepoint. A nested block that throws rolls back its own writes, also its reservation, and the
+	// outer block goes on.
+	it("rolls back only a nested transaction that throws, and gives no id two times", async () => {
+		await withStore((store, state) => {
+			store.transactionSync(() => {
+				expect(() =>
+					store.transactionSync(() => {
+						put(store, "rolled-back");
+						throw new Error("roll back");
+					}),
+				).toThrow("roll back");
+				put(store, "a");
+				put(store, "b");
+			});
+			const rows = (hk: string) => state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items WHERE hk = ?`, kb(hk)).one().n;
+			expect([rows("rolled-back"), rows("a"), rows("b")]).toEqual([0, 1, 1]);
+			expect(highWaterMark(state)).toBe(1025);
+			const restarted = new PartitionStore(state.storage);
+			put(restarted, "c");
+			put(restarted, "d");
+			const ids = ["a", "b", "c", "d"].map((hk) => idOf(state, hk));
+			expect(new Set(ids).size).toBe(4);
+		});
+	});
+
 	it("an ingest raises the mark above its copied ids, and the next row takes an id above them", async () => {
 		await withStore((store, state) => {
 			put(store, "local");

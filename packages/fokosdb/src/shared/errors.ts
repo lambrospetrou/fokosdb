@@ -532,6 +532,10 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	batch_payload_too_large: "v3pw8k",
 	gsi_index_name_invalid: "dnzhwt",
 	test_rpc_disabled: "d49sed",
+	/** The partition has no custom operation with the name. */
+	custom_operation_unknown: "ruhetn",
+	/** A read-only custom operation called a write method of its local API. */
+	custom_operation_read_only: "jnuxny",
 });
 
 /** The codes of an expression that is not valid. `attributes.expressionCode` holds the `ExpressionErrorCode`. */
@@ -549,6 +553,10 @@ export const UNPROCESSABLE_CODES = defineCodes("FokosUnprocessableError", "calle
 	update_ttl_invalid: "r4tm8w",
 	/** SQLite could not evaluate an expression on the data of the item. `attributes.expressionCode` is `runtime_capability`. */
 	expression_evaluation_failed: "sqh2wu",
+	/** A key of the local API of a custom operation is outside the scope of the call. */
+	custom_operation_key_not_owned: "rvvpdg",
+	/** A custom operation threw an error that is not a FokosError. `attributes` has `operation` and `message`. */
+	custom_operation_failed: "j843ck",
 });
 
 export const CONFLICT_CODES = {
