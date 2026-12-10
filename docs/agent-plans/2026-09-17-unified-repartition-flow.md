@@ -780,7 +780,7 @@ paths must catch this post-write failure because their item transaction already 
 
 ### 4.5 Target state machine
 
-> UPDATE: see `docs/agent-plans/2026-12-09-repartition-copy-by-snapshot.md` for the snapshot copy, `trimming`, `forked`.
+> UPDATE: see `docs/agent-plans/2026-12-09-repartition-copy-by-snapshot.md` for the `trimming` state.
 
 The target transitions are:
 
