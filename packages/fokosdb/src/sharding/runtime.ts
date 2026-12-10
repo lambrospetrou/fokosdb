@@ -2706,24 +2706,53 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	/**
 	 * A `local` or `beforeForward` call collects its signals; the caller applies them after a success.
 	 * `slice` is the caller slice of a read-through, which is the scope of the call. Else the scope is the
-	 * owned interval of this partition.
+	 * owned interval of this partition. `scoped` is false for `beforeForward`, which serves no scope.
 	 */
 	#localCall(
 		slice: FokosSlice | null = null,
 		spans: readonly NormalizedSpan[] | (() => readonly NormalizedSpan[]) = [],
+		scoped = true,
 	): { call: FokosLocalCall; signals: FokosSignals[] } {
 		const signals: FokosSignals[] = [];
 		// The public spans are made when the handler first reads them: most handlers never do.
 		let served: readonly FokosSpan[] | undefined;
+		// The owner check reads the router state one time. A cutover changes the epoch, and the next
+		// question makes a new check, so an answer after an `await` is also current.
+		let check: { epoch: number; owns: (key: RouteKey) => boolean } | undefined;
 		const call: FokosLocalCall = {
 			signal: (s) => signals.push(s),
 			ownedSliceEnd: (pos) => this.#ownedSliceEnd(pos, slice),
+			owns: (key) => {
+				invariant(scoped, "fokos/runtime.owns: beforeForward serves no scope");
+				if (check?.epoch !== this.#ownershipEpoch) {
+					check = { epoch: this.#ownershipEpoch, owns: slice === null ? this.ownerCheck() : (k) => this.#ownsInCallerSlice(k, slice) };
+				}
+				return check.owns(key);
+			},
 			get spans() {
 				served ??= (typeof spans === "function" ? spans() : spans).map(publicSpan);
 				return served;
 			},
 		};
 		return { call, signals };
+	}
+
+	/**
+	 * True when the caller slice of a read-through holds the key. A `hash_child` slice checks only the
+	 * digit of its depth, so the key must also be inside this partition. A promoted routingHash belongs to
+	 * its range tree. A hash split starts only after each promotion completed, so each cut-over override
+	 * here is a completed one, which `#planInCallerSlice` also sends to the range tree.
+	 */
+	#ownsInCallerSlice(key: RouteKey, slice: FokosSlice): boolean {
+		const pos = this.#positionOf(key);
+		if (!this.#ownsByTopology(pos) || !sliceIncludesPosition(slice, pos.routingHash, pos, this.identity().topology)) {
+			return false;
+		}
+		if (slice.kind !== "hash_child") {
+			return true;
+		}
+		const override = this.#store.routeOverrideFor(pos.routingHash);
+		return !(override && cutOver(override.state));
 	}
 
 	/**
@@ -2775,7 +2804,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (!descriptor.beforeForward) {
 			return [];
 		}
-		const { call, signals } = this.#localCall();
+		const { call, signals } = this.#localCall(null, [], false);
 		descriptor.beforeForward(req, call);
 		return signals;
 	}

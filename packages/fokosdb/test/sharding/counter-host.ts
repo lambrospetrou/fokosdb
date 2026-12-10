@@ -47,6 +47,15 @@ export type CounterOps = {
 		res: FokosStoragePosition | null;
 	};
 	/**
+	 * Answers `call.owns` for each key in the scope of the call. It routes by `hashKey` and reads through
+	 * the source while its owner imports. `beforeForwardThrew` tells whether `call.owns` threw in
+	 * `beforeForward` of the same request.
+	 */
+	ownsKeys: {
+		req: { hashKey: KeyBytes; keys: KeyBytes[] };
+		res: { owns: boolean[]; beforeForwardThrew: boolean };
+	};
+	/**
 	 * Increments many counters with the failure policy `collect`. Admission refuses a part with a key
 	 * that starts with `refuse-`, and the local handler throws, before any write, for a part with a key
 	 * that starts with `throw-`.
@@ -80,6 +89,8 @@ const PAGE_ROWS = 2;
 export class CounterPartitionDO extends DurableObject<Env> implements FokosShardingRpc {
 	readonly fokos: FokosShardingRuntime<CounterPolicy, CounterOps>;
 	private requestCount = 0;
+	/** The answer of the last `beforeForward` of `ownsKeys`. The tests send one request at a time. */
+	private beforeForwardThrew = false;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -136,6 +147,13 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 		req: CounterOps["locate"]["req"],
 	): Promise<FokosEnvelope<CounterOps["locate"]["res"]>> {
 		return await this.fokos.dispatch("locate", ctx, req);
+	}
+
+	async ownsKeys(
+		ctx: FokosRouteContext<CounterPolicy>,
+		req: CounterOps["ownsKeys"]["req"],
+	): Promise<FokosEnvelope<CounterOps["ownsKeys"]["res"]>> {
+		return await this.fokos.dispatch("ownsKeys", ctx, req);
 	}
 
 	async incrementMany(
@@ -240,6 +258,24 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 				whileMigrating: "throw",
 				admissionTag: "locate",
 				local: (req, call) => call.ownedSliceEnd({ routingHash: req.routingHash }),
+			},
+			ownsKeys: {
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: NO_SORT_KEY } }],
+				execution: { kind: "one_owner" },
+				whileMigrating: "read_source",
+				readOnly: true,
+				beforeForward: (req, call) => {
+					try {
+						call.owns({ hashKey: req.hashKey, sortKey: NO_SORT_KEY });
+						this.beforeForwardThrew = false;
+					} catch {
+						this.beforeForwardThrew = true;
+					}
+				},
+				local: (req, call) => ({
+					owns: req.keys.map((hashKey) => call.owns({ hashKey, sortKey: NO_SORT_KEY })),
+					beforeForwardThrew: this.beforeForwardThrew,
+				}),
 			},
 			incrementMany: {
 				footprint: (req) => req.items.map((item) => ({ kind: "item", key: { hashKey: item.hashKey, sortKey: NO_SORT_KEY } })),
