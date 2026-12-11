@@ -496,7 +496,7 @@ is one round trip and one atomic step. The client calls it with `db.callPartitio
    ```
 
 The client routes the call as `getItem` routes `{ hashKey, sortKey }`. `opCtx.local` has `getItem`,
-`batchGetItems`, `queryItems`, `putItem`, `deleteItem`, and `batchWriteItems`. Each has the options of the
+`batchGetItems`, `queryItems`, `putItem`, `deleteItem`, `updateItem`, and `batchWriteItems`. Each has the options of the
 client method, runs synchronously, and returns the result of the client method without `meta`. A
 read-only operation (`readOnly: true`) gets only the read methods, and runs on the source of a split
 while its partition imports. A write operation waits for the import: the client sends it again after

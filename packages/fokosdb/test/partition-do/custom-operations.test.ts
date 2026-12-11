@@ -59,6 +59,13 @@ async function dataOf(target: Target, hashKey: string, sortKey?: string): Promis
 	return res.found ? (res.item as { data: unknown }).data : undefined;
 }
 
+const N = { ref: "data", path: "$.n" };
+const setN = (val: number) => [{ action: "set", target: N, value: { val } }];
+const update = (hashKey: string, sortKey: string, actions: unknown, extra: object = {}): ScriptStep => ({
+	op: "updateItem",
+	args: { hashKey, sortKey, update: actions, ...extra },
+});
+
 const put = (hashKey: string, sortKey: string, data: unknown, extra: object = {}): ScriptStep => ({
 	op: "putItem",
 	args: { hashKey, sortKey, data, ...extra },
@@ -231,6 +238,38 @@ describe("custom operations on one partition", () => {
 			fokosErrorWith("custom_operation_read_only", { operation: "readScript" }),
 		);
 		expect(await dataOf(target, "h", "a")).toBeUndefined();
+		await expect(script(target, ["h"], [update("h", "a", setN(1))], {}, "readScript")).rejects.toThrow(
+			fokosErrorWith("custom_operation_read_only", { operation: "readScript" }),
+		);
+		expect(await dataOf(target, "h", "a")).toBeUndefined();
+	});
+
+	it("updates items, and goes on after a failed condition and an update that does not apply", async () => {
+		const target = makeStub({ ns: NS });
+		const inc = [{ action: "set", target: N, value: { fn: "+", args: [N, { val: 1 }] } }];
+		const { results } = await script(
+			target,
+			["h"],
+			[
+				update("h", "a", setN(1)),
+				update("h", "a", inc, { returnValues: "all_new" }),
+				{ ...update("h", "a", inc, { condition: { op: "eq", args: [{ ref: "version" }, { val: 9 }] } }), catch: true },
+				// The text item has no JSON document, so the probe refuses the update.
+				put("h", "t", "text"),
+				{ ...update("h", "t", setN(1)), catch: true },
+				update("h", "a", inc, { returnValues: "all_old" }),
+			],
+		);
+		expect(results).toEqual([
+			{ ok: { version: 1 } },
+			{ ok: { item: { hashKey: "h", sortKey: "a", kind: "json", data: { n: 2 }, version: 2 }, version: 2 } },
+			{ error: expect.objectContaining({ code: "condition_failed" }) },
+			{ ok: { version: 1 } },
+			{ error: expect.objectContaining({ code: "update_not_applicable" }) },
+			{ ok: { item: { hashKey: "h", sortKey: "a", kind: "json", data: { n: 2 }, version: 2 }, version: 3 } },
+		]);
+		expect(await dataOf(target, "h", "a")).toBe(JSON.stringify({ n: 3 }));
+		expect(await dataOf(target, "h", "t")).toBe("text");
 	});
 
 	it("answers custom_operation_unknown for a name that the class does not have", async () => {
@@ -262,11 +301,17 @@ describe("custom operations on one partition", () => {
 			["h"],
 			[
 				{ ...put("h", "new", "v"), catch: true },
+				{ ...update("h", "updated", setN(1)), catch: true },
 				{ op: "deleteItem", args: { hashKey: "h", sortKey: "gone" } },
 			],
 		);
-		expect(results).toMatchObject([{ error: { code: "partition_over_size" } }, { ok: { deleted: true } }]);
+		expect(results).toMatchObject([
+			{ error: { code: "partition_over_size" } },
+			{ error: { code: "partition_over_size" } },
+			{ ok: { deleted: true } },
+		]);
 		expect(await dataOf(low, "h", "new")).toBeUndefined();
+		expect(await dataOf(low, "h", "updated")).toBeUndefined();
 		expect(await dataOf(low, "h", "gone")).toBeUndefined();
 	});
 });

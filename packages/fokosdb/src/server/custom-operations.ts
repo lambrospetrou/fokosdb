@@ -13,6 +13,7 @@ import type {
 	PutItemOptions,
 	QueryItemsOptions,
 	SortKey,
+	UpdateItemOptions,
 	WirePartitionMeta,
 } from "../shared/types.js";
 import {
@@ -26,6 +27,7 @@ import {
 	getItemRequest,
 	putItemRequest,
 	queryItemsSteps,
+	updateItemRequest,
 	writeImageItem,
 	type BatchAnswerPart,
 } from "../shared/item-api.js";
@@ -62,6 +64,8 @@ import type {
 	PutItemRpcResponse,
 	QueryItemsRpcRequest,
 	QueryItemsRpcResponse,
+	UpdateItemRpcRequest,
+	UpdateItemRpcResponse,
 } from "./do-partition.js";
 
 /** The prefix of the registry name of a custom operation, so that it cannot collide with a FokosDB operation. */
@@ -103,9 +107,11 @@ export type CustomOperationHost = {
 	put(req: PutItemRpcRequest, call: FokosLocalCall): PutItemRpcResponse;
 	/** The local handler of `apiDeleteItem`. */
 	delete(req: DeleteItemRpcRequest): DeleteItemRpcResponse;
+	/** The local handler of `apiUpdateItem`. */
+	update(req: UpdateItemRpcRequest, call: FokosLocalCall): UpdateItemRpcResponse;
 	/** The local handler of `apiBatchWriteItems`. */
 	batchWrite(req: BatchWriteItemsRpcRequest, call: FokosLocalCall): BatchWriteItemsRpcResponse;
-	/** The error that refuses a put on this partition because of its size, or undefined. */
+	/** The error that refuses a put or an update on this partition because of its size, or undefined. */
 	sizeRefusal(op: string): FokosUnavailableError | undefined;
 	/** Asks the split decision now, also when the handler call fails. */
 	requestSplitEvaluation(): void;
@@ -306,6 +312,7 @@ class CustomOperationCall {
 			queryItems: (opts: QueryItemsOptions) => this.#api(() => this.#queryItems(opts)),
 			putItem: (opts: PutItemOptions) => this.#api(() => this.#putItem(opts)),
 			deleteItem: (opts: DeleteItemOptions) => this.#api(() => this.#deleteItem(opts)),
+			updateItem: (opts: UpdateItemOptions) => this.#api(() => this.#updateItem(opts)),
 			batchWriteItems: (opts: BatchWriteItemsOptions) => this.#api(() => this.#batchWriteItems(opts)),
 		} as FokosLocalItemsAPI;
 		return Object.freeze({
@@ -477,6 +484,23 @@ class CustomOperationCall {
 			throw conditionCheckError(opts, res, NO_META);
 		}
 		return { ...writeImageItem(opts, res.old), deleted: res.deleted };
+	}
+
+	#updateItem(opts: UpdateItemOptions) {
+		this.#enter(true);
+		const request = updateItemRequest(opts, this.#limits);
+		this.#assertOwns(request.hashKey, request.sortKey);
+		const refusal = this.#host.sizeRefusal(CUSTOM_OPERATION_PREFIX + this.#name);
+		if (refusal) {
+			this.#call.signal({ evaluateSplit: true });
+			throw refusal;
+		}
+		const res = this.#host.update(request, this.#call);
+		this.#count(res.partitions);
+		if (res.outcome === "rejected") {
+			throw conditionCheckError(opts, res, NO_META);
+		}
+		return { ...writeImageItem(opts, res.old ?? res.new), version: res.version };
 	}
 
 	#batchWriteItems(opts: BatchWriteItemsOptions) {

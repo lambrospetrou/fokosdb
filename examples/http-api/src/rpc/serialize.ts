@@ -14,6 +14,7 @@ import type {
 	ReadResultItem,
 	TransactGetItemsResult,
 	TransactWriteOperationResult,
+	UpdateItemResult,
 } from "fokosdb/client";
 
 // The HTTP write surface only accepts string `data` (PutItemBodySchema), so over HTTP items are always
@@ -33,8 +34,8 @@ export function serializeGetItemResult(result: GetItemResult | GetItemProjectedR
 	return { ...result, ...(result.item === undefined ? {} : { item: serializeReadResultItem(result.item) }) };
 }
 
-// The old item of a write result, when the write asked for it, takes the encodeData step of a read.
-export function serializeWriteResult(result: PutItemResult | DeleteItemResult) {
+// The old or the new item of a write result, when the write asked for it, takes the encodeData step of a read.
+export function serializeWriteResult(result: PutItemResult | DeleteItemResult | UpdateItemResult) {
 	return { ...result, ...(result.item === undefined ? {} : { item: serializeReadResultItem(result.item) }) };
 }
 

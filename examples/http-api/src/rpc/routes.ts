@@ -11,6 +11,7 @@ import {
 	QueryItemsBodySchema,
 	TransactGetItemsBodySchema,
 	TransactWriteItemsBodySchema,
+	UpdateItemBodySchema,
 } from "./schemas.js";
 import {
 	serializeBatchGetItemsResult,
@@ -62,6 +63,12 @@ rpcRoutes.post("/:tableName/:rpcAction", async (c) => {
 		case "deleteItem": {
 			const { partitionOptions, ...opts } = parseBody(DeleteItemBodySchema);
 			const result = await makeFokosDB(c.env, tableName, partitionOptions).deleteItem(opts);
+			c.set("dbItemMeta", result.meta);
+			return c.json(serializeWriteResult(result));
+		}
+		case "updateItem": {
+			const { partitionOptions, ...opts } = parseBody(UpdateItemBodySchema);
+			const result = await makeFokosDB(c.env, tableName, partitionOptions).updateItem(opts);
 			c.set("dbItemMeta", result.meta);
 			return c.json(serializeWriteResult(result));
 		}

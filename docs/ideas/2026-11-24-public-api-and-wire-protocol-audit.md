@@ -58,8 +58,9 @@ Every routed Durable Object method takes `(ctx: FokosDBRouteContext, req)` and r
 
 ### 2.2 Public `fokosdb/client` API Gaps and Inconsistencies
 
-6. (FUTURE-TODO) **No single-item `updateItem` method** (`client/db.ts`).
+6. (DONE) **No single-item `updateItem` method** (`client/db.ts`).
    `UpdateExpression` exists only in `transactWriteItems`. A single-item update must use a one-item transaction, returns no `version`, and raises `FokosTransactionCancelledError` instead of single-item errors.
+   `docs/agent-plans/2026-12-11-update-item.md` adds `updateItem` with `returnValues?: "none" | "all_old" | "all_new"`, and the local API of a custom operation gets it too.
 
 7. (DONE) **No `returnValues` option on successful writes** (`shared/types.ts`, `shared/transaction-api-types.ts`).
    Write operations support `returnValuesOnConditionCheckFailure?: "none" | "all_old"`, and have no option to return `all_old` or `all_new` when a write commits.
