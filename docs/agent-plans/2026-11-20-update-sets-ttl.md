@@ -4,6 +4,8 @@
 **Date:** 2026-11-20
 **Author:** Lambros
 
+The error code of the two TTL sources changes to `update_ttl_sources_invalid`: see `docs/agent-plans/2026-12-11-update-item.md`.
+
 ---
 
 ## Table of Contents

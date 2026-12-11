@@ -16,6 +16,7 @@ import type {
 	GsiReader,
 	ItemQuerier,
 	ItemScanner,
+	ItemUpdater,
 	JsonComposite,
 	ReadResultItem,
 	ReturnValuesOnConditionCheckFailure,
@@ -252,4 +253,5 @@ export interface ItemTransactor {
 // The whole contract composes the single-item halves in `types.ts`, the transaction half above, and the
 // batch half in `batch-api-types.ts`, so it lives here: `types.ts` holds the item primitives that this
 // module builds on and must not import back from it.
-export interface FokosDBAPI extends ItemPutter, ItemGetter, ItemDeleter, ItemQuerier, ItemScanner, GsiReader, ItemTransactor, ItemBatcher {}
+export interface FokosDBAPI
+	extends ItemPutter, ItemGetter, ItemDeleter, ItemUpdater, ItemQuerier, ItemScanner, GsiReader, ItemTransactor, ItemBatcher {}

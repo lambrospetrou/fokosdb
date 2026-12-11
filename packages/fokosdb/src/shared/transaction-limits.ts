@@ -445,7 +445,12 @@ export function validateTransactWriteOperations(
 		if (op.operation !== "update" && op.update) {
 			throw invalidFields(`transactWriteItems "${op.operation}" operation must not carry an update plan`);
 		}
-		validateUpdateTtlSources(op, opIndex);
+		validateUpdateTtlSources(op, "transactWriteItems", () => ({
+			opIndex,
+			operation: op.operation,
+			hashKey: op.hashKey,
+			sortKey: op.sortKey,
+		}));
 		validateReturnValuesOnConditionCheckFailure(op.returnValuesOnConditionCheckFailure);
 		// KeyPairMap is the ONE identity primitive for a (hashKey, sortKey) pair: two keys are the same
 		// item only when their canonical bytes are equal.
@@ -486,18 +491,13 @@ export function validateTransactWriteOperations(
 
 /**
  * Refuses an update that sets the TTL in two places: the `ttlAt` field and an action on `ttlAt`. The
- * client and the partition both run it, so the partition refuses such an operation also from a
- * caller that skips the client checks.
+ * client and the partition both run it, so the partition refuses such an update also from a caller
+ * that skips the client checks. `attributes` runs only when the check refuses the update.
  */
 export function validateUpdateTtlSources(
-	op: {
-		operation: string;
-		hashKey: string | Uint8Array;
-		sortKey?: string | Uint8Array;
-		ttlAt?: number;
-		update?: UpdateExpression;
-	},
-	opIndex: number,
+	op: { ttlAt?: number; update?: UpdateExpression },
+	api: "updateItem" | "transactWriteItems",
+	attributes: () => Record<string, unknown>,
 ): void {
 	if (op.ttlAt === undefined || !Array.isArray(op.update)) {
 		return;
@@ -511,9 +511,9 @@ export function validateUpdateTtlSources(
 			(action as { target: { ref?: unknown } | null }).target?.ref === "ttlAt",
 	);
 	if (hasTtlAction) {
-		throw new FokosValidationError(VALIDATION_CODES.transact_operation_fields_invalid, {
-			message: `transactWriteItems "update" operation must not carry ttlAt and an action on ttlAt`,
-			attributes: { opIndex, operation: op.operation, hashKey: op.hashKey, sortKey: op.sortKey },
+		throw new FokosValidationError(VALIDATION_CODES.update_ttl_sources_invalid, {
+			message: `${api} must not carry ttlAt and an action on ttlAt in one update`,
+			attributes: attributes(),
 		});
 	}
 }
@@ -750,6 +750,16 @@ export function validateReturnValues(value?: string): void {
 	if (value !== undefined && value !== "none" && value !== "all_old") {
 		throw new FokosValidationError(VALIDATION_CODES.return_values_option_invalid, {
 			message: "returnValues must be 'none' or 'all_old'",
+			attributes: { value },
+		});
+	}
+}
+
+/** The check of the `returnValues` of `updateItem`. */
+export function validateUpdateReturnValues(value?: string): void {
+	if (value !== undefined && value !== "none" && value !== "all_old" && value !== "all_new") {
+		throw new FokosValidationError(VALIDATION_CODES.return_values_option_invalid, {
+			message: "returnValues must be 'none', 'all_old', or 'all_new'",
 			attributes: { value },
 		});
 	}

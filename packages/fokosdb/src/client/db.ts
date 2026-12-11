@@ -23,6 +23,9 @@ import {
 	ScanItemsProjectedOptions,
 	ScanItemsResult,
 	SinglePartitionMeta,
+	ReadItem,
+	UpdateItemOptions,
+	UpdateItemResult,
 } from "../shared/types.js";
 import {
 	materializationStubByName,
@@ -65,12 +68,13 @@ import {
 	encodeItemData,
 	getItemAnswer,
 	getItemRequest,
-	oldItem,
 	parseOptionsAndPrepareBudget,
 	putItemRequest,
 	queryItemsSteps,
+	updateItemRequest,
 	validateCondition,
 	withAnswerMeta,
+	writeImageItem,
 } from "../shared/item-api.js";
 import type {
 	FokosDBAPI,
@@ -729,6 +733,17 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	}
 
 	/**
+	 * Applies an update expression to one item, and creates the item when it is absent. It is not
+	 * transactional, and it is not idempotent: the client sends it again only after a refusal that the
+	 * partition answers before it writes. `T` types the json value of `item`, as in `getItem`.
+	 */
+	async updateItem<T = never>(opts: UpdateItemOptions & { returnValues: "all_new" }): Promise<UpdateItemResult<T> & { item: ReadItem<T> }>;
+	async updateItem<T = never>(opts: UpdateItemOptions): Promise<UpdateItemResult<T>>;
+	async updateItem<T = never>(opts: UpdateItemOptions): Promise<UpdateItemResult<T>> {
+		return (await withFokosErrors(async () => await this.#updateItem(opts))) as UpdateItemResult<T>;
+	}
+
+	/**
 	 * Runs the custom operation `operation` on the one partition that owns the route key, and returns the
 	 * value of its handler. The partition class declares the operation in `fokosCustomOperations()`, and
 	 * the type parameter `Ops` of this client checks the name, the request, and the value:
@@ -829,7 +844,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		if (res.outcome === "rejected") {
 			throw conditionCheckError(opts, res, meta);
 		}
-		return { ...withAnswerMeta(meta, () => oldItem(opts, res.old)), version: res.version, meta };
+		return { ...withAnswerMeta(meta, () => writeImageItem(opts, res.old)), version: res.version, meta };
 	}
 
 	async #getItem(opts: GetItemOptions): Promise<GetItemResult | GetItemProjectedResult> {
@@ -874,7 +889,24 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		if (res.outcome === "rejected") {
 			throw conditionCheckError(opts, res, meta);
 		}
-		return { ...withAnswerMeta(meta, () => oldItem(opts, res.old)), deleted: res.deleted, meta };
+		return { ...withAnswerMeta(meta, () => writeImageItem(opts, res.old)), deleted: res.deleted, meta };
+	}
+
+	async #updateItem(opts: UpdateItemOptions): Promise<UpdateItemResult> {
+		const request = updateItemRequest(opts, this.#limits);
+		const { hashKey, sortKey } = request;
+		const { value: res, routing } = await this.#partitions.call(
+			"apiUpdateItem",
+			{ kind: "item", key: { hashKey, sortKey } },
+			request,
+			// A fault can come after the update applied, so only a refusal sends it again.
+			{ retry: this.#retryPolicy(false) },
+		);
+		const meta = singleMeta(res.partitions, routing);
+		if (res.outcome === "rejected") {
+			throw conditionCheckError(opts, res, meta);
+		}
+		return { ...withAnswerMeta(meta, () => writeImageItem(opts, res.old ?? res.new)), version: res.version, meta };
 	}
 
 	async #transactWriteItems(opts: TransactWriteItemsOptions): Promise<TransactWriteItemsResult> {

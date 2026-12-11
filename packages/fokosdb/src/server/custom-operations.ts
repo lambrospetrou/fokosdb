@@ -24,9 +24,9 @@ import {
 	deleteItemRequest,
 	getItemAnswer,
 	getItemRequest,
-	oldItem,
 	putItemRequest,
 	queryItemsSteps,
+	writeImageItem,
 	type BatchAnswerPart,
 } from "../shared/item-api.js";
 import { decodeItemKeys, encodeHashKey, encodeSortKey, validateItemKeys, type FokosDBLimits } from "../shared/transaction-limits.js";
@@ -464,7 +464,7 @@ class CustomOperationCall {
 		if (res.outcome === "rejected") {
 			throw conditionCheckError(opts, res, NO_META);
 		}
-		return { ...oldItem(opts, res.old), version: res.version };
+		return { ...writeImageItem(opts, res.old), version: res.version };
 	}
 
 	#deleteItem(opts: DeleteItemOptions) {
@@ -476,7 +476,7 @@ class CustomOperationCall {
 		if (res.outcome === "rejected") {
 			throw conditionCheckError(opts, res, NO_META);
 		}
-		return { ...oldItem(opts, res.old), deleted: res.deleted };
+		return { ...writeImageItem(opts, res.old), deleted: res.deleted };
 	}
 
 	#batchWriteItems(opts: BatchWriteItemsOptions) {

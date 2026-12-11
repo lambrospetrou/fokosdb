@@ -1,5 +1,5 @@
 import type { JsonComposite, JsonValue } from "./json-types.js";
-import type { ConditionExpression, ProjectionExpression } from "./expression/types.js";
+import type { ConditionExpression, ProjectionExpression, UpdateExpression } from "./expression/types.js";
 import type { ProjectedItem } from "./expression/projection.js";
 
 // ─── Item data kinds ────────────────────────────────────────────────────────────
@@ -38,6 +38,9 @@ export type ReturnValuesOnConditionCheckFailure = "none" | "all_old";
 
 /** What a `putItem` or `deleteItem` that succeeds returns in `item`: nothing, or the old item. */
 export type ReturnValues = "none" | "all_old";
+
+/** What an `updateItem` that succeeds returns in `item`: nothing, the old item, or the new item. */
+export type UpdateReturnValues = "none" | "all_old" | "all_new";
 
 /**
  * Empty by default, so `HashKey`/`SortKey` below are `string | Uint8Array` for every caller. An
@@ -109,6 +112,15 @@ export interface ItemDeleter {
 	deleteItem<T = never>(opts: DeleteItemOptions): Promise<DeleteItemResult<T>>;
 }
 
+/**
+ * The first overload states that "all_new" always returns `item`, because a committed update always
+ * leaves an item. `T` types the json value of `item`, as in `getItem`.
+ */
+export interface ItemUpdater {
+	updateItem<T = never>(opts: UpdateItemOptions & { returnValues: "all_new" }): Promise<UpdateItemResult<T> & { item: ReadItem<T> }>;
+	updateItem<T = never>(opts: UpdateItemOptions): Promise<UpdateItemResult<T>>;
+}
+
 export type PutItemOptions = {
 	hashKey: HashKey;
 	sortKey?: SortKey;
@@ -138,6 +150,34 @@ export type DeleteItemOptions = {
 	returnValues?: ReturnValues;
 };
 
+/**
+ * The options of `updateItem`. The update applies the actions to the JSON `data` of the item. It creates
+ * the item when it is absent, with the empty document as the pre-image: add a condition, such as
+ * `exists` over `hashKey`, when the update must instead fail on an absent item.
+ */
+export type UpdateItemOptions = {
+	hashKey: HashKey;
+	sortKey?: SortKey;
+
+	update: UpdateExpression;
+
+	/**
+	 * Epoch UTC seconds. Sets the TTL to this literal. An action on `{ ref: "ttlAt" }` in `update` can set
+	 * the TTL with an expression, or remove it. An update with both is refused.
+	 */
+	ttlAt?: number;
+
+	condition?: ConditionExpression;
+
+	returnValuesOnConditionCheckFailure?: ReturnValuesOnConditionCheckFailure;
+
+	/**
+	 * With "all_old", the result has the old item in `item`, when one existed. With "all_new", the result
+	 * has the new item in `item`. Defaults to "none".
+	 */
+	returnValues?: UpdateReturnValues;
+};
+
 export type ItemKey = {
 	hashKey: HashKey;
 	sortKey?: SortKey;
@@ -158,6 +198,17 @@ export type PutItemResult<T = never> = {
 export type DeleteItemResult<T = never> = {
 	item?: ReadItem<T>;
 	deleted: boolean;
+	meta: SinglePartitionMeta;
+};
+
+/**
+ * The result of `updateItem`. `item` is the old item with "all_old", when one existed, and the new item
+ * with "all_new". The new item is always `kind: "json"`. `version` is the version of the item after the
+ * write, also with "all_new", where it equals `item.version`.
+ */
+export type UpdateItemResult<T = never> = {
+	item?: ReadItem<T>;
+	version: number;
 	meta: SinglePartitionMeta;
 };
 
