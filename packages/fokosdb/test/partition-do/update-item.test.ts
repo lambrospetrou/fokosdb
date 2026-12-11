@@ -245,7 +245,8 @@ describe.concurrent("FokosDBPartitionDO - updateItem", () => {
 		const transactionId = crypto.randomUUID();
 		const prepared = await rpc.txPrepare(ctx, {
 			transactionId,
-			transactionTimestamp: txOrderTimestampNow(Date.now()),
+			// 1 ms after the put, so that the prepare is above the write stamp of the item.
+			transactionTimestamp: txOrderTimestampNow(Date.now() + 1),
 			coordinator: testCoordinatorRef(),
 			items: withOpIndex([{ ...keys, operation: "put", data: "pending", kind: "text" }]),
 		});
