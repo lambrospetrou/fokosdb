@@ -368,6 +368,66 @@ HTTP 200
 [Asserts]
 jsonpath "$.item" not exists
 
+# ── Custom operations: a counter ──────────────────────────────────────────────
+# The counter routes call the custom operations incrementCounter and readCounter of the partition that owns
+# the counter. The database keeps its items between runs, so each run uses a new counter name.
+
+# a counter that was never incremented reads as 0
+GET {{base_url}}/api/counters/{{database_name}}/{{newUuid}}
+HTTP 200
+[Captures]
+counter_name: url regex "/([^/]+)$"
+[Asserts]
+jsonpath "$.value" == 0
+
+# each increment reads and writes the counter in one call, and returns the new value
+POST {{base_url}}/api/counters/{{database_name}}/{{counter_name}}/increment
+Content-Type: application/json
+{
+  "by": 5
+}
+HTTP 200
+[Asserts]
+jsonpath "$.value" == 5
+
+POST {{base_url}}/api/counters/{{database_name}}/{{counter_name}}/increment
+Content-Type: application/json
+{
+  "by": -2
+}
+HTTP 200
+[Asserts]
+jsonpath "$.value" == 3
+
+GET {{base_url}}/api/counters/{{database_name}}/{{counter_name}}
+HTTP 200
+[Asserts]
+jsonpath "$.value" == 3
+
+# the handler writes an ordinary item, so getItem reads it
+POST {{base_url}}/api/rpc/{{database_name}}/getItem
+Content-Type: application/json
+{
+  "hashKey": "counter#{{counter_name}}"
+}
+HTTP 200
+[Asserts]
+jsonpath "$.item.data" == "{\"value\":3}"
+jsonpath "$.item.dataEncoding" == "json"
+
+# the route refuses a body that is not { by: integer }, and the counter does not change
+POST {{base_url}}/api/counters/{{database_name}}/{{counter_name}}/increment
+Content-Type: application/json
+{
+  "by": 1.5
+}
+HTTP 400
+
+GET {{base_url}}/api/counters/{{database_name}}/{{counter_name}}
+HTTP 200
+[Asserts]
+jsonpath "$.value" == 3
+
 # ── Error: unknown rpcAction ───────────────────────────────────────────────────
 
 POST {{base_url}}/api/rpc/{{database_name}}/unknownAction
