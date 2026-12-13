@@ -142,7 +142,9 @@ FokosDB partition host has four streams: `items`, `pending_tx`, `producer_fences
 - R7. The fork marker and every other `kvData` value must stay inside the limits of `kvData`: 20 keys and 3,072 bytes.
 - R8. The adopt step must run in one `transactionSync`, before the runtime loads its identity. Its work must be
   bounded, independent of the number of rows.
-- R9. A trim step must commit in one `transactionSync` with its cursor. Each step deletes at most `trimStepRows` rows.
+- R9. A trim step must commit in one `transactionSync` with its cursor. In `trimming`, a step deletes about
+  `trimChunkBytes` and at most `trimChunkMaxRows` rows. After the write gate, a step deletes at most `trimStepRows`
+  rows.
 - R10. The reads of the slice must not fail during the snapshot copy. The source serves them until cutover. The target
   serves them from cutover, also in `trimming`.
 - R11. A target must refuse each write with `partition_migrating` until its write gate is open.
@@ -168,7 +170,7 @@ Each milestone must build, pass `pnpm test`, and be safe to ship alone.
 | Milestone | Delivers | Ships |
 | --- | --- | --- |
 | M0 | The deployed checks of Appendix A, on a Cloudflare account with the flag. A test Worker, not FokosDB code. D1 is answered. | Measurements in Appendix A |
-| M1 | The reader: the storage seam, the `frozen` source state and its gates, the hook `onRepartitionFreeze`, the target column `fork_state`, import record schema 3, the `trimming` state in every gate, the fork marker, adopt, the `forkReady` handler, the trim job, the write gate, the FokosDB partition trim, and the `fork` action handler. No source freezes, and no target sends `forkReady`. | One release |
+| M1 | The reader: the storage seam, the `frozen` source state and its gates, the hook `onRepartitionFreeze`, the target column `fork_state`, import record schema 3, the `trimming` state in every gate, the fork marker, adopt, the `forkReady` handler, the trim job, the in-memory continuation of the scheduler, the write gate, the FokosDB partition trim, and the `fork` action handler. No source freezes, and no target sends `forkReady`. | One release |
 | M2 | The sender: the choice of section 4.2.2, the freeze, the fork step, the wake call, the ready push, the cutover rule of section 4.2.4, the fallbacks, `repartitionCopy` with the default `pages`, and the admin option. | One release, after M1 is on every DO |
 | M3 | The default `auto`, with the thresholds that M0 and M2 measure. | A config change |
 | M4 | The trim of the coordinator host and of the materialization host. | One release for each host |
@@ -188,6 +190,12 @@ Decisions of 2026-12-10:
 - `cutover` keeps its meaning for each copy method. The freeze gets its own hook, `onRepartitionFreeze`.
 - The target serves reads from cutover, while it trims. It takes writes only after its write gate opens, at
   `trimBeforeServeBytes` of deleted foreign rows. The default is 64 MiB. The rest of the trim runs in the background.
+
+Decisions of 2026-12-13:
+
+- In `trimming`, the trim has priority. Each step deletes a chunk of about 64 MiB, and the job then yields for about
+  2 ms. The next chunk starts from the in-memory timer of the scheduler. The alarm is only the fallback, as for the
+  other jobs.
 
 ## 4. Proposed solution
 
@@ -641,9 +649,8 @@ The push travels from target to source. The source is not in a restore, so the p
 #### 4.2.9 Trim and the write gate
 
 The trim job runs while the import record has a trim cursor, in `trimming`, `imported`, and `active`. One step is one
-`transactionSync` with the trim cursor (R9). A step deletes at most `trimStepRows` rows. The default is 5,000. TODO:
-measure. A pass runs at most `importPagesPerPass` steps, and the job yields to the event loop between two steps, so
-that requests run between them.
+`transactionSync` with the trim cursor (R9). The job runs one step in each pass. The pace depends on the state (see
+"The pace of the trim" below).
 
 Each delete is idempotent: a foreign row that is already gone stays gone. Thus a lost cursor costs time, not
 correctness.
@@ -675,7 +682,11 @@ interface MigrationHost {
 	 * foreign rows of the phase: the rows that `interval` does not hold, and the rows that `belongsToTarget` refuses.
 	 * Absent: the runtime never forks this host.
 	 */
-	trimStep?(phase: "fix" | "items", cursor: unknown, input: FokosTrimInput): { nextCursor: unknown | null };
+	trimStep?(
+		phase: "fix" | "items",
+		cursor: unknown,
+		input: FokosTrimInput,
+	): { nextCursor: unknown | null; rowsDeleted: number };
 }
 
 type FokosTrimInput = {
@@ -723,6 +734,67 @@ its rate before the writes start.
 **The background trim.** From the gate, the `items` phase continues in `imported` and `active`. The target serves
 reads and writes between the steps. When the `items` phase ends, the last step sets the trim cursor to null. Then the
 target runs `PRAGMA optimize`, and the runtime signals `evaluateSplit`.
+
+**The pace of the trim.** In `trimming`, the target must get to the write gate as soon as possible. Thus the trim has
+priority over all other work of the target, and its steps are large:
+
+| Setting | Default | Use |
+| --- | --- | --- |
+| `trimChunkBytes` | 64 MiB | The bytes that one step in `trimming` deletes, approximately. TODO: measure (D18). |
+| `trimChunkMaxRows` | 500,000 | The most rows that one step in `trimming` deletes. It limits the CPU time of one step when the rows are small. TODO: measure (D18). |
+| `trimYieldMs` | 2 ms | The delay between two steps in `trimming`. Requests that wait run in this time. |
+| `trimStepRows` | 5,000 | The most rows that one step of the background trim deletes. TODO: measure (D17). |
+
+The size of a chunk in `trimming`:
+
+1. Adopt reads the copied `databaseSize` and the copied row count of `items` (the sum of the `item_stats` facts). The
+   trim cursor holds their quotient, `avgRowBytes`.
+2. Each step of the `items` phase asks the host for `min(trimChunkMaxRows, ceil(trimChunkBytes / avgRowBytes))` rows.
+3. The host finds the boundary of the chunk with one read: the key at that offset in the foreign range, in storage
+   order. Then it deletes the range up to the boundary with one `DELETE`. It answers the number of rows it deleted.
+4. The runtime reads `databaseSize` before and after the step. It writes the new `avgRowBytes` from the freed bytes and
+   the deleted rows, so that the next chunk is nearer to `trimChunkBytes`.
+
+The `fix` phase uses the same budget of rows. Its tables are small, so it usually takes one or two steps.
+
+With the defaults, `trimChunkBytes` equals `trimBeforeServeBytes`, so the first full chunk of the `items` phase opens
+the write gate when cutover already occurred.
+
+The order of one pass in `trimming`:
+
+1. While `readyNotified` is false, the job starts the `forkReady` call. It does not wait for the answer yet.
+2. It runs one trim step, and it checks the write gate in the same transaction.
+3. It waits for the `forkReady` answer, and it applies it (section 4.2.8).
+4. It answers `{ nextRunAt: now + trimYieldMs, inMemory: true }`.
+
+The scheduler gets one change, the in-memory continuation:
+
+```ts
+export type FokosJob = {
+	// ... as today ...
+	/**
+	 * `inMemory: true` asks for the next run from an in-memory timer of this isolate at `nextRunAt`. The alarm is the
+	 * fallback only: the scheduler arms it at `nextRunAt + fallbackAlarmMs` for this job.
+	 */
+	runStep(): StepResult | Promise<StepResult>;
+};
+type StepResult = { nextRunAt: number | null; inMemory?: boolean };
+```
+
+- At the end of a pass, the scheduler arms the fast-path timer with the delay `nextRunAt − now` of the earliest
+  in-memory continuation. Today the fast path has the fixed delay `fastPathDelayMs`, and it runs only for a deadline
+  that is already due.
+- For the alarm, the scheduler counts an in-memory continuation as `nextRunAt + fallbackAlarmMs`. Thus the alarm does
+  not fire after each chunk while the isolate lives. When the isolate is evicted, the alarm starts the trim again
+  after `fallbackAlarmMs`.
+- A request that arrives during a step waits until the step commits. It runs in the yield, before the next step. A
+  read in `trimming` waits at most one step. A write gets `partition_migrating` after the same wait.
+- While the trim cursor is in `trimming`, no other job of the target can run: `canSweepLocally` is false, and the
+  repartition steps do not run (section 4.2.7). Thus the trim gets each pass.
+
+After the write gate, the pace goes down, because the target now serves writes. The background trim deletes at most
+`trimStepRows` rows in a step, and it answers `{ nextRunAt: now + fastPathDelayMs, inMemory: true }`. The other jobs
+of the target run in the same passes.
 
 #### 4.2.10 The gates
 
@@ -852,6 +924,7 @@ The `init` action gets the field `copy`, which sets the field of the record.
 | A target does not answer until `freezeHardMaxMs`. | The source cuts over. Requests to that target wait until its restore lands, or the target imports by pages. A late push gets `{ cutOver: true }`. The source logs an error. |
 | Adopt fails a check. | `#initError` stands, and the target answers `partition_init_failed`. The source cuts over at `freezeHardMaxMs`. An operator investigates. |
 | A trim step fails. | The transaction rolls back, and the step retries with `importRetryBaseMs` backoff. |
+| A chunk in `trimming` exceeds the CPU limit, and the runtime resets the DO. | The chunk rolls back. Before each chunk, the job writes its row count as `trim.pendingChunkRows` in a small transaction of its own, and the chunk transaction clears it. When the next pass finds the field set, the last chunk did not commit, and the job halves the row count before it tries again. |
 | The background trim is slower than the writes. | The size rule of section 4.2.10 refuses a write that grows the target past `startSize`. The target does not split until the trim ends. The runtime logs a warning when the trim cursor is older than `trimWarnMs` (default 1 h). |
 | A write reaches a `trimming` target. | It fails with `partition_migrating`, and the client retries, as for an importing target. |
 | A request reaches a `trimming` target before cutover. | It comes from a wrong route. A write fails with `partition_migrating`. A read runs locally and gives the answer of the frozen source. |
@@ -909,6 +982,9 @@ The new tests:
   between the schedule and the abort, a lost wake call, a lost push, adopt with a corrupt marker, `freezeDeadline` with
   a restore in flight, `freezeHardMaxMs` with a late push, a destroy during the freeze and during the trim.
 - `canSweepLocally` and `derivedMigrationStatus` in `trimming`.
+- The pace of the trim: in `trimming`, the next step starts from the in-memory timer after `trimYieldMs`, and the alarm
+  stays at `fallbackAlarmMs` after it. A read that arrives during a step runs before the next step. When the isolate
+  is evicted, the alarm continues the trim. A chunk that did not commit halves the next chunk.
 - A mixed split: some targets by snapshot, some by pages after the deadline.
 - A size test with the fake for 100 MiB and 1 GiB, as `snapshot-sizes.test.ts` does.
 
@@ -952,8 +1028,9 @@ Thus a split by snapshot costs up to one day of `N × S` storage more.
    cannot commit until the write gate of the target opens. The page copy has the same wait from cutover. The bounded
    preparing hold of the coordinator must cover `freezeMaxMs` plus the restore time plus the trim of
    `trimBeforeServeBytes`. TODO: check against [the bounded preparing hold RFC](2026-09-09-bounded-preparing-hold.md).
-5. **Is 64 MiB the right `trimBeforeServeBytes`?** It sets the time with no writes after cutover and the room for
-   writes under the size rule. M0 measures the trim rate (D9), and M3 sets the value.
+5. **Is 64 MiB the right `trimBeforeServeBytes` and `trimChunkBytes`?** It sets the time with no writes after cutover,
+   the room for writes under the size rule, and the longest wait of a read in `trimming`. M0 measures the time of one
+   chunk (D18), and M3 sets the values.
 
 ## 5. Alternative options
 
@@ -1048,3 +1125,4 @@ M0 runs each check on Cloudflare, with the flag, in a test Worker with two DO cl
 | D15 | When the caller of a request stops waiting while a restore lands, does the start of the DO continue? | TODO |
 | D16 | Does an alarm that a DO writes before `onNextSessionRestore()` fire after the abort, and start the DO? | TODO |
 | D17 | The trim rate of a target that serves traffic, and the effect of the trim on the latency of that traffic. | TODO |
+| D18 | The wall time and the CPU time of one `transactionSync` that deletes 64 MiB of `items`, at 100 B and 1 KB rows. Does a limit apply to the size of one transaction? The CPU limit of one invocation is 30 s by default ([Durable Objects limits](https://developers.cloudflare.com/durable-objects/platform/limits/)). | TODO |
