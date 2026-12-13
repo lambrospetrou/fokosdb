@@ -142,7 +142,7 @@ describe.each([true, false])("transactions - an update action on ttlAt (singlePa
 		const key = newKey("two-sources");
 		await expect(
 			db.transactWriteItems({ items: [{ ...key, operation: "update", ttlAt: nowSec() + 60, update: setTtl({ val: nowSec() + 3600 }) }] }),
-		).rejects.toThrow(fokosErrorWith("transact_operation_fields_invalid"));
+		).rejects.toThrow(fokosErrorWith("update_ttl_sources_invalid", { ...key, opIndex: 0, operation: "update" }));
 		expect((await db.getItem(key)).item).toBeUndefined();
 	});
 

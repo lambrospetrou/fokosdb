@@ -37,6 +37,7 @@ export type {
 	ItemPutter,
 	ItemQuerier,
 	ItemScanner,
+	ItemUpdater,
 	GsiReader,
 	OperationMetrics,
 	PartitionMeta,
@@ -65,6 +66,9 @@ export type {
 	SinglePartitionMeta,
 	SortKey,
 	SortKeyCondition,
+	UpdateItemOptions,
+	UpdateItemResult,
+	UpdateReturnValues,
 } from "../shared/types.js";
 
 // ─── Transactions ─────────────────────────────────────────────────────────────

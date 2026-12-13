@@ -152,7 +152,11 @@ function sequencePlanOf(items: readonly TransactionItem[], routingHashForKey: (h
 		seq.lastWrite = seq.ops.length > 1 ? seq.ops.findLast((op) => isWrite(op.operation)) : undefined;
 	}
 	for (const op of ops) {
-		validateUpdateTtlSources(op, op.opIndex);
+		validateUpdateTtlSources(op, "transactWriteItems", () => ({
+			opIndex: op.opIndex,
+			operation: op.operation,
+			...decodeItemKeys(op.hashKey, op.sortKey),
+		}));
 	}
 	validateVersionReferences(ops);
 	return { ops, seqs, sequences, repeated: sequences.size < ops.length };
