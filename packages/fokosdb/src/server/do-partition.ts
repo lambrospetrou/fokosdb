@@ -6,9 +6,10 @@ import type {
 	QuerySelect,
 	ReturnValues,
 	ReturnValuesOnConditionCheckFailure,
+	UpdateReturnValues,
 	WirePartitionMeta,
 } from "../shared/types.js";
-import type { ConditionExpression, ProjectionExpression, QueryExpressions } from "../shared/expression/types.js";
+import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "../shared/expression/types.js";
 import type { ProjectedWireRow } from "../shared/expression/projection.js";
 import type {
 	CancelRequest,
@@ -110,10 +111,12 @@ import {
 	conditionFailedReason,
 	decodeItemKeys,
 	IDEMPOTENCY_WINDOW_MS,
+	MAX_ITEM_BYTES,
 	MAX_PAYLOAD_BYTES_PER_BATCH,
 	resolveLimits,
 	txOrderTimestampNow,
 	validateTransactResponseBytes,
+	validateUpdateTtlSources,
 	type FokosDBLimits,
 } from "../shared/transaction-limits.js";
 import {
@@ -130,9 +133,11 @@ import {
 	FokosError,
 	FokosInternalError,
 	FokosUnavailableError,
+	FokosUnprocessableError,
 	FokosValidationError,
 	newErrorId,
 	UNAVAILABLE_CODES,
+	UNPROCESSABLE_CODES,
 	VALIDATION_CODES,
 } from "../shared/errors.js";
 import { CONDITION_CHECK_CODES } from "../shared/errors-operations.js";
@@ -169,13 +174,14 @@ export type PutItemRpcRequest = ItemRpcKeys & {
 };
 
 /**
- * The old item of a write that asked for `returnValues: "all_old"`: the row that the partition read
- * before the write. It has no keys, because db.ts has them, and db.ts drops `imageBytes`.
+ * The old item or the new item of a write that asked for it in `returnValues`: the row that the
+ * partition read before or after the write. It has no keys, because db.ts has them, and db.ts drops
+ * `imageBytes`.
  */
-export type WriteOldItem = NonNullable<ItemImageRead["row"]>;
+export type WriteImageItem = NonNullable<ItemImageRead["row"]>;
 
 export type PutItemRpcResponse =
-	| { outcome: "ok"; version: number; old?: WriteOldItem; partitions: ItemRpcPartitions }
+	| { outcome: "ok"; version: number; old?: WriteImageItem; partitions: ItemRpcPartitions }
 	| { outcome: "rejected"; reason: RejectionReasonEncoded; partitions: ItemRpcPartitions };
 
 export type DeleteItemRpcRequest = ItemRpcKeys & {
@@ -185,7 +191,20 @@ export type DeleteItemRpcRequest = ItemRpcKeys & {
 };
 
 export type DeleteItemRpcResponse =
-	| { outcome: "ok"; deleted: boolean; old?: WriteOldItem; partitions: ItemRpcPartitions }
+	| { outcome: "ok"; deleted: boolean; old?: WriteImageItem; partitions: ItemRpcPartitions }
+	| { outcome: "rejected"; reason: RejectionReasonEncoded; partitions: ItemRpcPartitions };
+
+export type UpdateItemRpcRequest = ItemRpcKeys & {
+	update: UpdateExpression;
+	ttlAt?: number;
+	condition?: ConditionExpression;
+	returnValuesOnConditionCheckFailure?: ReturnValuesOnConditionCheckFailure;
+	returnValues?: UpdateReturnValues;
+};
+
+/** At most one of `old` and `new` is present: the image that `returnValues` asked for. */
+export type UpdateItemRpcResponse =
+	| { outcome: "ok"; version: number; old?: WriteImageItem; new?: WriteImageItem; partitions: ItemRpcPartitions }
 	| { outcome: "rejected"; reason: RejectionReasonEncoded; partitions: ItemRpcPartitions };
 
 export type GetItemRpcRequest = ItemRpcKeys & { projection?: readonly ProjectionExpression[] };
@@ -283,10 +302,13 @@ export type BatchWriteItemsRpcResponse = {
 	partitions: WirePartitionMeta[];
 };
 
-/** The answer of `conditionalWrite`. `image` is present only when the caller asked for it and the item exists. */
+/**
+ * The answer of `conditionalWrite`. `image` is present only when the caller asked for it and the item
+ * exists. `old` and `newImage` are present only when the caller asked for them.
+ */
 type ConditionalWriteResult<W> =
 	| { outcome: "rejected"; conditionRes: ConditionEvaluationResult; image?: ItemImageRead }
-	| { outcome: "ok"; writeRes: W; conditionRes: ConditionEvaluationResult | null; old?: ItemImageRead };
+	| { outcome: "ok"; writeRes: W; conditionRes: ConditionEvaluationResult | null; old?: ItemImageRead; newImage?: ItemImageRead };
 
 export type { BatchFailure } from "../shared/batch-merge.js";
 
@@ -424,6 +446,7 @@ export type PartitionOps = {
 	apiPutItem: { req: PutItemRpcRequest; res: PutItemRpcResponse };
 	apiGetItem: { req: GetItemRpcRequest; res: GetItemRpcResponse };
 	apiDeleteItem: { req: DeleteItemRpcRequest; res: DeleteItemRpcResponse };
+	apiUpdateItem: { req: UpdateItemRpcRequest; res: UpdateItemRpcResponse };
 	apiQueryItems: { req: QueryItemsRpcRequest; res: QueryItemsRpcResponse; span: QueryItemsSpan };
 	apiScanItems: { req: ScanItemsRpcRequest; res: ScanItemsRpcResponse };
 	apiBatchGetItems: { req: BatchGetItemsRpcRequest; res: BatchGetItemsRpcResponse };
@@ -646,6 +669,9 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 	async apiDeleteItem(ctx: FokosDBRouteContext, req: DeleteItemRpcRequest) {
 		return await this.#api("apiDeleteItem", ctx, req);
+	}
+	async apiUpdateItem(ctx: FokosDBRouteContext, req: UpdateItemRpcRequest) {
+		return await this.#api("apiUpdateItem", ctx, req);
 	}
 	async apiQueryItems(ctx: FokosDBRouteContext, req: QueryItemsRpcRequest) {
 		return await this.#api("apiQueryItems", ctx, req);
@@ -1073,6 +1099,14 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				whileMigrating: "throw",
 				admissionTag: "delete",
 				local: (req) => this.deleteItemLocal(req),
+			},
+			// "write": an update can make an item larger, so the size gate refuses it as it refuses a put.
+			apiUpdateItem: {
+				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: req.sortKey } }],
+				execution: { kind: "one_owner" },
+				whileMigrating: "throw",
+				admissionTag: "write",
+				local: (req, call) => this.updateItemLocal(req, call),
 			},
 			apiGetItem: {
 				footprint: (req) => [{ kind: "item", key: { hashKey: req.hashKey, sortKey: req.sortKey } }],
@@ -1576,6 +1610,33 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		});
 	}
 
+	/**
+	 * Applies an update. The probe runs first and throws on every cause that can refuse the update, so
+	 * the write that follows cannot fail. It raises the same rejection codes as the precheck of the
+	 * transaction participant, as single-item errors.
+	 */
+	private updateNow(routingHash: RoutingHash, req: UpdateItemRpcRequest) {
+		const { hashKey: hk, sortKey: sk } = req;
+		const probe = this.#store.probeUpdate(req.update, routingHash, hk, sk);
+		if (!probe.applicable) {
+			const code = !probe.valueTypeOk ? "update_value_is_bytes" : !probe.ttlOk ? "update_ttl_invalid" : "update_not_applicable";
+			throw updateRefusal(code, hk, sk);
+		}
+		invariant(probe.newSize !== null, "fokos/partition.updateItem: applicable update reported no size");
+		if (probe.newSize > MAX_ITEM_BYTES) {
+			throw updateRefusal("item_too_large", hk, sk);
+		}
+		const write = this.#store.updateItemSingleShot({
+			routingHash,
+			hk,
+			sk,
+			plan: req.update,
+			ttlAt: req.ttlAt,
+			txOrderTs: txOrderTimestampNow(this.#platform.now()),
+		});
+		return { ...write, probe };
+	}
+
 	/** The delete stamps the transaction order watermark, as a transactional delete does. */
 	private deleteNow(routingHash: RoutingHash, hashKey: KeyBytes, sortKey: KeyBytes) {
 		return this.#store.deleteItem({ routingHash, hk: hashKey, sk: sortKey, txOrderTs: txOrderTimestampNow(this.#platform.now()) });
@@ -1585,9 +1646,10 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 * Writes one item in its own `transactionSync`: the lock check, then the condition, then `write`.
 	 * A failed condition writes nothing. It reads the old image when `wantsImage` is true and the item
 	 * exists. With `readOld`, a condition that passes reads the old row before `write`, so `old` is the
-	 * row that the write replaced. `putItem`, `deleteItem`, and each operation of a batch write share it.
-	 * A custom operation calls it inside the transaction of its call, where this `transactionSync` is a
-	 * savepoint: a throw rolls back this item only.
+	 * row that the write replaced. With `readNew`, it reads the row after `write`, so `newImage` is the
+	 * row that the write left. `putItem`, `deleteItem`, `updateItem`, and each operation of a batch write
+	 * share it. A custom operation calls it inside the transaction of its call, where this
+	 * `transactionSync` is a savepoint: a throw rolls back this item only.
 	 */
 	private conditionalWrite<W>(
 		routingHash: RoutingHash,
@@ -1597,6 +1659,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		wantsImage: boolean,
 		write: () => W,
 		readOld = false,
+		readNew = false,
 	): ConditionalWriteResult<W> {
 		return this.#store.transactionSync((): ConditionalWriteResult<W> => {
 			this.assertNotLocked(routingHash, hashKey, sortKey);
@@ -1609,7 +1672,9 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 
 			// A condition that read the key already tells whether a row exists.
 			const old = readOld && conditionRes?.itemPresent !== false ? this.#store.getItemImage(routingHash, hashKey, sortKey) : undefined;
-			return { outcome: "ok", writeRes: write(), conditionRes, old };
+			const writeRes = write();
+			const newImage = readNew ? this.#store.getItemImage(routingHash, hashKey, sortKey) : undefined;
+			return { outcome: "ok", writeRes, conditionRes, old, newImage };
 		});
 	}
 
@@ -1679,6 +1744,48 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			deleted: writeRes.deleted,
 			old: old?.row,
 			partitions: this.answered(old ? sumSqlMetrics(metrics, old) : metrics),
+		};
+	}
+
+	/**
+	 * The lock check, the condition, the probe, and the write run in one `transactionSync` block. Every
+	 * check that can refuse the update runs before the write, and the steps after the write only read,
+	 * so nothing throws after the write commits.
+	 */
+	private updateItemLocal(req: UpdateItemRpcRequest, call: FokosLocalCall): UpdateItemRpcResponse {
+		const { hashKey, sortKey } = req;
+		validateUpdateTtlSources(req, "updateItem", () => decodeItemKeys(hashKey, sortKey));
+		const wantsImage = req.returnValuesOnConditionCheckFailure === "all_old";
+		const routingHash = this.fokos.routingHashForKey(hashKey);
+		const localRes = this.conditionalWrite(
+			routingHash,
+			hashKey,
+			sortKey,
+			req.condition,
+			wantsImage,
+			() => this.updateNow(routingHash, req),
+			req.returnValues === "all_old",
+			req.returnValues === "all_new",
+		);
+
+		if (localRes.outcome === "rejected") {
+			return {
+				outcome: "rejected",
+				reason: conditionFailedReason(decodeItemKeys(hashKey, sortKey), localRes.image?.row),
+				partitions: this.answered(localRes.image ? sumSqlMetrics(localRes.conditionRes, localRes.image) : localRes.conditionRes),
+			};
+		}
+
+		const { writeRes, conditionRes, old, newImage } = localRes;
+		this.signalGrowth(call, [{ hashKey, keyEstBytes: writeRes.keyEstBytes }]);
+		// The counts of the condition, the old image, the probe, the write, and the new image.
+		const metrics = sumSqlMetrics(writeRes.probe, writeRes, conditionRes ?? NO_ROWS, old ?? NO_ROWS, newImage ?? NO_ROWS);
+		return {
+			outcome: "ok",
+			version: writeRes.version,
+			old: old?.row,
+			new: newImage?.row,
+			partitions: this.answered(metrics),
 		};
 	}
 
@@ -2489,6 +2596,25 @@ function errExceededDatabaseSize(operationName: string): FokosUnavailableError {
 	});
 }
 
+/** The error of an update that does not apply to the stored item, or whose new item is too large. */
+function updateRefusal(
+	code: "update_not_applicable" | "update_value_is_bytes" | "update_ttl_invalid" | "item_too_large",
+	hashKey: KeyBytes,
+	sortKey: KeyBytes,
+): FokosUnprocessableError {
+	return new FokosUnprocessableError(UNPROCESSABLE_CODES[code], {
+		message: UPDATE_REFUSAL_MESSAGES[code],
+		attributes: decodeItemKeys(hashKey, sortKey),
+	});
+}
+
+const UPDATE_REFUSAL_MESSAGES = {
+	update_not_applicable: "the update does not apply to the stored item",
+	update_value_is_bytes: "a set value of the update evaluates to bytes",
+	update_ttl_invalid: "a set value of ttlAt is not a whole number greater than zero",
+	item_too_large: `the updated item exceeds ${MAX_ITEM_BYTES / 1024 / 1024} MiB`,
+} as const;
+
 /** A non-transactional write reached an item that an in-progress transaction holds. */
 function itemLockedError(transactionId: string, hashKey: KeyBytes, sortKey: KeyBytes): FokosConflictError {
 	return new FokosConflictError(CONFLICT_CODES.item_locked_by_transaction, {
@@ -2496,6 +2622,9 @@ function itemLockedError(transactionId: string, hashKey: KeyBytes, sortKey: KeyB
 		attributes: { transactionId, ...decodeItemKeys(hashKey, sortKey) },
 	});
 }
+
+/** The counts of a statement that did not run. */
+const NO_ROWS = { rowsRead: 0, rowsWritten: 0 } as const;
 
 function sumSqlMetrics(...results: Array<{ rowsRead: number; rowsWritten: number }>) {
 	let rowsRead = 0;

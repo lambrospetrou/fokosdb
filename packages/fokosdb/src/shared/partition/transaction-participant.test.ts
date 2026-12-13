@@ -330,7 +330,7 @@ describe("TransactionParticipant - prepare", () => {
 			const sk = KeyCodec.encodeOptional(undefined);
 			const plan = updateTree([{ action: "set", target: { ref: "ttlAt" }, value: { val: 2_000_000_000 } }]);
 			const item = { hashKey: hk, sortKey: sk, operation: "update" as const, update: plan, ttlAt: 1_900_000_000 };
-			const fieldsInvalid = fokosErrorWith("transact_operation_fields_invalid");
+			const fieldsInvalid = fokosErrorWith("update_ttl_sources_invalid", { hashKey: "ttl-two-sources", opIndex: 0, operation: "update" });
 
 			const request = prepareReq({ items: [item] });
 			expect(() => participant.prepareLocal(request)).toThrow(fieldsInvalid);

@@ -30,6 +30,7 @@ import {
 	type QuerySelect,
 	type ReadItem,
 	type SortKey,
+	type UpdateItemOptions,
 	type WirePartitionMeta,
 } from "./types.js";
 import type {
@@ -45,7 +46,8 @@ import type {
 	PutItemRpcRequest,
 	QueryItemsRpcRequest,
 	QueryItemsRpcResponse,
-	WriteOldItem,
+	UpdateItemRpcRequest,
+	WriteImageItem,
 } from "../server/do-partition.js";
 import type {
 	BatchGetItemKey,
@@ -74,6 +76,8 @@ import {
 	validateReturnValues,
 	validateReturnValuesOnConditionCheckFailure,
 	validateTtlAt,
+	validateUpdateReturnValues,
+	validateUpdateTtlSources,
 	wireBytes,
 	type FokosDBLimits,
 } from "./transaction-limits.js";
@@ -100,7 +104,7 @@ import { normalizeSkInterval } from "./query/sort-key-interval.js";
 import type { SkInterval } from "./query/sk-interval.js";
 import { gsiSkInterval } from "./gsi/query.js";
 import { decodeGsiSortKey } from "./gsi/sort-key.js";
-import { validateConditionExpression, validateProjectionExpression } from "./expression/semantic.js";
+import { validateConditionExpression, validateProjectionExpression, validateUpdateExpression } from "./expression/semantic.js";
 import type { ConditionExpression, ProjectionExpression } from "./expression/types.js";
 import { projectedItemFromWireRow, type ProjectedWireRow } from "./expression/projection.js";
 
@@ -201,26 +205,26 @@ export function withAnswerMeta<T>(meta: FokosMeta, fn: () => T): T {
 }
 
 /**
- * The `item` field of a write result: the old item, with the caller's own keys, because the DO returns
- * no keys. json data arrives as JSON text, and the client parses it once here.
+ * The `item` field of a write result: the old item or the new item, with the caller's own keys, because
+ * the DO returns no keys. json data arrives as JSON text, and the client parses it once here.
  */
-export function oldItem(keys: ItemKey, old: WriteOldItem | undefined): { item?: ReadItem } {
-	if (old === undefined) {
+export function writeImageItem(keys: ItemKey, image: WriteImageItem | undefined): { item?: ReadItem } {
+	if (image === undefined) {
 		return {};
 	}
-	const { ttlAt, version } = old;
+	const { ttlAt, version } = image;
 	return {
 		item: {
 			hashKey: keys.hashKey,
 			sortKey: keys.sortKey,
-			...decodeItemData(old.kind, old.data),
+			...decodeItemData(image.kind, image.data),
 			...(ttlAt === undefined ? {} : { ttlAt }),
 			version,
 		},
 	};
 }
 
-/** The error `putItem` and `deleteItem` raise when the partition rejects the condition. */
+/** The error `putItem`, `deleteItem`, and `updateItem` raise when the partition rejects the condition. */
 export function conditionCheckError(
 	keys: { hashKey: HashKey; sortKey?: SortKey },
 	res: { reason: RejectionReasonEncoded },
@@ -475,6 +479,28 @@ export function deleteItemRequest(opts: DeleteItemOptions, limits: FokosDBLimits
 	return {
 		hashKey,
 		sortKey,
+		condition: opts.condition,
+		returnValuesOnConditionCheckFailure: opts.returnValuesOnConditionCheckFailure,
+		returnValues: opts.returnValues,
+	};
+}
+
+/** The request of `updateItem`, after the checks of its options. */
+export function updateItemRequest(opts: UpdateItemOptions, limits: FokosDBLimits): UpdateItemRpcRequest {
+	validateItemKeys(opts.hashKey, opts.sortKey);
+	const hashKey = encodeHashKey(opts.hashKey, limits);
+	const sortKey = encodeSortKey(opts.sortKey, limits);
+	validateTtlAt(opts.ttlAt, "updateItem");
+	validateCondition(opts.condition);
+	withExpressionErrors(() => validateUpdateExpression(opts.update));
+	validateUpdateTtlSources(opts, "updateItem", () => ({ hashKey: opts.hashKey, sortKey: opts.sortKey }));
+	validateReturnValuesOnConditionCheckFailure(opts.returnValuesOnConditionCheckFailure);
+	validateUpdateReturnValues(opts.returnValues);
+	return {
+		hashKey,
+		sortKey,
+		update: opts.update,
+		ttlAt: opts.ttlAt,
 		condition: opts.condition,
 		returnValuesOnConditionCheckFailure: opts.returnValuesOnConditionCheckFailure,
 		returnValues: opts.returnValues,
