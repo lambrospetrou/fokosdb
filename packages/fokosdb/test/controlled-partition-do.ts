@@ -75,6 +75,7 @@ export type TxOp =
 	| "apiBatchWriteItems"
 	| "apiPutItem"
 	| "apiDeleteItem"
+	| "apiUpdateItem"
 	| "apiGetItem"
 	| "apiQueryItems"
 	| "apiScanItems"
@@ -117,6 +118,7 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		apiBatchWriteItems: [],
 		apiPutItem: [],
 		apiDeleteItem: [],
+		apiUpdateItem: [],
 		apiGetItem: [],
 		apiQueryItems: [],
 		apiScanItems: [],
@@ -210,6 +212,10 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 
 	override apiDeleteItem(ctx: FokosDBRouteContext, req: TxRequest<"apiDeleteItem">) {
 		return this.#tx("apiDeleteItem", req, () => super.apiDeleteItem(ctx, req));
+	}
+
+	override apiUpdateItem(ctx: FokosDBRouteContext, req: TxRequest<"apiUpdateItem">) {
+		return this.#tx("apiUpdateItem", req, () => super.apiUpdateItem(ctx, req));
 	}
 
 	override apiGetItem(ctx: FokosDBRouteContext, req: TxRequest<"apiGetItem">) {

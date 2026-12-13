@@ -59,13 +59,18 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 				const query = await db.queryItems({ queries: [{ hashKey: "alice" }] });
 				const write = await db.transactWriteItems({ items: [{ operation: "put", hashKey: "alice", sortKey: "sk2", data: "y" }] });
 				const read = await db.transactGetItems({ items: [{ hashKey: "alice", sortKey: "sk1" }] });
+				const upd = await db.updateItem({
+					hashKey: "alice",
+					sortKey: "sk3",
+					update: [{ action: "set", target: { ref: "data", path: "$.n" }, value: { val: 1 } }],
+				});
 				const del = await db.deleteItem({ hashKey: "alice", sortKey: "sk1" });
 
 				// The table has one root partition, which runs every request.
 				const root = put.meta.partitions[0];
 				invariant(root.servedByActorName, "a single-partition result names its partition");
 				expect(root.servedByActorId).toBe(env[ns].idFromName(root.servedByActorName).toString());
-				for (const meta of [put.meta, get.meta, missing.meta, query.meta, write.meta, read.meta, del.meta]) {
+				for (const meta of [put.meta, get.meta, missing.meta, query.meta, write.meta, read.meta, upd.meta, del.meta]) {
 					expect(meta).not.toHaveProperty("servedBy");
 					expect(meta).not.toHaveProperty("coordinator");
 					expect(meta.forwardCount).toBe(0);

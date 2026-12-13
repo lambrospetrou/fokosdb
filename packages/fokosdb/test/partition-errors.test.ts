@@ -46,7 +46,11 @@ describe("the errors of a partition, through the public API", () => {
 		// The error carries the routing meta of the partition, without its internal routing state, as a result does.
 		const { forwardCount, partitions } = (await db.getItem(key)).meta;
 		const { rowsRead: _r, rowsWritten: _w, databaseSize: _d, ...entry } = partitions[0];
-		for (const call of [() => db.putItem({ ...key, data: "blocked" }), () => db.deleteItem(key)]) {
+		for (const call of [
+			() => db.putItem({ ...key, data: "blocked" }),
+			() => db.deleteItem(key),
+			() => db.updateItem({ ...key, update: [{ action: "set", target: { ref: "data", path: "$.v" }, value: { val: "blocked" } }] }),
+		]) {
 			const err = await errorOf(call);
 			expect(isFokosDBError(err) && err.meta).toEqual({ forwardCount, partitions: [entry] });
 			expect(FokosConflictError.is(err)).toBe(true);
@@ -106,13 +110,13 @@ describe("the errors of a partition, through the public API", () => {
 
 	// The runtime marks a transient fault `retryable`, also when the request already ran on the Durable
 	// Object. The error copies the marker, and the caller decides if its write is safe to send again.
-	it.each(["putItem", "deleteItem"] as const)(
+	it.each(["putItem", "deleteItem", "updateItem"] as const)(
 		"copies the runtime marker retryable of a transient fault of %s, also after the write applied",
 		async (api) => {
 			const db = makeDB({ controlled: true });
 			const key = { hashKey: `lost-reply-${crypto.randomUUID()}`, sortKey: "s" };
-			await db.putItem({ ...key, data: "v1" });
-			const op = api === "putItem" ? "apiPutItem" : "apiDeleteItem";
+			await db.putItem({ ...key, data: { v: "v1" } });
+			const op = ({ putItem: "apiPutItem", deleteItem: "apiDeleteItem", updateItem: "apiUpdateItem" } as const)[api];
 			await controlledPartition(db, key).testTxResponse(op, {
 				error: "Network connection lost.",
 				afterWork: true,
@@ -120,13 +124,19 @@ describe("the errors of a partition, through the public API", () => {
 				times: 1,
 			});
 
-			const err = await errorOf(() => (api === "putItem" ? db.putItem({ ...key, data: "v2" }) : db.deleteItem(key)));
+			const err = await errorOf(() =>
+				api === "putItem"
+					? db.putItem({ ...key, data: { v: "v2" } })
+					: api === "deleteItem"
+						? db.deleteItem(key)
+						: db.updateItem({ ...key, update: [{ action: "set", target: { ref: "data", path: "$.v" }, value: { val: "v2" } }] }),
+			);
 
 			expect(FokosError.isCode(err, CORE_INTERNAL_CODES.foreign_error)).toBe(true);
 			expect(err).toMatchObject({ retryable: true, attributes: { retryable: true } });
 			// The write applied before the fault, so a second send applies it again.
 			const { item } = await db.getItem(key);
-			expect(item?.data).toBe(api === "putItem" ? "v2" : undefined);
+			expect(item?.data).toEqual(api === "deleteItem" ? undefined : { v: "v2" });
 		},
 	);
 });
