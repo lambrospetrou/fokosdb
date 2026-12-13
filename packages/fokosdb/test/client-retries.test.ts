@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { FokosDB } from "../src/client/db.js";
 import { CORE_INTERNAL_CODES, FokosError } from "../src/shared/errors.js";
+import type { UpdateExpression } from "../src/shared/types.js";
 import type { TxOp } from "./controlled-partition-do.js";
 import {
 	controlledCoordinator,
@@ -19,6 +20,22 @@ import {
 } from "./transactions/tx-helpers.js";
 
 const FAST_RETRY = { baseDelayMs: 1, maxDelayMs: 2 };
+
+type SingleItemWrite = "putItem" | "deleteItem" | "updateItem";
+const OPS = { putItem: "apiPutItem", deleteItem: "apiDeleteItem", updateItem: "apiUpdateItem" } as const;
+const SET_V2: UpdateExpression = [{ action: "set", target: { ref: "data", path: "$.v" }, value: { val: "v2" } }];
+
+/** Writes `{ v: "v2" }` to the item of `key` with `api`, or deletes the item with `deleteItem`. */
+function writeV2(db: FokosDB, api: SingleItemWrite, key: Key): Promise<unknown> {
+	switch (api) {
+		case "putItem":
+			return db.putItem({ ...key, data: { v: "v2" } });
+		case "deleteItem":
+			return db.deleteItem(key);
+		case "updateItem":
+			return db.updateItem({ ...key, update: SET_V2 });
+	}
+}
 
 async function errorOf(call: () => Promise<unknown>): Promise<FokosError> {
 	try {
@@ -40,23 +57,22 @@ describe("FokosDB — client retries", () => {
 	const db = makeDB({ rootTreesN: 4, controlled: true, retry: FAST_RETRY });
 	const slowDb = makeDB({ rootTreesN: 4, controlled: true, singlePartitionFastPath: false, retry: FAST_RETRY });
 
-	it.each(["putItem", "deleteItem"] as const)("sends %s again after partition_migrating, and applies it once", async (api) => {
-		const key = { hashKey: `migrating-${api}-${crypto.randomUUID()}`, sortKey: "s" };
-		const { version } = await db.putItem({ ...key, data: "v1" });
-		const op = api === "putItem" ? "apiPutItem" : "apiDeleteItem";
-		const calls = await countCalls(db, [key], op);
-		await controlledPartition(db, key).testTxResponse(op, { migrating: true, times: 1 });
+	it.each(["putItem", "deleteItem", "updateItem"] as const)(
+		"sends %s again after partition_migrating, and applies it once",
+		async (api) => {
+			const key = { hashKey: `migrating-${api}-${crypto.randomUUID()}`, sortKey: "s" };
+			const { version } = await db.putItem({ ...key, data: { v: "v1" } });
+			const op = OPS[api];
+			const calls = await countCalls(db, [key], op);
+			await controlledPartition(db, key).testTxResponse(op, { migrating: true, times: 1 });
 
-		if (api === "putItem") {
-			await expect(db.putItem({ ...key, data: "v2" })).resolves.toMatchObject({ version: version + 1 });
-		} else {
-			await expect(db.deleteItem(key)).resolves.toMatchObject({ deleted: true });
-		}
+			await expect(writeV2(db, api, key)).resolves.toMatchObject(api === "deleteItem" ? { deleted: true } : { version: version + 1 });
 
-		expect(await calls()).toBe(2);
-		const { item } = await db.getItem(key);
-		expect(item?.data).toBe(api === "putItem" ? "v2" : undefined);
-	});
+			expect(await calls()).toBe(2);
+			const { item } = await db.getItem(key);
+			expect(item?.data).toEqual(api === "deleteItem" ? undefined : { v: "v2" });
+		},
+	);
 
 	it("sends a single-partition write transaction again after partition_migrating, with no coordinator", async () => {
 		const keys = keysInOnePartition(db, 2, `migrating-fast-write-${crypto.randomUUID()}`);
@@ -160,21 +176,25 @@ describe("FokosDB — client retries", () => {
 		expect(await calls()).toBe(3);
 	});
 
-	it("does not send putItem again after a transient fault, because the put can have applied", async () => {
-		const key = { hashKey: `transient-put-${crypto.randomUUID()}`, sortKey: "s" };
-		const calls = await countCalls(db, [key], "apiPutItem");
-		await controlledPartition(db, key).testTxResponse("apiPutItem", {
-			error: "Network connection lost.",
-			afterWork: true,
-			fault: { retryable: true },
-			times: 1,
-		});
+	it.each(["putItem", "deleteItem", "updateItem"] as const)(
+		"does not send %s again after a transient fault, because the write can have applied",
+		async (api) => {
+			const key = { hashKey: `transient-${api}-${crypto.randomUUID()}`, sortKey: "s" };
+			await db.putItem({ ...key, data: { v: "v1" } });
+			const calls = await countCalls(db, [key], OPS[api]);
+			await controlledPartition(db, key).testTxResponse(OPS[api], {
+				error: "Network connection lost.",
+				afterWork: true,
+				fault: { retryable: true },
+				times: 1,
+			});
 
-		const err = await errorOf(() => db.putItem({ ...key, data: "v" }));
+			const err = await errorOf(() => writeV2(db, api, key));
 
-		expect(err).toMatchObject({ retryable: true });
-		expect(await calls()).toBe(1);
-	});
+			expect(err).toMatchObject({ retryable: true });
+			expect(await calls()).toBe(1);
+		},
+	);
 
 	it("sends one call of queryItems again after a transient fault", async () => {
 		const hashKey = `transient-query-${crypto.randomUUID()}`;
