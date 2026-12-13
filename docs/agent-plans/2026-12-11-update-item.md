@@ -1,9 +1,9 @@
 # RFC — `updateItem`: a single-item update with an update expression
 
-**State:** Draft
+**State:** Implemented on 2026-12-13
 **Date:** 2026-12-11
 **Author:** Lambros
-**Status:** Nothing is built.
+**Status:** M1 and M2 are built. The measurement in the TODO of section 4.2.11 is not done.
 
 ## Table of contents
 
