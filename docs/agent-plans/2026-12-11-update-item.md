@@ -459,10 +459,10 @@ The cost on the partition with `"none"`, and with no condition:
 - The probe and the write each evaluate the document expression once. Thus an update evaluates it two times. The
   single-shot path of `transactWriteItems` has the same cost today.
 - A condition adds 1 statement. `"all_old"` and `"all_new"` each add 1 statement, and the bytes of one image, at most
-  `MAX_ITEM_BYTES` (400 KiB).
+  `MAX_ITEM_BYTES` (1 MiB).
 - The RPC from the client to the partition is one network round trip. A single-row SQLite statement runs inside the
   Durable Object with no network. TODO: measure the cost of the probe against the round trip on a 4 KiB and a
-  400 KiB document.
+  1 MiB document.
 
 Compared with a one-operation `transactWriteItems`, `updateItem` skips the transaction participant: the sequence
 plan, the timestamp checks, and the answer list of the operations. It sends the same one RPC.
