@@ -63,6 +63,8 @@ import { fitBatchResponse } from "./batch-response.js";
 import type { RejectionReason } from "./transaction-api-types.js";
 import type { RejectionReasonEncoded } from "./transaction-wire-types.js";
 import {
+	hasTwoTtlSources,
+	ttlSourcesError,
 	applyBatchImageCap,
 	encodeHashKey,
 	encodeSortBound,
@@ -77,7 +79,6 @@ import {
 	validateReturnValuesOnConditionCheckFailure,
 	validateTtlAt,
 	validateUpdateReturnValues,
-	validateUpdateTtlSources,
 	wireBytes,
 	type FokosDBLimits,
 } from "./transaction-limits.js";
@@ -493,7 +494,9 @@ export function updateItemRequest(opts: UpdateItemOptions, limits: FokosDBLimits
 	validateTtlAt(opts.ttlAt, "updateItem");
 	validateCondition(opts.condition);
 	withExpressionErrors(() => validateUpdateExpression(opts.update));
-	validateUpdateTtlSources(opts, "updateItem", () => ({ hashKey: opts.hashKey, sortKey: opts.sortKey }));
+	if (hasTwoTtlSources(opts)) {
+		throw ttlSourcesError("updateItem", { hashKey: opts.hashKey, sortKey: opts.sortKey });
+	}
 	validateReturnValuesOnConditionCheckFailure(opts.returnValuesOnConditionCheckFailure);
 	validateUpdateReturnValues(opts.returnValues);
 	return {

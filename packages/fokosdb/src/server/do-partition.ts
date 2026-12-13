@@ -113,10 +113,11 @@ import {
 	IDEMPOTENCY_WINDOW_MS,
 	MAX_ITEM_BYTES,
 	MAX_PAYLOAD_BYTES_PER_BATCH,
+	hasTwoTtlSources,
 	resolveLimits,
+	ttlSourcesError,
 	txOrderTimestampNow,
 	validateTransactResponseBytes,
-	validateUpdateTtlSources,
 	type FokosDBLimits,
 } from "../shared/transaction-limits.js";
 import {
@@ -1755,7 +1756,9 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 */
 	private updateItemLocal(req: UpdateItemRpcRequest, call: FokosLocalCall): UpdateItemRpcResponse {
 		const { hashKey, sortKey } = req;
-		validateUpdateTtlSources(req, "updateItem", () => decodeItemKeys(hashKey, sortKey));
+		if (hasTwoTtlSources(req)) {
+			throw ttlSourcesError("updateItem", decodeItemKeys(hashKey, sortKey));
+		}
 		const wantsImage = req.returnValuesOnConditionCheckFailure === "all_old";
 		const routingHash = this.fokos.routingHashForKey(hashKey);
 		const localRes = this.conditionalWrite(

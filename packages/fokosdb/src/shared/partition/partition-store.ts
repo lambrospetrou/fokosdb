@@ -2011,7 +2011,7 @@ export class PartitionStore implements ItemSource {
 
 	/**
 	 * The TTL fragment of a statement that runs an update plan: the TTL value of the plan, the `ttlAt`
-	 * field of the operation, or the TTL of the pre-image. `validateUpdateTtlSources` refuses a plan
+	 * field of the operation, or the TTL of the pre-image. `hasTwoTtlSources` finds a plan
 	 * value and a field together before any statement runs.
 	 */
 	#updateTtlSql(plan: CompiledUpdatePlan, ttlAt: number | undefined, tail: StatementTail): string {

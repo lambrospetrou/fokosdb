@@ -445,12 +445,14 @@ export function validateTransactWriteOperations(
 		if (op.operation !== "update" && op.update) {
 			throw invalidFields(`transactWriteItems "${op.operation}" operation must not carry an update plan`);
 		}
-		validateUpdateTtlSources(op, "transactWriteItems", () => ({
-			opIndex,
-			operation: op.operation,
-			hashKey: op.hashKey,
-			sortKey: op.sortKey,
-		}));
+		if (hasTwoTtlSources(op)) {
+			throw ttlSourcesError("transactWriteItems", {
+				opIndex,
+				operation: op.operation,
+				hashKey: op.hashKey,
+				sortKey: op.sortKey,
+			});
+		}
 		validateReturnValuesOnConditionCheckFailure(op.returnValuesOnConditionCheckFailure);
 		// KeyPairMap is the ONE identity primitive for a (hashKey, sortKey) pair: two keys are the same
 		// item only when their canonical bytes are equal.
@@ -490,32 +492,30 @@ export function validateTransactWriteOperations(
 }
 
 /**
- * Refuses an update that sets the TTL in two places: the `ttlAt` field and an action on `ttlAt`. The
- * client and the partition both run it, so the partition refuses such an update also from a caller
- * that skips the client checks. `attributes` runs only when the check refuses the update.
+ * Tells if an update sets the TTL in two places: the `ttlAt` field and an action on `ttlAt`. The
+ * client and the partition both check it, so the partition refuses such an update also from a caller
+ * that skips the client checks. Throw `ttlSourcesError` when it is true.
  */
-export function validateUpdateTtlSources(
-	op: { ttlAt?: number; update?: UpdateExpression },
-	api: "updateItem" | "transactWriteItems",
-	attributes: () => Record<string, unknown>,
-): void {
+export function hasTwoTtlSources(op: { ttlAt?: number; update?: UpdateExpression }): boolean {
 	if (op.ttlAt === undefined || !Array.isArray(op.update)) {
-		return;
+		return false;
 	}
 	const update: readonly unknown[] = op.update;
-	const hasTtlAction = update.some(
+	return update.some(
 		(action) =>
 			typeof action === "object" &&
 			action !== null &&
 			typeof (action as { target?: unknown }).target === "object" &&
 			(action as { target: { ref?: unknown } | null }).target?.ref === "ttlAt",
 	);
-	if (hasTtlAction) {
-		throw new FokosValidationError(VALIDATION_CODES.update_ttl_sources_invalid, {
-			message: `${api} must not carry ttlAt and an action on ttlAt in one update`,
-			attributes: attributes(),
-		});
-	}
+}
+
+/** The error of an update for which `hasTwoTtlSources` is true. */
+export function ttlSourcesError(api: "updateItem" | "transactWriteItems", attributes: Record<string, unknown>): FokosValidationError {
+	return new FokosValidationError(VALIDATION_CODES.update_ttl_sources_invalid, {
+		message: `${api} must not carry ttlAt and an action on ttlAt in one update`,
+		attributes,
+	});
 }
 
 /**
