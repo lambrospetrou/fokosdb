@@ -28,12 +28,13 @@ import {
 	applyImageCap,
 	conditionFailedReason,
 	decodeItemKeys,
+	hasTwoTtlSources,
 	MAX_ITEM_BYTES,
 	validateTransactResponseBytes,
 	nextRecoveryAt,
 	txOrderTimestampNow,
 	TX_ORDER_TS_UNITS_PER_MS,
-	validateUpdateTtlSources,
+	ttlSourcesError,
 	validateVersionReferences,
 } from "../transaction-limits.js";
 
@@ -152,11 +153,13 @@ function sequencePlanOf(items: readonly TransactionItem[], routingHashForKey: (h
 		seq.lastWrite = seq.ops.length > 1 ? seq.ops.findLast((op) => isWrite(op.operation)) : undefined;
 	}
 	for (const op of ops) {
-		validateUpdateTtlSources(op, "transactWriteItems", () => ({
-			opIndex: op.opIndex,
-			operation: op.operation,
-			...decodeItemKeys(op.hashKey, op.sortKey),
-		}));
+		if (hasTwoTtlSources(op)) {
+			throw ttlSourcesError("transactWriteItems", {
+				opIndex: op.opIndex,
+				operation: op.operation,
+				...decodeItemKeys(op.hashKey, op.sortKey),
+			});
+		}
 	}
 	validateVersionReferences(ops);
 	return { ops, seqs, sequences, repeated: sequences.size < ops.length };
