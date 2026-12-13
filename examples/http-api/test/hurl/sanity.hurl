@@ -368,6 +368,63 @@ HTTP 200
 [Asserts]
 jsonpath "$.item" not exists
 
+# ── updateItem ─────────────────────────────────────────────────────────────────
+# The database keeps its items between runs, so each run uses a new key. A created item starts at a version
+# that depends on the earlier deletes of its partition, so the requests below capture it.
+
+# an update of an absent item creates it
+POST {{base_url}}/api/rpc/{{database_name}}/updateItem
+Content-Type: application/json
+{
+  "hashKey": "upd#{{newUuid}}",
+  "update": [{ "action": "set", "target": { "ref": "data", "path": "$.n" }, "value": { "val": 1 } }],
+  "returnValues": "all_new"
+}
+HTTP 200
+[Captures]
+upd_key: jsonpath "$.item.hashKey"
+upd_version: jsonpath "$.version"
+[Asserts]
+jsonpath "$.item.data" == "{\"n\":1}"
+jsonpath "$.item.dataEncoding" == "json"
+
+# an increment with a condition on the version returns the new item
+POST {{base_url}}/api/rpc/{{database_name}}/updateItem
+Content-Type: application/json
+{
+  "hashKey": "{{upd_key}}",
+  "update": [
+    {
+      "action": "set",
+      "target": { "ref": "data", "path": "$.n" },
+      "value": { "fn": "+", "args": [{ "ref": "data", "path": "$.n" }, { "val": 1 }] }
+    }
+  ],
+  "condition": { "op": "eq", "args": [{ "ref": "version" }, { "val": {{upd_version}} }] },
+  "returnValues": "all_new"
+}
+HTTP 200
+[Asserts]
+jsonpath "$.item.data" == "{\"n\":2}"
+
+# the same request again fails its condition, because the version moved
+POST {{base_url}}/api/rpc/{{database_name}}/updateItem
+Content-Type: application/json
+{
+  "hashKey": "{{upd_key}}",
+  "update": [
+    {
+      "action": "set",
+      "target": { "ref": "data", "path": "$.n" },
+      "value": { "fn": "+", "args": [{ "ref": "data", "path": "$.n" }, { "val": 1 }] }
+    }
+  ],
+  "condition": { "op": "eq", "args": [{ "ref": "version" }, { "val": {{upd_version}} }] }
+}
+HTTP 409
+[Asserts]
+jsonpath "$.code" == "condition_failed"
+
 # ── Custom operations: a counter ──────────────────────────────────────────────
 # The counter routes call the custom operations incrementCounter and readCounter of the partition that owns
 # the counter. The database keeps its items between runs, so each run uses a new counter name.

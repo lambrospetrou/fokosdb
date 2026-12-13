@@ -18,7 +18,10 @@ import type {
 	QueryItemsProjectedOptions,
 	QueryItemsProjectedResult,
 	QueryItemsResult,
+	ReadItem,
 	SortKey,
+	UpdateItemOptions,
+	UpdateItemResult,
 } from "./types.js";
 
 /**
@@ -69,6 +72,8 @@ export interface FokosLocalItemsReader {
 export interface FokosLocalItemsAPI extends FokosLocalItemsReader {
 	putItem<T = never>(opts: PutItemOptions): Local<PutItemResult<T>>;
 	deleteItem<T = never>(opts: DeleteItemOptions): Local<DeleteItemResult<T>>;
+	updateItem<T = never>(opts: UpdateItemOptions & { returnValues: "all_new" }): Local<UpdateItemResult<T> & { item: ReadItem<T> }>;
+	updateItem<T = never>(opts: UpdateItemOptions): Local<UpdateItemResult<T>>;
 	/** Each operation gets its own result, as in the client method. */
 	batchWriteItems(opts: BatchWriteItemsOptions): Local<BatchWriteItemsResult>;
 }

@@ -9,7 +9,7 @@ import type { FokosCustomOperationContext, FokosCustomOperations, FokosLocalItem
 import type { HashKey, SortKey } from "../src/shared/types.js";
 
 export type ScriptStep = {
-	op: "getItem" | "batchGetItems" | "queryItems" | "putItem" | "deleteItem" | "batchWriteItems" | "owns" | "ownedSortKeyEnd";
+	op: "getItem" | "batchGetItems" | "queryItems" | "putItem" | "deleteItem" | "updateItem" | "batchWriteItems" | "owns" | "ownedSortKeyEnd";
 	args: unknown;
 	catch?: boolean;
 };
