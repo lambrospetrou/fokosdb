@@ -62,10 +62,12 @@ These facts come from the Durable Objects documentation (read on 2026-12-13) and
 - An isolate has at most 128 MB of memory, and all Durable Objects in the isolate share it.
 - `ctx.storage.sync()` resolves when all earlier writes are durable. By default, the output gate holds each
   outgoing message until the earlier writes are durable.
-- `deleteAll()` removes the whole SQLite database of a Durable Object in one atomic step. The documentation does
-  not say how it is billed.
+- A commit of a Durable Object takes tens of milliseconds in production (product owner).
+- `deleteAll()` removes the whole SQLite database of a Durable Object in one atomic step. It is not billed for
+  each row (product owner).
 - A location hint applies only to the first `get()` of an object. A Durable Object never moves after it is
-  created.
+  created. The creation of a new Durable Object with a location hint takes a few hundred milliseconds (product
+  owner). Thus a design must create a Durable Object before the first message needs it.
 - A Worker invocation can have 6 connections that wait for response headers at the same time. The documentation
   does not say whether a Durable Object RPC call counts. Appendix A, E5 shows no limit in local workerd.
 
@@ -73,13 +75,15 @@ These facts come from the Durable Objects documentation (read on 2026-12-13) and
 
 These facts come from the code on `main` (commit `f165bdd`) and from the experiments of Appendix A.
 
-- A partition splits only by size (`hashSplitConditions.maxSizeMb`, `rangeSplitConditions.maxSizeMb`). No
-  code splits a partition by load. Thus the write throughput of a table is about `rootTreesN` times the
-  throughput of one Durable Object, until the data is large.
+- After a split, a client sends each request directly to the leaf partition, through the cached topology. Thus
+  the throughput of a table grows with the count of leaf partitions, not with `rootTreesN`.
+- Today a partition splits only by size (`hashSplitConditions.maxSizeMb`, `rangeSplitConditions.maxSizeMb`). The
+  split decision is a hook (`evaluateSplit`), so a split by throughput or by another condition is possible. A
+  merge is not possible today.
 - All items of a hash key are in one partition until the hash key is promoted to a range tree. The range tree
   splits by `(hashKey, sortKey)`. When the sort keys increase, for example a time or a sequence number, each
-  new write goes to the last range partition. Appendix A, E8 shows this: 15 partitions served 3,000 writes,
-  but each partition served one contiguous block of writes.
+  new write goes to the last range partition, for each split condition. Appendix A, E8 shows this: 15
+  partitions served 3,000 writes, but each partition served one contiguous block of writes.
 - A split copies the items to the children in the background. During the import, a write gets
   `partition_migrating` and the client sends it again (E8).
 - A `putItem` writes 2 rows. A `deleteItem` writes 1 row (E7). With `captureChanges`, the outbox adds more rows.
@@ -101,7 +105,7 @@ These facts come from the code on `main` (commit `f165bdd`) and from the experim
 | Window | A fixed interval of time, `T = 10 min`. Each lane has one segment for each window. |
 | Segment | A Durable Object that holds the messages of one lane in one window. It is append-only. |
 | Entry | One row of a segment. It holds the messages of one group commit. |
-| Delay slot | A segment that holds the delayed messages of one lane that are due in one minute. |
+| Delay slot | A segment that holds the delayed messages of one lane that are due in one hour. |
 | Cursor | A Durable Object that holds the delivery state of one subscription on one lane. |
 | Broker | A Durable Object that delivers the messages of one subscription in one region, to push or pull consumers. |
 | Lease | The right of one delivery to hold a message until a deadline. The visibility timeout gives the deadline. |
@@ -138,7 +142,8 @@ These facts come from the code on `main` (commit `f165bdd`) and from the experim
 2. **Cursors and pull delivery.** Cursors, leases, acknowledgements, retries, and the pull API.
    Exit: 10 subscriptions at 100,000 messages each second with no lost message under Durable Object resets.
 3. **Brokers and push delivery.** Brokers, the push loop, and `max_concurrency` in one region.
-4. **Delayed messages and retention.** Delay slots, the retention alarm, and segment deletion.
+4. **Delayed messages and retention.** Delay slots, the retention alarm, segment deletion, and the backlog cap.
+   The offload to R2 is optional and can come later.
 5. **Lane controller.** Automatic lane count from the load.
 6. **Many regions.** Regional lanes and the allocator.
 
@@ -150,7 +155,7 @@ These facts come from the code on `main` (commit `f165bdd`) and from the experim
 flowchart LR
     P(Publisher Worker) -->|publish| S1[(Segment lane 0, window w)]
     P -->|publish, another lane on failure| S2[(Segment lane 1, window w)]
-    P -->|delay > 60 s| D[(Delay slot lane 1, minute m)]
+    P -->|delay > 60 s| D[(Delay slot lane 1, hour h)]
     S1 -->|long poll, entries| C1[Cursor sub A, lane 0]
     S2 --> C2[Cursor sub A, lane 1]
     D --> C2
@@ -194,7 +199,7 @@ directory to find a segment, so no directory can stop the flow of messages.
 | Batch entries: one storage entry holds many messages | Pulsar | One row for each group commit (Appendix A, E1: 100 times fewer rows written for 1 KB messages). |
 | A subscription is a cursor over shared storage, not a copy of the messages | Pulsar | Each message is stored one time. 10 subscriptions read the same segment. |
 | Individual acknowledgements as ranges, with a mark-delete position | Pulsar (managed cursor) | Acknowledgement bitmaps for each entry in the cursor. |
-| A delayed delivery index in time buckets | Pulsar (bucket-based delayed delivery) | Delay slots for each minute, with an exact timer in memory for the next minute. |
+| A delayed delivery index in time buckets | Pulsar (bucket-based delayed delivery) | Delay slots for each hour, read one minute at a time, with an exact timer in memory for the next minute. |
 | Tailing reads from memory | Pulsar (managed ledger cache) | A long poll on the segment answers from memory after the commit. |
 | No partitions visible to the user, and automatic scaling | Pub/Sub | The lane controller sets the lane count from the load. |
 | Publish in the nearest region | Pub/Sub (publishing forwarders) | Regional lanes (Section 4.11). |
@@ -286,8 +291,9 @@ CREATE TABLE segment_state (id INTEGER PRIMARY KEY CHECK (id = 1), sealed INTEGE
 The publish steps:
 
 1. The segment adds the messages of the call to an in-memory group.
-2. When no commit is in flight and the group is 10 ms old, or the group has 1 MiB, the segment writes the group as
-   one `entry` row in one `transactionSync`.
+2. When no commit is in flight, or the group has 1 MiB, the segment writes the group as one `entry` row in one
+   `transactionSync`. A commit takes tens of milliseconds, so the group collects the calls that arrive during
+   the commit before it. The segment needs no timer to make groups.
 3. It calls `ctx.storage.sync()`. Then it answers each publish of the group with its message IDs.
 4. It answers each waiting long poll of a cursor with the new entries (Section 4.7).
 
@@ -296,9 +302,20 @@ address of the cursor of each subscription without a lookup.
 
 The segment accepts an append only in `[windowStart - 30 s, windowEnd + 30 s)` of its own clock. After
 `windowEnd + 30 s`, its alarm writes `sealed = 1`. After that, it answers each append with `sealed`, and the
-publisher sends the message to the segment of the next window. 30 s before `windowEnd`, the alarm calls the
-segment of the next window with the location hint, so that the creation of that Durable Object is not on the
-publish path.
+publisher sends the message to the segment of the next window.
+
+The creation of a Durable Object takes a few hundred milliseconds, so no publish must be the first call to a
+segment. Each segment makes the next segment of its lane:
+
+1. When a segment starts, it sets an alarm for `windowEnd - 60 s`. It does this also when it gets no message.
+2. The alarm calls `prepare` on the segment of the next window, with the location hint of the region.
+3. The lane controller calls `prepare` on the segments and on the cursors of a new lane before it writes a lane
+   map that has the lane. It does this for each lane in `[0, burstLanes)`. The creation of a subscription
+   prepares its cursors in the same way.
+4. A segment of a lane at or above `burstLanes` of the cached lane map does not make the next segment.
+
+Thus each lane that a publisher can use has its current segment and its next segment. This costs one request and
+one alarm for each lane every 10 minutes.
 
 When a segment has more than 8 GB, it seals early. The publisher then uses the name with a part suffix,
 `.../<window>.1`. At 2 MB each second for each lane, a window has 1.2 GB, so this case is rare.
@@ -312,14 +329,24 @@ A delayed message has `deliverAt = publishTime + delay`.
 - When `delay <= 60 s`, the publisher writes the message to the normal segment with its `deliverAt`. The cursor
   holds it in memory until it is due.
 - When `delay > 60 s`, the publisher writes the message to the delay slot
-  `delay/<queueId>/<region>/<lane>/<minute>`, where `minute = floor(deliverAt / 60 s)`.
+  `delay/<queueId>/<region>/<lane>/<hour>`, where `hour = floor(deliverAt / 1 h)`.
 
-A delay slot is a segment with one more rule: it seals at the start of its minute. Every message that it can get
-has `deliverAt - 60 s > publishTime`, so each append arrives before the start of the minute.
+A delay slot is a segment with these changes:
 
-The cursor of a lane reads the delay slot of minute `m` at `m - 30 s`. It keeps the index of its messages in a
-timer heap in memory, and it releases each message at its `deliverAt`. One minute of one lane at 1,000 messages
-each second is 60,000 index entries, about 3 MB. The cursor reads the slot again until the slot is sealed.
+- A group commit writes one row for each due minute of the group: `delayed (due_minute, entry_id, body)`. Thus the
+  cursor reads one minute with one indexed query.
+- It refuses a message when `deliverAt - 60 s` is before its own clock. The publisher then writes the message to
+  the normal segment. Thus each message of minute `m` commits before `m` starts.
+- It seals at the end of its hour.
+
+A slot is for one hour, not for one minute, because each new Durable Object costs a few hundred milliseconds. With
+delays of at most 24 hours, a lane needs 25 slots. When the slot of hour `h` starts, it calls `prepare` on the
+slot of hour `h + 25`. The lane controller prepares the first 25 slots of a new lane. Thus a delayed publish never
+waits for the creation of a slot.
+
+The cursor of a lane reads minute `m` of its delay slot at `m - 30 s`, and one more time at `m + 30 s`. It keeps
+the index of the messages in a timer heap in memory, and it releases each message at its `deliverAt`. One minute
+of one lane at 1,000 messages each second is 60,000 index entries, about 3 MB.
 
 A delayed message never makes a hole in the acknowledgements of a normal segment, because it is not in the
 normal segment. This avoids the growth of the acknowledgement ranges that a delay causes in Pulsar.
@@ -433,9 +460,28 @@ A segment is deleted when one of these is true:
 - The age of the segment is more than the retention of the queue plus 24 hours. The segment sets this alarm when
   it is created.
 
-To delete, the segment calls `deleteAll()`. One call removes the whole window, which is about 1 GB at full load.
-A cursor deletes itself when it has no lease, no retry, and no segment that is not done, and the index of
-its lane is at or above `maxLanesSince`.
+To delete, the segment calls `deleteAll()`. One call removes the whole window, which is about 1 GB at full load,
+and it is not billed for each row. A cursor deletes itself when it has no lease, no retry, and no segment that is
+not done, and the index of its lane is at or above `maxLanesSince`.
+
+**The backlog cap.** Each queue has `maxBacklogBytes` in the catalog. Each segment reports the bytes that it holds
+to the lane controller with its load report (Section 4.4). When the sum is above the cap, the lane controller
+writes `acceptPublishes = false` to the lane map, and publishers answer `backlog_full`. The cap is approximate: it
+can go over by the publishes of one cache TTL, 5 s at full load is about 2 GB. When the lane controller is down,
+the cap is not applied. A segment also refuses appends when its own database is above 8 GB (Section 4.5).
+
+**The optional offload to R2.** A queue can set `offloadAfter`, for example 1 hour. When a sealed segment is older
+than `offloadAfter` and some subscription is not done with it, the segment does these steps:
+
+1. It writes its entries to one R2 object, `<queueId>/<region>/<lane>/<window>`, with an index of the entries at
+   the end.
+2. It reads the object back and compares its length and its checksum.
+3. It deletes the `entry` rows in chunks of 1,000 rows, and keeps `segment_state` with the R2 key. The rows of
+   an offloaded segment are fewer than 10,000, because each row holds a group commit.
+4. It answers the reads of the cursors with range reads of the object.
+
+The object is written one time and never changed, so no reader can see a partial object. With the offload, the
+cap protects the R2 bucket, and the cap can be larger than the storage of the Durable Objects.
 
 ### 4.11 Regions
 
@@ -457,7 +503,7 @@ another region, and the messages in the region that is down wait until it is bac
 | Failure | Effect |
 | --- | --- |
 | One segment | Publishes go to other lanes, with one more try. The messages in the segment wait until it is back. No message is lost. |
-| One delay slot | The delayed messages of one lane and one minute are late until it is back. |
+| One delay slot | The delayed messages of one lane and one hour are late until it is back. |
 | One cursor | One subscription stops on one lane: `1 / L` of its messages. Other subscriptions and lanes continue. |
 | One broker | The second owner of its lanes leases from them after 5 s. The concurrency of the subscription is lower until the broker is back. |
 | Lane controller | The lane count does not change. Publishers can still use `2 * L` lanes. |
@@ -475,7 +521,8 @@ The budget of one lane is the lowest of these numbers. Each is below the limits 
 - 400 publish calls each second. This keeps the segment below half of its request limit, with room for the
   long polls of 10 cursors.
 - 2 MB each second of messages. With 10 subscriptions, the segment sends 20 MB each second to the cursors.
-- 100 commits each second, from the 10 ms group window.
+- At most one commit in flight. A commit takes tens of milliseconds, so a segment makes 15 to 50 commits each
+  second, far below the limit of 200.
 
 For 100,000 messages each second of 1 KB to 4 KB, sent one message in each call, the queue needs `L = 250` lanes
 (100 MB to 400 MB each second). With 10 subscriptions, it has 2,500 cursors. With `sendBatch` calls of 100
@@ -486,14 +533,14 @@ consumers:
 
 | Path | This design | One FokosDB item for each message |
 | --- | --- | --- |
-| Publish | at most 25,000 (250 lanes, 100 commits each second) | 200,000 (2 rows for each `putItem`, E7) |
+| Publish | at most 12,500 (250 lanes, 50 commits each second) | 200,000 (2 rows for each `putItem`, E7) |
 | Acknowledgement state | about 20,000 (one lease row and one `ack_log` row for each batch of 100) | at least 1,000,000 (one row for each message and subscription) |
-| Deletion | about 0 (`deleteAll()` for each window, billing to confirm) | 100,000 (1 row for each `deleteItem`, E7) |
-| Total | about 45,000 | about 1,300,000 |
+| Deletion | 0 (`deleteAll()` for each window) | 100,000 (1 row for each `deleteItem`, E7) |
+| Total | about 32,500 | about 1,300,000 |
 
 Storage in the normal case is a few windows of each lane. When all consumers stop for 7 days at 100,000 messages
-each second of 4 KB, the queue holds 242 TB. Section 6 has the question of a backlog limit or an offload of old
-segments to R2.
+each second of 4 KB, the queue holds 242 TB. The backlog cap and the optional offload to R2 (Section 4.10)
+limit this.
 
 ### 4.14 Latency budget
 
@@ -502,21 +549,24 @@ Publish, inside one region:
 | Step | Time |
 | --- | --- |
 | Worker to segment | 5 ms to 40 ms |
-| Group window | at most 10 ms |
-| Commit and `sync()` | `TODO: measure` in production, about 5 ms to 20 ms |
-| Total | about 20 ms to 70 ms, plus the time from the publisher to its colo |
+| Wait for the commit in flight | 0 to one commit, tens of milliseconds |
+| Commit and `sync()` | tens of milliseconds |
+| Total | about 30 ms to 150 ms, plus the time from the publisher to its colo |
 
 Push delivery, from the commit to the invocation of the consumer:
 
 | Step | Time |
 | --- | --- |
 | Segment answers the long poll of the cursor | under 5 ms |
-| Broker lease: group window and commit of the lease row | 25 ms to 40 ms |
+| Broker lease: wait for the commit in flight, and the commit of the lease row | 20 ms to 120 ms |
 | Broker batch window (`max_batch_timeout`) | the setting of the subscription, for example 50 ms |
 | Broker to consumer Worker | under 10 ms |
-| Total | about 100 ms to 250 ms after the publish answers |
+| Total | about 100 ms to 200 ms after the publish answers |
 
-The design meets 500 ms when `max_batch_timeout` is below 200 ms. A delayed message has an error below 50 ms on
+The design meets 500 ms from the publish when `max_batch_timeout` is below 150 ms. A subscription can set
+`durableLeases = false`. Then the cursor answers a lease before the lease row is durable (`allowUnconfirmed`),
+and this removes the lease commit from the path. When the cursor restarts before the row is durable, it can
+deliver the messages again before the deadline. That is a duplicate, never a lost message. A delayed message has an error below 50 ms on
 its `deliverAt`.
 
 ### 4.15 Invariants
@@ -524,7 +574,7 @@ its `deliverAt`.
 1. A segment answers a publish only after the entry of the message is durable.
 2. A segment that answered `sealed` never accepts an append again. It writes `sealed = 1` before it answers.
 3. A cursor moves past a window only after the segment is sealed and the cursor read each entry.
-4. A cursor gives a lease to a broker only after the lease row is durable.
+4. A cursor gives a lease to a broker only after the lease row is durable, when `durableLeases` is true.
 5. Two brokers never hold a lease of the same message at the same time.
 6. A segment is deleted only when each subscription is done with it, or after its retention.
 7. The running consumer invocations of a subscription are at most `max_concurrency`, apart from the stale window
@@ -535,14 +585,28 @@ its `deliverAt`.
 
 ### 5.1 Messages as FokosDB items
 
-Each message is an item: the hash key is the queue and a lane, and the sort key is a sequence number. Rejected:
+Each message, or each group of messages, is an item. A client sends each write directly to the leaf partition
+through the cached topology, so the throughput grows with the count of leaf partitions. With a split by
+throughput, FokosDB can spread the publish load. The key of the item then has two choices, and each choice has a
+problem:
 
-- A hash key is in one partition until it is promoted. After promotion, each new write goes to the last range
-  partition, because the sort key increases (E8). Thus one lane gets the throughput of one Durable Object, the
-  same as a segment, with a split and a migration on the write path.
-- A split copies the items, and the writes of the source get `partition_migrating` during the import (E8). A
-  segment never splits.
-- Each put writes 2 rows and each delete writes 1 row (E7). Section 4.13 shows about 30 times more rows written.
+- **One hash key for each lane and window, with an increasing sort key.** The cursor reads the window in order
+  with `queryItems`. But each new write goes to the last range partition of the hash key, for each split
+  condition (E8). Thus one lane gets the throughput of one Durable Object, the same as a segment.
+- **A new hash key for each group of messages.** The writes spread over all leaf partitions. But the messages of
+  a lane are no longer together. A cursor must find them with a scan of all partitions, or with an index, and an
+  index is the first choice again.
+
+A segment has both properties: all messages of a lane and a window are in one Durable Object, and the lane count
+spreads the load. These problems stay also with a split by throughput:
+
+- A split copies the items when the partition is hot, and the writes of the source get `partition_migrating`
+  during the import (E8). A segment never splits: a new window starts in a new Durable Object, and nothing is
+  copied.
+- No merge exists. A queue moves its data through time, so a tree that splits for a peak keeps its leaves after
+  the data is gone. The segment count follows the load of each window.
+- The TTL sweep deletes each message as a row written. `deleteAll()` deletes a window with no cost for each row.
+- Each put writes 2 rows and each delete writes 1 row (E7). Section 4.13 shows about 40 times more rows written.
 - A visibility timeout or a retry time in the sort key makes each lease a move of the item, and a move between
   partitions is a two-phase transaction.
 
@@ -576,15 +640,10 @@ all push delivery. The static loop count needs no counter.
 
 ## 6. Open questions
 
-1. What are the commit latency and the byte throughput of one segment in production? The lane budget of
-   Section 4.13 depends on them.
+1. What is the byte throughput of one segment in production? The lane budget of Section 4.13 depends on it.
 2. Does an RPC call from a Durable Object to a Worker or another Durable Object count toward the 6 connections?
    Local workerd ran 24 calls at the same time without a queue (E5). `P` depends on the answer.
-3. Is `deleteAll()` billed as rows written for each row?
-4. How long does the creation of a new Durable Object with a location hint take? The pre-creation of the next
-   window depends on it.
-5. Must a queue have a backlog limit, or must old segments move to R2 when consumers stop for days?
-6. Does retention count from the publish time or from `deliverAt` for a delayed message? This RFC uses
+3. Does retention count from the publish time or from `deliverAt` for a delayed message? This RFC uses
    `deliverAt`.
 
 ## 7. References
