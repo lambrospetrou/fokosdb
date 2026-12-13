@@ -331,6 +331,30 @@ describe("http-api example worker", () => {
 		expect(body.reason).toEqual({ code: "condition_failed", hashKey: "img" });
 	});
 
+	it("updateItem creates an item, increments it with all_new, and reports a failed condition as 409", async () => {
+		const table = `t-${crypto.randomUUID()}`;
+		const n = { ref: "data", path: "$.n" };
+		const created = await rpc(table, "updateItem", { hashKey: "c", update: [{ action: "set", target: n, value: { val: 1 } }] });
+		expect(created.status).toBe(200);
+		expect(await created.json()).toMatchObject({ version: 1 });
+
+		const inc = [{ action: "set", target: n, value: { fn: "+", args: [n, { val: 1 }] } }];
+		const next = await rpc(table, "updateItem", { hashKey: "c", update: inc, returnValues: "all_new" });
+		expect(next.status).toBe(200);
+		expect(await next.json()).toMatchObject({
+			version: 2,
+			item: { hashKey: "c", kind: "json", data: JSON.stringify({ n: 2 }), dataEncoding: "json", version: 2 },
+		});
+
+		const failed = await rpc(table, "updateItem", {
+			hashKey: "c",
+			update: inc,
+			condition: { op: "eq", args: [{ ref: "version" }, { val: 1 }] },
+		});
+		expect(failed.status).toBe(409);
+		expect(await failed.json()).toMatchObject({ error: "FokosConditionCheckError", code: "condition_failed" });
+	});
+
 	it("reports a cancelled transaction as 409, with the result of each operation", async () => {
 		const table = `t-${crypto.randomUUID()}`;
 		const res = await rpc(table, "transactWriteItems", {

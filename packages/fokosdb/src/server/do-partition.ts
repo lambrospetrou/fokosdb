@@ -1547,6 +1547,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			query: (req) => this.queryItemsLocal(req),
 			put: (req, call) => this.putItemLocal(req, call),
 			delete: (req) => this.deleteItemLocal(req),
+			update: (req, call) => this.updateItemLocal(req, call),
 			batchWrite: (req, call) => this.batchWriteLocal(req, call),
 			sizeRefusal: (op) => this.sizeRefusal(op, this.fokos.policy()),
 			requestSplitEvaluation: () => this.fokos.requestSplitEvaluation(),

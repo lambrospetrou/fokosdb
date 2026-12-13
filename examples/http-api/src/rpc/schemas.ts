@@ -63,6 +63,7 @@ const ProjectionEntrySchema: v.GenericSchema<ProjectionExpression> = v.strictObj
 
 const ReturnValuesOnConditionCheckFailureSchema = v.optional(v.picklist(["none", "all_old"]));
 const ReturnValuesSchema = v.optional(v.picklist(["none", "all_old"]));
+const UpdateReturnValuesSchema = v.optional(v.picklist(["none", "all_old", "all_new"]));
 
 export const PutItemBodySchema = v.strictObject({
 	hashKey: v.string(),
@@ -109,6 +110,17 @@ const UpdateActionSchema: v.GenericSchema<UpdateAction> = v.variant("action", [
 ]);
 
 const UpdateExpressionSchema: v.GenericSchema<UpdateExpression> = v.array(UpdateActionSchema);
+
+export const UpdateItemBodySchema = v.strictObject({
+	hashKey: v.string(),
+	sortKey: v.optional(v.string()),
+	update: UpdateExpressionSchema,
+	ttlAt: v.optional(v.number()),
+	condition: v.optional(ConditionExpressionSchema),
+	returnValuesOnConditionCheckFailure: ReturnValuesOnConditionCheckFailureSchema,
+	returnValues: UpdateReturnValuesSchema,
+	partitionOptions: PartitionOptionsSchema,
+});
 
 // Mirrors the `TransactWriteItem` union. `strictObject` turns a field belonging to another variant —
 // data on a delete — into a 400 that names it, instead of silently stripping it.

@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type { FokosDB } from "../src/client/db.js";
 import { FokosConditionCheckError, isFokosDBError, type FokosDBError } from "../src/shared/errors-operations.js";
+import type { FokosLocalItemsAPI } from "../src/shared/custom-operation-types.js";
 import type { ReadItem, UpdateExpression, UpdateItemOptions } from "../src/shared/types.js";
 import { fokosErrorWith } from "./errors-matchers.js";
 import { makeDB } from "./transactions/tx-helpers.js";
@@ -159,4 +160,15 @@ describe("updateItem", () => {
 		void none.hashKey;
 	}
 	void _types;
+
+	// The local API of a custom operation has the same overloads, and its results have no meta.
+	function _localTypes(local: FokosLocalItemsAPI) {
+		const next = local.updateItem<{ n: number }>({ hashKey: "a", update: inc, returnValues: "all_new" });
+		expectTypeOf(next.item).toEqualTypeOf<ReadItem<{ n: number }>>();
+		const old = local.updateItem({ hashKey: "a", update: inc, returnValues: "all_old" });
+		expectTypeOf(old.item).toEqualTypeOf<ReadItem | undefined>();
+		// @ts-expect-error a local result has no meta
+		void old.meta;
+	}
+	void _localTypes;
 });
