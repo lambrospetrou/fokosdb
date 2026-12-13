@@ -17,9 +17,9 @@ import type {
 	UpdateItemResult,
 } from "fokosdb/client";
 
-// The HTTP write surface only accepts string `data` (PutItemBodySchema), so over HTTP items are always
-// text; but a json/bytes row created via the programmatic API can still be read back here, so all three
-// kinds are serialized. json values are re-stringified with a distinct `dataEncoding` discriminant.
+// A put over HTTP accepts only string `data` (PutItemBodySchema), so it writes text items. An update over
+// HTTP writes json items, and a bytes row created via the programmatic API can still be read back here, so
+// all three kinds are serialized. json values are re-stringified with a distinct `dataEncoding` discriminant.
 function encodeData(data: string | Uint8Array | JsonValue): { data: string; dataEncoding: "utf8" | "base64" | "json" } {
 	if (data instanceof Uint8Array) {
 		return { data: Buffer.from(data).toString("base64"), dataEncoding: "base64" };

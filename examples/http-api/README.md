@@ -58,13 +58,13 @@ the sharding demo uses. `src/demo2/` holds them.
 
 ## HTTP surface
 
-| Method   | Path                             | Purpose                                                                                                  |
-| -------- | -------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/api/hello/:name`               | Health check behind the auth middleware                                                                  |
-| `POST`   | `/api/rpc/:tableName/:rpcAction` | `putItem`, `getItem`, `deleteItem`, `updateItem`, `queryItems`, `transactWriteItems`, `transactGetItems` |
-| `DELETE` | `/api/databases/:tableName`      | Destroy every partition of a table                                                                       |
-| `GET`    | `/api/demo2/:demo/topology`      | The partition tree of one sharding demo (`demo1` or `demo2`)                                             |
-| `POST`   | `/api/demo2/:demo/:action`       | One control-panel action of one sharding demo                                                            |
+| Method   | Path                             | Purpose                                                                                                                                      |
+| -------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/api/hello/:name`               | Health check behind the auth middleware                                                                                                      |
+| `POST`   | `/api/rpc/:tableName/:rpcAction` | `putItem`, `getItem`, `deleteItem`, `updateItem`, `queryItems`, `batchGetItems`, `batchWriteItems`, `transactWriteItems`, `transactGetItems` |
+| `DELETE` | `/api/databases/:tableName`      | Destroy every partition of a table                                                                                                           |
+| `GET`    | `/api/demo2/:demo/topology`      | The partition tree of one sharding demo (`demo1` or `demo2`)                                                                                 |
+| `POST`   | `/api/demo2/:demo/:action`       | One control-panel action of one sharding demo                                                                                                |
 
 `public/demo/` and `public/demo2/` are the two demo UIs. Wrangler serves them as static assets at
 `/demo/` and `/demo2/`.

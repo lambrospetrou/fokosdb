@@ -54,7 +54,10 @@ export const TRANSACTION_CANCELLED_CODES = defineCodes("FokosTransactionCancelle
 	transaction_cancelled: "zd7rzd",
 });
 
-/** `putItem` and `deleteItem` raise it when their condition fails. */
+/**
+ * `putItem`, `deleteItem`, and `updateItem` raise it when their condition fails, in the client and in the
+ * local API of a custom operation.
+ */
 export class FokosConditionCheckError<C extends string = string> extends FokosError<"FokosConditionCheckError", C> {
 	static readonly tag = "FokosConditionCheckError";
 	/**
