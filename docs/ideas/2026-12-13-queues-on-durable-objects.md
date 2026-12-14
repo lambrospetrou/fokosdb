@@ -19,19 +19,20 @@
   - [4.1 High-level overview](#41-high-level-overview)
   - [4.2 What we take from Pub/Sub and Pulsar](#42-what-we-take-from-pubsub-and-pulsar)
   - [4.3 The catalog in FokosDB](#43-the-catalog-in-fokosdb)
-  - [4.4 Lanes, windows, and the lane map](#44-lanes-windows-and-the-lane-map)
+  - [4.4 Lanes and windows](#44-lanes-and-windows)
   - [4.5 Segments: the publish path](#45-segments-the-publish-path)
   - [4.6 Delayed messages](#46-delayed-messages)
-  - [4.7 Cursors: reads, leases, acknowledgements, and retries](#47-cursors-reads-leases-acknowledgements-and-retries)
-  - [4.8 Brokers: push delivery](#48-brokers-push-delivery)
-  - [4.9 The concurrency limit of a push consumer](#49-the-concurrency-limit-of-a-push-consumer)
-  - [4.10 Pull delivery](#410-pull-delivery)
-  - [4.11 Retention, deletion, and the backlog cap](#411-retention-deletion-and-the-backlog-cap)
-  - [4.12 Regions and jurisdictions](#412-regions-and-jurisdictions)
-  - [4.13 Failures and their effect](#413-failures-and-their-effect)
-  - [4.14 Capacity and cost](#414-capacity-and-cost)
-  - [4.15 Latency budget](#415-latency-budget)
-  - [4.16 Invariants](#416-invariants)
+  - [4.7 Delivery state in the segment](#47-delivery-state-in-the-segment)
+  - [4.8 Pointers](#48-pointers)
+  - [4.9 Brokers: push delivery](#49-brokers-push-delivery)
+  - [4.10 The concurrency limit of a push consumer](#410-the-concurrency-limit-of-a-push-consumer)
+  - [4.11 Pull delivery](#411-pull-delivery)
+  - [4.12 Retention, deletion, and the backlog cap](#412-retention-deletion-and-the-backlog-cap)
+  - [4.13 Regions and jurisdictions](#413-regions-and-jurisdictions)
+  - [4.14 Failures and their effect](#414-failures-and-their-effect)
+  - [4.15 Capacity and cost](#415-capacity-and-cost)
+  - [4.16 Latency budget](#416-latency-budget)
+  - [4.17 Invariants](#417-invariants)
 - [5. Alternative options](#5-alternative-options)
 - [6. Open questions](#6-open-questions)
 - [7. References](#7-references)
@@ -79,7 +80,7 @@ These facts come from the code on `main` (commit `f165bdd`) and from the experim
 - After a split, a client sends each request directly to the leaf partition, through the cached topology. Thus
   the throughput of a table grows with the count of leaf partitions.
 - Today a partition splits only by size. The split decision is a hook (`evaluateSplit`), so a split by throughput
-  is possible. No merge exists.
+  is possible. No merge exists. `rootTreesN` never changes after the table has data.
 - All items of a hash key are in one partition until the hash key is promoted to a range tree. The range tree
   splits by `(hashKey, sortKey)`. When the sort keys increase, each new write goes to the last range partition,
   for each split condition (E8).
@@ -90,8 +91,7 @@ These facts come from the code on `main` (commit `f165bdd`) and from the experim
   written.
 - Each request to a partition is its own storage transaction. A partition has no group commit across requests
   and no long-poll read of new items.
-- A consistent `getItem` reads the item from its partition. `FokosDBTopologyCache` serves only topologies, with
-  `max-age=10` (`server/topology-entrypoint.ts`).
+- `FokosDBTopologyCache` serves only topologies, with `max-age=10` (`server/topology-entrypoint.ts`).
 - Push targets send the latest image of each changed item to a Worker or a Durable Object.
 
 ### 1.4 Glossary
@@ -99,56 +99,62 @@ These facts come from the code on `main` (commit `f165bdd`) and from the experim
 | Term | Meaning |
 | --- | --- |
 | Queue | The object that publishers send messages to. |
-| Subscription | The delivery state of one consumer of a queue. A queue has at most 10 subscriptions. Each subscription gets each message. |
+| Subscription | The delivery state of one consumer of a queue. A queue has 1 to 10 subscriptions. Each subscription gets each message published after its creation. |
+| Default subscription | The subscription that the creation of a queue makes. A consumer that is attached later uses it. |
 | Consumer | The code that receives the messages of one subscription: a Worker (push) or an HTTP client (pull). |
 | Region | A location hint group, for example `weur`. A queue has one or more publish regions. |
-| Lane | One of the parallel append lines of a queue in one region. The lane map gives the count of lanes. |
-| Window | An interval of time with a length `T` from the lane map. Each lane has one segment for each window. |
-| Segment | A Durable Object that holds the messages of one lane in one window. It is append-only. |
+| Lane | One of the parallel append lines of a queue in one region. |
+| Window | One hour of time, `floor(now / 1 h)`. Each lane has segments for each window. |
+| Segment | A Durable Object that holds the messages of one lane in one window, and the delivery state of each subscription for those messages. |
+| Part | One segment of a lane and a window. A window has part 0, and more parts when a part is full. |
 | Entry | One row of a segment. It holds the messages of one group commit, and an index of them. |
-| Delay slot | A segment that holds the delayed messages of one lane that are due in one fixed interval of 10 minutes. |
-| Cursor | A Durable Object that holds the delivery state of one subscription on one lane. |
-| Broker | A Durable Object that gives the messages of one subscription to a consumer. |
+| Delay slot | A segment that holds the delayed messages of one lane that are due in one window. |
+| Pointer | A Durable Object for one subscription and one lane. It holds the list of segments that have messages that the subscription did not finish. |
+| Broker | A Durable Object that leases messages from segments and gives them to a consumer. |
 | Lease | The right of one delivery to hold a message until a deadline. |
-| Lane controller | A Durable Object for each queue and region that sets the lane map. It is not on the message path. |
-| Catalog | The FokosDB table that holds the queues, the subscriptions, and the lane maps. |
+| Lane controller | A Durable Object for each queue and region that sets the lane count. It is not on the message path. |
+| Catalog | The FokosDB table that holds the queues and the subscriptions. |
 
 ## 2. Goals and requirements
 
 1. One queue takes 50,000 to 100,000 messages each second. The average message is 1 KB to 4 KB. A message is
    at most 500 KB.
-2. A publish answers in less than 300 ms, after the message is durable.
+2. A publish answers in less than 300 ms, after the message is durable. The first publish to a lane in a window
+   that had no message can take a few hundred milliseconds more, because it creates a Durable Object.
 3. A push consumer gets a message less than 1 s after its publish, and less than 500 ms when possible.
 4. A visibility timeout is at most 15 minutes.
 5. A publisher can delay a message by at most 24 hours. A queue can delay all its messages.
-6. A queue keeps an unacknowledged message for its retention period, at most 7 days and at least 60 s. A queue
-   with no subscription keeps its messages until the retention ends. No replay of acknowledged messages.
-7. A queue has at most 10 subscriptions. Each subscription has its own acknowledgements, visibility timeouts,
+6. A queue keeps an unacknowledged message for its retention period, at most 7 days and at least 60 s. No replay
+   of acknowledged messages.
+7. Each subscription gets each message published after its creation. The creation of a queue makes the default
+   subscription. Thus a queue with no consumer keeps its messages until a consumer is attached or the retention
+   ends.
+8. A queue has at most 10 subscriptions. Each subscription has its own acknowledgements, visibility timeouts,
    retries, and dead-letter queue.
-8. A subscription delivers to a push consumer (a Worker) or to pull consumers (HTTP). A pull consumer in any
+9. A subscription delivers to a push consumer (a Worker) or to pull consumers (HTTP). A pull consumer in any
    region gets the messages of all publish regions.
-9. A push subscription starts no new consumer invocation above its `max_concurrency`. After a decrease, the
-   invocations that run can finish. After a change, the old value can apply for some seconds. Delivery can be
-   below the limit for some seconds while it adapts.
-10. When the catalog is unavailable, push delivery continues with the last known `max_concurrency`.
-    Availability comes before a strict limit in this case.
-11. Delivery is at least once. There is no order between messages. There is no publish deduplication.
-12. Publishers are global.
-13. No single Durable Object is on the path of each message of a queue. The failure of one Durable Object stops
-    at most one lane of one queue, or one subscription of one lane.
-14. The priority is durability, then reliability, then availability, then performance.
+10. A push subscription starts no new consumer invocation above its `max_concurrency`. After a decrease, the
+    invocations that run can finish. After a change, the old value can apply for some seconds. Delivery can be
+    below the limit for some seconds while it adapts.
+11. When the catalog is unavailable, push delivery continues with the last known `max_concurrency`.
+12. A lease of a push delivery that expires with no result from the consumer does not count toward `max_retries`.
+13. Delivery is at least once. There is no order between messages. There is no publish deduplication.
+14. Publishers are global.
+15. No single Durable Object is on the path of each message of a queue. The failure of one Durable Object stops at
+    most one lane of one queue.
+16. The priority is durability, then reliability, then availability, then performance.
 
 ## 3. Milestones
 
-1. **Catalog and lanes in one region.** The FokosDB catalog, the lane map, segments, and the publish path.
-   Exit: 100,000 messages each second into one queue, measured in production, with the publish latency.
-2. **Cursors and pull delivery.** Cursors, leases, acknowledgements, retries, and the pull API.
+1. **Catalog and lanes in one region.** The FokosDB catalog, the lane controller, segments, and the publish path.
+   Exit: 100,000 messages each second into one queue, measured in production, with the publish latency, and the
+   call budget of one segment of Section 4.15.
+2. **Delivery state, pointers, and pull delivery.** Leases, acknowledgements, retries, pointers, and the pull API.
    Exit: 10 subscriptions at 100,000 messages each second with no lost message under Durable Object resets.
 3. **Brokers and push delivery.** Brokers, the push loop, and `max_concurrency`.
-4. **Delayed messages, retention, and deletion.** Delay slots, deletion, and the backlog cap. The offload to R2
-   is optional and can come later.
-5. **Lane controller.** The lane count and the window length from the load.
-6. **Many regions.** Regional lanes.
+4. **Delayed messages, retention, and deletion.** Delay slots, deletion, and the backlog cap.
+5. **Many regions.** Regional lanes.
+6. **Optional: offload to R2.** Sealed segments that wait for a slow consumer move their entries to R2.
 
 ## 4. Proposed solution
 
@@ -158,55 +164,55 @@ These facts come from the code on `main` (commit `f165bdd`) and from the experim
 flowchart LR
     P(Publisher Worker) -->|publish| S1[(Segment lane 0, window w)]
     P -->|publish, another lane on failure| S2[(Segment lane 1, window w)]
-    P -->|delay > 60 s| D[(Delay slot lane 1, slot v)]
-    S1 -->|long poll, index| C1[Cursor sub A, lane 0]
-    S2 --> C2[Cursor sub A, lane 1]
-    D --> C2
-    S1 --> C3[Cursor sub B, lane 0]
-    C1 -->|ready, lease with bodies| B1[Broker sub A]
-    C2 -->|ready, lease with bodies| B1
+    P -->|delay > 60 s| D[(Delay slot lane 1, window v)]
+    S1 -->|announce| PA[Pointer sub A, lane 0]
+    S2 -->|announce| PB[Pointer sub A, lane 1]
+    D -->|announce| PB
+    PA -->|ready| B1[Broker sub A]
+    PB -->|ready| B1
+    B1 -->|lease, ack| S1
+    B1 -->|lease, ack| S2
     B1 -->|invoke, at most max_concurrency| W(Consumer Worker)
-    B1 -->|ack, retry| C1
     PC(Pull consumer) -->|pull| B2[Pull broker sub B]
-    B2 -->|lease| C3
-    PC -->|ack by signed receipt| C3
-    CAT[(FokosDB catalog)] -.->|config, lane map| P
+    B2 -->|lease| S1
+    PC -->|ack by signed receipt| S1
+    CAT[(FokosDB catalog)] -.->|config| P
+    CAT -.-> S1
     CAT -.-> B1
-    LC(Lane controller) -.->|lane map| CAT
+    LC(Lane controller) -.->|lane count| P
 ```
 
-The design has three layers:
+The design has three parts:
 
-1. **The write layer.** A queue spreads its messages over `L` lanes in each region. A lane is a chain of
-   segments, one for each window. A segment is an append-only Durable Object. Messages have no key and no order,
-   so a publisher can write a message to any lane. When a segment fails or is overloaded, the publisher sends the
-   message to another lane.
-2. **The delivery state layer.** Each subscription has one cursor for each lane. The cursor reads the index of
-   the segments of its lane, and keeps the acknowledgements, the leases, and the retries of that lane. All the
-   cursors of a subscription are independent.
-3. **The delivery layer.** Brokers lease batches from cursors and give them to consumers. A push broker invokes
-   the consumer Worker. A pull broker answers HTTP pull requests. A broker can lease from each cursor of its
-   subscription, in each region.
+1. **Segments.** A queue spreads its messages over `L` lanes in each region. Each lane has one segment for each
+   hour. A segment is an append-only Durable Object. It also holds the delivery state of each subscription for its
+   own messages: the acknowledgements, the leases, and the retries. Thus a lease is one local transaction, and a
+   segment decides its own deletion. Messages have no key and no order, so a publisher can write a message to any
+   lane.
+2. **Pointers.** A pointer holds, for one subscription and one lane, the list of segments that have messages that
+   the subscription did not finish. A segment announces itself to the pointers when it gets its first message.
+3. **Brokers.** A broker leases batches directly from segments and gives them to a consumer. A push broker
+   invokes the consumer Worker. A pull broker answers HTTP pull calls. Pointers tell brokers where the due
+   messages are.
 
-FokosDB holds the catalog. No Durable Object of the catalog is on the path of a message. The addresses of
-segments, delay slots, cursors, and brokers are computed from their names and the lane map.
+FokosDB holds the catalog. No Durable Object of the catalog is on the path of a message. The names of segments,
+delay slots, pointers, and brokers are computed. The window length is fixed, so no caller needs a lane map to
+compute a name.
 
 ### 4.2 What we take from Pub/Sub and Pulsar
 
 | Idea | Source | Use in this design |
 | --- | --- | --- |
-| Ledgers that roll over, written once and deleted as a whole | Pulsar (BookKeeper ledgers) | Segments for each window. Deletion is one `deleteAll()`, not one delete for each message. |
+| Ledgers that roll over, written once and deleted as a whole | Pulsar (BookKeeper ledgers) | A segment for each lane and hour. Deletion is one `deleteAll()`, not one delete for each message. |
 | Batch entries: one storage entry holds many messages | Pulsar | One row for each group commit (Appendix A, E1: 100 times fewer rows written for 1 KB messages). |
-| A subscription is a cursor over shared storage, not a copy of the messages | Pulsar | Each message is stored one time. 10 subscriptions read the same segment. |
-| Individual acknowledgements as ranges | Pulsar (managed cursor) | A bitmap for each window in the cursor. |
-| A delayed delivery index in time buckets | Pulsar (bucket-based delayed delivery) | Delay slots for each window, read as a log, with a timer in memory for the due messages. |
-| Tailing reads from memory | Pulsar (managed ledger cache) | A long poll on the segment answers after the commit. |
-| No partitions visible to the user, and automatic scaling | Pub/Sub | The lane controller sets the lane count and the window length. |
-| Publish in the nearest region | Pub/Sub (publishing forwarders) | Regional lanes (Section 4.12). |
-| Leases with an ack deadline that the consumer can extend | Pub/Sub | Leases in the cursor, extended by the lease ID. |
+| Each message is stored one time, and each subscription keeps its own acknowledgements | Pulsar (managed cursor) | 10 subscriptions share the entries of a segment. Each has its own bitmap in the segment. |
+| A delayed delivery index in time buckets | Pulsar (bucket-based delayed delivery) | Delay slots for each hour, with due buckets of 10 s. |
+| No partitions visible to the user, and automatic scaling | Pub/Sub | The lane controller sets the lane count from the load. |
+| Publish in the nearest region | Pub/Sub (publishing forwarders) | Regional lanes (Section 4.13). |
+| Leases with an ack deadline that the consumer can extend | Pub/Sub | Leases in the segment, extended by the lease ID. |
 | One delivery pool for a subscription across all regions | Pub/Sub | One broker pool for each subscription. |
 | Push flow control that adapts to the consumer | Pub/Sub | Brokers reduce the batch rate when the consumer fails or is slow. |
-| Retry policy with backoff, and a dead-letter topic | Pub/Sub | A retry schedule in the cursor, and a dead-letter queue. |
+| Retry policy with backoff, and a dead-letter topic | Pub/Sub | A retry schedule in the segment, and a dead-letter queue. |
 
 ### 4.3 The catalog in FokosDB
 
@@ -215,443 +221,444 @@ catalog must scale without a central Durable Object. FokosDB gives that, with st
 
 | Hash key | Sort key | Data |
 | --- | --- | --- |
-| `q#<queueId>` | `config` | State (`active` or `deleted`), retention, delivery delay, regions, jurisdiction, backlog cap, config version. |
-| `q#<queueId>` | `lanes#<region>` | The lane map of a region (Section 4.4). |
-| `q#<queueId>` | `sub#<subId>` | The subscription: state, type, consumer, `max_batch_size`, `max_batch_timeout`, `max_concurrency`, `loopsPerBroker`, delivery region, visibility timeout, retry policy, dead-letter queue, creation time, purge time. |
+| `q#<queueId>` | `config` | State (`active` or `deleted`), retention, delivery delay, regions, jurisdiction, `minLanes`, backlog cap, config version. |
+| `q#<queueId>` | `sub#<subId>` | The subscription: state, `startMs`, type, consumer, `max_batch_size`, `max_batch_timeout`, `max_concurrency`, `loopsPerBroker`, delivery region, visibility timeout, retry policy, dead-letter queue, purge time. |
 | `acct#<accountId>` | `q#<queueName>` | The queue ID. |
 
 Rules:
 
 - Each sort key is fixed. No operation changes a sort key, so no item moves to another partition.
-- An operation that changes more than one item uses `transactWriteItems`, for example the creation of a
-  subscription and a new config version.
-- A `q#` hash key has fewer than 30 items. An `acct#` hash key has one item for each queue of the account. When an
+- The creation of a queue writes `config` and the default subscription in one `transactWriteItems`. The creation
+  of each other subscription writes the subscription and a new config version in one `transactWriteItems`.
+- `startMs` is the commit time of the creation of the subscription. A subscription owns each window that ends
+  after `startMs - 30 s` (Section 4.12).
+- A `q#` hash key has fewer than 15 items. An `acct#` hash key has one item for each queue of the account. When an
   account has many queues, FokosDB promotes that hash key to a range tree. This has no effect on the message path.
-- The catalog has few writes. Set `rootTreesN` for the read load of the cache misses, for example 256.
 - A configuration with a cycle of dead-letter queues, or with a dead-letter queue in another jurisdiction, is
   refused when it is written.
+- `rootTreesN` is 1,024, sized for the consistent reads of the brokers (Section 4.10): 2 million brokers with work
+  send about 33,000 reads each second, about 33 for each partition.
 
 **Reads.** A new cached Worker entrypoint, `QueueCatalogCache`, serves the catalog items with the pattern of
-`FokosDBTopologyCache`: Workers Cache with `max-age=5` and stale-while-revalidate of 600 s. Thus the normal
-staleness is at most two TTLs, 10 s. Two callers do not use the cache:
+`FokosDBTopologyCache`: Workers Cache with `max-age=5` and stale-while-revalidate of 600 s. The normal staleness is
+at most two TTLs, 10 s. These reads are consistent `getItem` or `queryItems` calls, not cache reads:
 
-- A broker reads its subscription with a consistent `getItem` every 5 s (Section 4.9).
-- The deletion of a segment reads the subscriptions with a consistent `queryItems` (Section 4.11).
+- A segment reads the subscriptions of its queue at its first append, when a publish carries a config version that
+  is newer than its own, at its seal, and before its deletion.
+- A broker reads its subscription every 60 s, and when the push target tells it of a change.
 
-**Fallbacks.** Each segment, cursor, and broker stores the last config and the last lane map that it read, in its
-own storage. Each region has a lane map mirror, `map/<queueId>/<region>`, a Durable Object that the lane controller
-writes after each change of the catalog. A publisher with no lane map in memory or in the cache, and with no answer
-from the catalog, reads the mirror. Thus a cold caller needs the catalog or the mirror, not both.
+Each segment, pointer, and broker stores the last config that it read, in its own storage.
 
-**Changes.** A push target on the catalog sends each change to a Worker. The Worker tells the brokers, the lane
-controllers, and the mirrors of the queue to read the change at once. When this push fails, the reads above apply
-the change within their TTL.
+**Changes.** A push target on the catalog sends each change to a Worker. The Worker tells the brokers and the
+lane controllers of the queue to read the change at once. When this push fails, the cache applies the change within
+10 s, and the consistent read of a broker within 60 s.
 
-### 4.4 Lanes, windows, and the lane map
+### 4.4 Lanes and windows
 
-A lane map has these fields for each region:
+A window is one hour: `window = floor(now / 1 h)`. The length is fixed, so a publisher computes a segment name from
+its clock alone. A segment answers each call with its clock, and the publisher keeps the offset in memory.
 
-- `epoch`: increases with each change.
-- `lanes`: the count of lanes that a publisher uses, `L`. At least 1.
-- `burstLanes`: the count of lanes that a publisher can use when a lane answers `overloaded`. It is `2 * L`.
-- `windows`: a list of `{ fromMs, T }`. Each item starts a window epoch, with windows of length `T` from `fromMs`.
-  `T` is 10 minutes, 1 hour, or 24 hours.
-
-The name of a window is `<fromMs>.<index>`, where `index = floor((now - fromMs) / T)` in the newest window epoch with
-`fromMs <= now`. Thus a publisher computes the segment name from its clock and the lane map. A segment answers each
-call with its clock, and the publisher keeps the offset in memory. Thus a publisher with a wrong clock corrects it
-after one call.
+**The lane count.** The lane controller of a queue and region, `lc/<queueId>/<region>`, holds `lanes`, the count of
+lanes that a publisher uses. It stores the value in its own storage, and serves it through `QueueCatalogCache` with
+the same TTLs. It is not in FokosDB. A publisher that cannot get the value uses `minLanes` from the queue config.
 
 A publisher picks a lane as follows:
 
 1. It picks two random lanes in `[0, lanes)`, and it uses the lane with the lower recent latency in the memory of
    its isolate.
 2. When the segment answers `overloaded` or the call fails, it sends the message to a random lane in
-   `[0, burstLanes)` that it did not try.
+   `[0, 2 * lanes)` that it did not try.
 3. It stops after 3 tries and returns the error.
 
-A try after a timeout can make a duplicate, because the first segment can commit the message. Delivery is at least
-once (Requirement 11). A publisher does not use a lane map older than 15 minutes. It reads the mirror instead.
+Any lane accepts any message, also a lane at or above `2 * lanes`. A stale lane count only changes the spread of
+the load. A try after a timeout can make a duplicate, because the first segment can commit the message. Delivery is
+at least once (Requirement 13).
 
-**The lane controller.** It gets a load report from each segment that has traffic, every 5 s: the publish calls,
-the messages, the bytes, the commit latency, and the bytes that the segment holds. It does these actions:
+**The lane controller.** Each segment with traffic sends it a load report every 5 s: the calls, the messages, the
+bytes, the commit latency, and the bytes that the segment holds. The controller increases `lanes` at once when a
+segment is above its budget (Section 4.15), and decreases it after 30 minutes of low load. When the controller is
+down, the lane count does not change, and publishers can still use `2 * lanes` lanes.
 
-- It increases `lanes` at once when a lane is above its budget (Section 4.14). It decreases `lanes` after 30
-  minutes of low load.
-- It sets `T` from the bytes each second of a lane: `T = 10 min` above 100 KB/s, `T = 1 h` above 2 KB/s, and
-  `T = 24 h` below. Thus an idle queue has one segment for each lane each day. A change of `T` starts a new window
-  epoch 2 minutes later, so that the segments of the new epoch can be prepared first.
-- It writes the lane map to the catalog and to the mirror.
-
-When the lane controller is down, the lane map does not change. Publishers can still use `2 * L` lanes.
+**Parts.** A segment is `seg/<queueId>/<region>/<lane>/<window>/<part>`. When part `p` holds 4 GB, it seals itself,
+writes `next_part = p + 1`, prepares part `p + 1`, and answers each later append with `sealed(nextPart)`. The
+publisher keeps the part of each lane in memory. Thus a lane continues to accept messages when the lane controller
+is down, and no segment gets near the 10 GB limit. At the lane budget of 2 MB each second, a window holds 7.2 GB, so
+it has 2 parts.
 
 ### 4.5 Segments: the publish path
 
-The name of a segment is `seg/<queueId>/<region>/<lane>/<window>`. The publisher gets the stub with the location
-hint of the region and the jurisdiction of the queue (Section 4.12).
+A publisher gets the stub of a segment with the location hint of the region and the jurisdiction of the queue
+(Section 4.13).
 
-A segment has these tables:
+A segment has these tables. Section 4.7 gives the delivery tables.
 
 ```sql
 CREATE TABLE entry (
     entry_id     INTEGER PRIMARY KEY,
+    first_index  INTEGER NOT NULL,  -- the index of the first message of the entry in the segment
     n            INTEGER NOT NULL,
     published_ms INTEGER NOT NULL,
+    due_bucket   INTEGER NOT NULL,  -- 0 in a normal segment; the 10 s bucket of deliverAt in a delay slot
     idx          BLOB    NOT NULL,  -- for each message: offset, length, deliverAt, attribute bytes
-    body         BLOB    NOT NULL   -- the messages
+    body         BLOB    NOT NULL
 ) STRICT;
+CREATE INDEX entry_due ON entry (due_bucket, entry_id);
 CREATE TABLE seg_state (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
-    sealed_ms  INTEGER,             -- set one time, never cleared
-    lane_epoch INTEGER NOT NULL,    -- the newest lane map epoch that the segment saw
-    bytes      INTEGER NOT NULL,
-    r2_key     TEXT                 -- set after an offload
+    sealed_ms  INTEGER,            -- set one time, never cleared
+    next_part  INTEGER,
+    config     BLOB    NOT NULL,   -- the last queue config and subscriptions that the segment read
+    bytes      INTEGER NOT NULL
 ) STRICT;
-CREATE TABLE park (cursor TEXT PRIMARY KEY, after_entry INTEGER NOT NULL) STRICT;
 ```
 
 The publish steps:
 
-1. The segment checks the call: the window is open on its clock, the lane is below `burstLanes` of the newest lane
-   map that it knows, and its queue of calls that wait for a commit has less than 4 MiB. Else it answers `sealed`,
-   `retired` with the newest lane map, or `overloaded`.
-2. It adds the messages of the call to the next group. A group closes at 1 MiB, and the calls after that wait for
+1. The segment checks the call. The window is open on its clock, the part is not sealed, and the calls that wait
+   for a commit have less than 4 MiB. Else it answers `sealed(nextPart)` or `overloaded`.
+2. When the segment has no `seg_state` row, it reads the queue config and the subscriptions with a consistent read
+   (Section 4.3). This call already pays the creation time of the object.
+3. It adds the messages of the call to the next group. A group closes at 1 MiB, and the calls after that wait for
    the group after it.
-3. When no commit is in flight, it writes the next group as one `entry` row in one `transactionSync`. A commit
-   takes tens of milliseconds, so the group collects the calls that arrive during the commit before it.
-4. It calls `ctx.storage.sync()`. Then it answers each publish of the group with its message IDs, and it answers
-   each long poll of a cursor (Section 4.7). The output gate also holds each answer until the entry is durable.
-5. It sends `wake` to each cursor in `park`, and it deletes the `park` row when the cursor answers.
+4. When no commit is in flight, it writes the next group in one `transactionSync`: one `entry` row, and the rows of
+   the delivery calls that wait (Section 4.7). A commit takes tens of milliseconds, so the group collects the calls
+   that arrive during the commit before it.
+5. It calls `ctx.storage.sync()`. Then it answers each publish of the group with its message IDs. The output gate
+   also holds each answer until the entry is durable.
 
-A message ID is `(region, lane, window, entry_id, index in the entry)`. It gives the address of the cursor of each
-subscription without a lookup.
+A message ID is `(region, lane, window, part, entry_id, index in the entry)`. It gives the address of its segment.
 
 **The seal.** The segment accepts an append only in `[windowStart - 30 s, windowEnd + 30 s)` of its own clock. The
 first call or alarm after `windowEnd + 30 s` writes `sealed_ms`. After that, the segment answers each append with
-`sealed`, and the publisher sends the message to the segment of the next window. When the segment has more than
-8 GB, it answers `overloaded`, and the lane controller adds lanes.
+`sealed`, and the publisher sends the message to the segment of the next window.
 
-**A segment with no state.** A segment that has no `seg_state` row and whose window ended more than 30 s ago answers
-each read with `{ entries: [], final: true }`, and writes nothing. That segment got no message, or it was deleted
-(Section 4.11). Thus a deleted segment needs no tombstone.
+**Announcement.** A pointer learns of a segment only from the segment:
 
-**Preparation.** A publish must not be the first call to a segment, because a creation takes a few hundred
-milliseconds:
+1. At its first commit, the segment writes one `announce` row for each subscription that owns its window, and
+   sends `announce(segment)` to the pointer of that subscription and lane.
+2. It deletes the row when the pointer answers. Its alarm sends the call again until the pointer answers.
+3. When the segment reads the subscriptions again (Section 4.3), it announces itself to each new subscription that
+   owns its window. The read at the seal is the last chance for a subscription created during the window.
 
-1. When a segment gets its first append, it sets its alarm for `windowEnd - 60 s`.
-2. The alarm calls `prepare` on the segment of the next window, with the location hint. A segment that got no append
-   in its window does not prepare the next one, so the chain of an idle lane stops.
-3. The lane controller calls `prepare` on the segments of the current and the next window of each lane in
-   `[0, burstLanes)`, before it writes a lane map that adds lanes, and before each new window epoch.
-4. A lane whose chain stopped pays the creation time on its next publish, a few hundred milliseconds. With
-   `T = 24 h`, this happens at most one time each day for each lane.
+Thus each segment with a message is known to the pointer of each subscription that owns it. No pointer reads a
+segment that did not announce itself, so an empty window costs nothing.
 
-**The alarm.** A segment has one alarm. The alarm handler runs each due task (prepare, seal, offload, deletion,
-`wake` again), sets the alarm for the earliest next task, and catches each error. It sets the alarm before it runs
-the tasks, so an error in a task cannot stop the alarm.
+**A segment with no state.** A segment with no row in any table and no group in memory answers each delivery call
+with `gone`. Only a deleted segment can get such a call, because a caller knows of a segment only after its
+announcement, which comes after its first commit.
+
+**Preparation.** At `windowEnd - 60 s`, the alarm of a segment that got a message calls `prepare` on part 0 of the
+next window of its lane, with the location hint. The chain stops after a window with no message. The first publish
+to an idle lane then pays the creation time (Requirement 2).
+
+**The alarm.** A segment has one alarm. The alarm handler sets the alarm for the earliest next task, then runs each
+due task: prepare, seal, announcement, lease expiry, due retries, deletion. It catches each error, so an error in a
+task cannot stop the alarm.
 
 ### 4.6 Delayed messages
 
 A delayed message has `deliverAt = publishTime + delay`. The delay comes from the message or from the delivery
 delay of the queue.
 
-- When `delay <= 60 s`, the publisher writes the message to the normal segment with its `deliverAt`. The cursor
-  releases it when it is due.
+- When `delay <= 60 s`, the publisher writes the message to the normal segment with its `deliverAt`. The segment
+  does not lease it before it is due.
 - When `delay > 60 s`, the publisher writes the message to the delay slot
-  `delay/<queueId>/<region>/<lane>/<slot>`, where `slot = floor(deliverAt / 10 min)`. The slot length is fixed,
-  so a change of `T` does not change the name of a slot.
+  `delay/<queueId>/<region>/<lane>/<window>/<part>`, where the window is `floor(deliverAt / 1 h)`.
 
 A delay slot is a segment with these changes:
 
-- It refuses a message when `deliverAt - 60 s` is before its own clock. The publisher then writes the message to the
-  normal segment.
-- Each answer to a read has `closedThroughMs`. Each message with `deliverAt <= closedThroughMs` is in an entry that
-  is durable now. The slot computes it as follows. When no call waits, it is `now + 60 s`. Else it is the time of
-  the oldest call that waits, plus 60 s. This is correct on the clock of the slot alone: each call after that time
-  has a `deliverAt` more than 60 s after its arrival.
-- It seals at `slotEnd - 60 s`.
-- When it gets its first append, it prepares the next delay slot. Thus a queue with a fixed delivery delay always
-  has its next slot ready. A random delay can hit a slot that is not prepared, and that publish pays the creation
-  time.
-- When it gets its first append, it sends `slot(slotId)` to each cursor of its lane, from the subscriptions in its
-  stored config. It sends the call again from its alarm until each cursor answers. A cursor reads only the slots that
-  it knows, so an idle lane has no read of an empty slot.
+- It refuses a message when `deliverAt - 60 s` is before its own clock. The publisher then writes the message to
+  the normal segment.
+- A group commit writes one `entry` row for each due bucket of the group. A due bucket is 10 s of `deliverAt`.
+- A lease reads only the due buckets with `bucketStart < now`, through the index `entry_due`.
+- It seals at `windowEnd - 60 s`. It has parts of 4 GB, as a normal segment. Thus a slot that gets the messages of
+  24 hours of publishes for one due hour grows by parts.
+- When it gets its first append, it prepares the delay slot of the next window, so a queue with a fixed delivery
+  delay has its next slot ready.
 
-The cursor reads a delay slot as a log, by `entry_id`, the same as a normal segment. It releases a message when
-`deliverAt <= min(now, closedThroughMs)`. A slot holds at most one window of delayed messages, and the lane budget
-limits its bytes: at 2 MB each second, one slot holds at most 1.2 GB. A read answers at most 4 MiB, so a cursor
-reads a large slot in pages.
+**Why a lease never misses a due message.** A message that waits for a commit arrived less than one commit ago, and
+its `deliverAt` is more than 60 s after its arrival. Thus each message that is due now is in a committed entry. The
+slot needs no clock of another object for this rule.
 
-A delayed message never makes a hole in the acknowledgements of a normal segment, because it is not in the normal
-segment. This avoids the growth of the acknowledgement ranges that a delay causes in Pulsar.
+The cap of the bitmaps and leases of Section 4.7 counts only the messages that are due. A message that is not due
+uses only its row on disk.
 
-### 4.7 Cursors: reads, leases, acknowledgements, and retries
+### 4.7 Delivery state in the segment
 
-The name of a cursor is `cur/<queueId>/<subId>/<region>/<lane>`. It has the location hint of the region, so it is
-near its segments.
+Each segment holds, for each subscription that owns its window, the delivery state of its messages:
 
-**The start position.** A cursor gets its start from the catalog when it starts with no state:
+```sql
+CREATE TABLE sub_state (
+    sub_id     TEXT    PRIMARY KEY,
+    done       INTEGER NOT NULL,   -- 1 when each message is acknowledged or expired
+    checkpoint BLOB                -- the bitmap at the last checkpoint, as ranges
+) STRICT;
+CREATE TABLE ack_log (seq INTEGER PRIMARY KEY, sub_id TEXT NOT NULL, acked BLOB NOT NULL) STRICT;
+CREATE TABLE retry (seq INTEGER PRIMARY KEY, sub_id TEXT NOT NULL, due_ms INTEGER NOT NULL, msgs BLOB NOT NULL) STRICT;
+CREATE TABLE lease (lease_id TEXT PRIMARY KEY, sub_id TEXT NOT NULL, deadline_ms INTEGER NOT NULL, msgs BLOB NOT NULL) STRICT;
+```
 
-- The cursor of a new subscription starts at the oldest window and slot of its lane that still have data, back to
-  the retention. It gets the list from the lane controller, which has a report of each segment and slot that holds
-  data (Section 4.11). When the lane controller is down, the cursor reads each window name of the lane maps back to
-  the retention, and a read of a window with no data answers final with no write. Thus the first subscription of a
-  queue gets the messages that waited for it. Each subscription gets each message published after its creation
-  (Section 4.11).
-- A cursor that a `wake` starts reads from the window of the `wake` and each older window of the lane that is not
-  final.
+In memory, the segment keeps for each subscription a bitmap of the acknowledged messages as ranges, the leases, the
+retries that are due within 60 s, and a read position.
 
-Thus a cursor can always start from the catalog, and `prepare` only makes the first message faster.
+**Leases.** A broker calls `lease(subId, maxMessages, maxBytes, leaseMs, waitMs)`. The segment:
 
-**Reads.** The cursor reads the index of each open window of its lane at the same time. Messages have no order,
-so one window that is slow or unavailable does not stop the others:
+1. selects due messages of the subscription: due retries first, then due delayed messages, then new messages,
+2. reads their bodies from `entry`,
+3. adds the lease to the next group commit, and answers with the messages and the lease ID after the commit,
+4. when no message is due and `waitMs > 0`, holds the call until a message is due or `waitMs` passes.
 
-1. It sends a long poll `read(afterEntry, maxBytes)` to each window that is not finished: normally the current
-   window, the previous window until it seals, and the delay slots that are due within 60 s. The segment answers
-   with the `idx` column of the entries after `afterEntry`, not the bodies. It answers when it has new entries
-   and 50 ms passed since its last answer to this cursor, or after 20 s. Thus each cursor sends at most 20 reads
-   each second to a segment.
-2. A window is finished when the segment is sealed, or final, and the cursor read each entry.
-3. When a lane has no new message for 60 s, the cursor sends `park(afterEntry)` to the current window and stops the
-   long poll. The segment answers at once when it has later entries. Else it writes a `park` row. On the next
-   commit it sends `wake`, and it sends `wake` again from its alarm until the cursor answers.
-4. A parked cursor also polls each 60 s, doubled after each empty poll, at most each hour. This is a fallback for a
-   lost `wake`.
-5. A cursor writes its read position, `(window, afterEntry)`, with its next commit.
+A push subscription keeps its leases in memory only, with a default of 30 s. A lease that a restart loses is a
+duplicate delivery after the restart, never a lost message. A lease expiry does not count toward `max_retries`
+(Requirement 12), so a lease row has no other use. A pull subscription writes a `lease` row, because its visibility
+timeout can be 15 minutes, and a pull consumer depends on it. `extend(leaseId, leaseMs)` needs the current lease ID.
 
-**Memory.** The cursor keeps an index entry (about 64 bytes) for each message that it read and did not acknowledge.
-It keeps at most 50,000 of them, about 3 MB, and stops its reads above that. This cap counts the leased messages,
-the messages in retry within 60 s, and the due messages. The bodies stay in the segment.
+**Acknowledgements.** `ack(subId, messageIds)` and `nack(subId, messageIds, retryDelay)` add one `ack_log` row or one
+`retry` row to the next group commit. The segment answers after the commit. Every 10 minutes, it writes the bitmap
+of each changed subscription to `sub_state.checkpoint`. It does not delete `ack_log` rows, because `deleteAll()`
+removes them with the segment for no cost.
 
-**Leases.** A broker calls `lease(maxMessages, maxBytes, leaseMs)`. The cursor:
+**Retries.** A `nack` or a failed push invocation increases the attempt number of each message. The `retry` row holds
+the attempt numbers and the due time: the retry delay, or an exponential backoff of 10 s to 600 s. When the attempt
+number is above `max_retries`, the broker publishes the messages to the dead-letter queue in batches, with the normal
+publish call, and then acknowledges them. When that publish fails, the broker sends `nack` with backoff, and the
+messages stay in the segment until the retention ends.
 
-1. selects due messages: retries first, then delayed messages that are due, then new messages,
-2. reads their bodies from the segments with one call for each segment,
-3. writes one `lease` row: the lease ID, the message IDs, the attempt number of each message, and the deadline,
-4. answers with the messages after the row is durable.
+**Recovery.** After a restart, the segment rebuilds its memory:
 
-A lease is 30 s by default. A push broker extends it every 10 s while an invocation runs (Section 4.8). A pull
-consumer sets its visibility timeout, at most 15 minutes, and can extend it with the lease ID.
+- The bitmap of a subscription is its checkpoint, plus each `ack_log` row after it.
+- A message in an unexpired `lease` row is leased until the deadline of the row. When two `lease` rows have the
+  message, the newer row wins.
+- A message in a `retry` row is due at the time of the newest `retry` row that has it, with its attempt number. A
+  newer `lease` row wins over an older `retry` row.
+- Each other message that is not acknowledged is due now, at its `deliverAt`.
 
-**Acknowledgements.** A call `ack(messageIds)` or `nack(messageIds, retryDelay)` goes to the cursor that the message
-ID names. The cursor adds the calls to a group, and writes the group as one `ack_log` row with its next commit. In
-memory, it keeps a bitmap for each window. Each 60 s, or each 100,000 acknowledgements, it writes the bitmap of each
-changed window as one checkpoint row, and deletes the `ack_log` rows that the checkpoint covers. An acknowledgement
-of an earlier lease of the message also acknowledges it. `extend` needs the current lease ID.
+**Expiry and purge.** A lease skips a message that is older than the retention of the queue, counted from its
+`deliverAt`. A lease treats each message published before the purge time of the subscription as acknowledged.
 
-**Retries.** A `nack` or an expired lease increases the attempt number of the message. The cursor writes one `retry`
-row for each `nack` call or expiry, with the attempt numbers and the due time. The due time comes from the retry
-delay, or from an exponential backoff of 10 s to 600 s.
+**Done.** When each message is acknowledged or expired for a subscription, the segment writes `done = 1` and sends
+`done(segment)` to the pointer. A lease call of a subscription that is done answers `done`.
 
-**The dead-letter queue.** When the attempt number is above `max_retries`, the cursor publishes the messages to the
-dead-letter queue in batches, with the normal publish call, and acknowledges them after the publish answers. When
-that publish fails, the messages stay in `retry` with backoff, until the retention of the queue ends.
+**Memory.** The bitmaps are ranges, so a subscription that acknowledges in order uses a few bytes. The worst case is
+random acknowledgements of 5.4 million messages, about 700 KB for each subscription. A segment holds at most 50,000
+leased or due-retry messages for each subscription, and answers `overloaded` to a lease above that.
 
-**Recovery.** After a restart, the cursor rebuilds its memory from its tables and from the segments:
+### 4.8 Pointers
 
-- A message is acknowledged when its bit is set in the checkpoint or in `ack_log`.
-- A message is leased when a `lease` row that is not expired has it. It is due again at the deadline of that row,
-  with its attempt number.
-- A message is in retry when a `retry` row has it.
-- Each other message after the start position is due now.
+A pointer is `ptr/<queueId>/<subId>/<region>/<lane>`, with the location hint of the region. It has one table: the
+segments that announced themselves and are not done, each with the earliest due time that the pointer knows.
 
-The cursor deletes a `lease` row when each message of the row is acknowledged or in a newer row.
+- `announce(segment)` adds a row. `done(segment)` deletes it.
+- A segment sends `due(segment, dueMs)` when it gets a due time that is earlier than the last one that it sent: new
+  messages, a retry, a lease expiry, a delay bucket.
+- While the pointer has a segment with a due time in the past and no lease in progress from a broker, it sends
+  `ready(segments)` to the two preferred brokers of the lane, and again every 5 s until a broker leases.
+- After a restart, a pointer sends `ready` for each segment that it has, and each segment answers its next lease
+  with its real due time.
+- A pointer with no row deletes itself. A later `announce` starts it again, and the `done` state in the segment
+  makes sure that it does not deliver a finished window again.
 
-**The alarm.** A cursor sets its alarm for the earliest of these: the first lease deadline, the first retry, the
-first due delayed message, the next fallback poll, and the next checkpoint. An idle cursor with no lease and no
-retry sets only the fallback poll.
+A pointer is not on the path of a message. When a pointer is down, its brokers lease from the segments that they
+already know, and the segments keep the announcements until the pointer is back.
 
-**Expiry and purge.** The cursor skips a message that is older than the retention of the queue, counted from its
-`deliverAt`. The cursor treats each message published before the purge time of the subscription as acknowledged.
+### 4.9 Brokers: push delivery
 
-**Done windows.** When each message of a finished window is acknowledged or expired, the cursor sends `done(subId)`
-to the segment and drops the bitmap of the window. A cursor deletes itself when its subscription is deleted, or when
-its lane is at or above `burstLanes` and it has no window that is not done. A later `wake` starts it again from the
-catalog.
+A push subscription has brokers `brk/<queueId>/<subId>/<index>`, with the location hint of its delivery region.
+Section 4.10 gives the count of brokers and their loops.
 
-### 4.8 Brokers: push delivery
-
-A push subscription has `B` brokers, `brk/<queueId>/<subId>/<index>`, with the location hint of its delivery
-region. Section 4.9 gives `B` and the loops of each broker.
-
-**Finding work.** Lane `k` of region `r` has two preferred brokers, from a hash of `(r, k)`. When a cursor has due
-messages and no lease call in progress, it sends `ready(dueCount, oldestAgeMs)` to its two preferred brokers. A
-broker keeps the ready cursors in memory, and leases from the cursor with the oldest message first. A broker with
-free loops and no ready cursor leases from 2 random cursors of the subscription, each 1 s. Thus each broker can serve
-each lane, and the preference only spreads the work.
+**Finding work.** Lane `k` of region `r` has two preferred brokers, from a hash of `(r, k)`. The preferred brokers
+of a lane hold one long-poll lease (`waitMs = 20 s`) on the current window of the lane while it has messages, so a
+new message reaches a broker one commit after its publish. Other work comes from `ready` calls of the pointers. A
+broker with free loops and no ready segment asks 2 random pointers of the subscription each second.
 
 **The push loop.** Each loop does these steps:
 
-1. It takes messages from the broker buffer. When the buffer has less than one batch, the broker leases more: at most
-   `2 * loops * max_batch_size` messages in the buffer. It waits at most `max_batch_timeout` for a full batch.
+1. It takes a batch from the broker buffer. The buffer holds at most one batch for each free loop, and at most
+   32 MiB. When the buffer has less than one batch, the broker leases more. It waits at most `max_batch_timeout`.
 2. It invokes the consumer Worker with the batch.
-3. While the invocation runs, the broker extends the leases of the batch every 10 s, with one call for each cursor.
-4. It sends the acknowledgements and the retries of the result to the cursors. The broker groups them for 50 ms,
-   with one call for each cursor.
+3. It sends the acknowledgements and the retries of the result to the segments, with one call for each segment.
 
-When the broker fails, its leases expire within 30 s, and the cursors deliver the messages again.
+The broker extends each lease that it holds every 10 s, also the leases of the buffer, with one call for each
+segment. When an extend fails, the broker drops those messages from its buffer. When a broker fails, its leases
+expire within 30 s, and the messages become due again with no change of their attempt numbers.
 
 **Flow control.** When the consumer fails or its latency increases, a loop waits before its next invocation, from
 100 ms to 60 s, and halves the wait after each success.
 
-**Liveness.** A broker sets an alarm each 30 s while it has a loop or a lease. The alarm starts the loops again after
-an eviction or a deploy. A broker with no work sets no alarm. A `ready` call starts it again.
+**Liveness.** A broker sets an alarm every 30 s while it has a loop or a lease. The alarm starts the loops again
+after an eviction or a deploy. A broker with no work sets no alarm. A `ready` call starts it again.
 
-### 4.9 The concurrency limit of a push consumer
+### 4.10 The concurrency limit of a push consumer
 
 The rule: a broker starts an invocation only when its running invocations are below its loop count. The loop counts
-of the brokers add up to `max_concurrency`.
+of the brokers add up to `max_concurrency` (`m`), and each loop count never decreases when `m` increases.
 
-- `P = loopsPerBroker` comes from the subscription item, default 6, so all brokers read the same `P`.
-- `B = max(min(2, max_concurrency), ceil(max_concurrency / P))`. Thus a subscription with a limit of 2 or more has
-  2 brokers, and one broker failure does not stop it.
-- Broker `i` runs `floor(max_concurrency / B)` loops, plus 1 when `i < max_concurrency mod B`.
+With `P = loopsPerBroker` (default 6, in the subscription item):
 
-Thus the limit holds by construction, with no shared counter, in all regions.
+- Broker 0 has `min(P, ceil(m / 2))` loops.
+- Broker 1 has `min(P, floor(m / 2))` loops.
+- Broker `i >= 2` has `min(P, max(0, m - i * P))` loops.
 
-**A change of the limit.** A broker reads its subscription with a consistent `getItem` every 5 s while it has work,
-and the catalog push target tells it at once. After a decrease, the broker starts no new invocation above its new
-loop count, and the invocations that run finish (Requirement 9). After an increase, the push target Worker calls
-`prepare` on the new brokers. A broker with an index at or above the new `B` stops its loops after their current
-invocation.
+The sum is `m`. A subscription with `m >= 2` has at least 2 brokers, so one broker failure does not stop it. Each
+count increases or stays when `m` increases, and decreases or stays when `m` decreases. Thus, while some brokers use
+the old `m` and others use the new `m`, the sum is at most the larger of the two values.
 
-**When the catalog is unavailable.** A broker keeps the last value that it read, and it stores the value in its own
-storage. A decrease that commits while the partition is unavailable to a broker applies when the broker can read
-again. Requirement 10 accepts this.
+**A change of `m`.** A broker learns the change from the push target at once, from the cache within 10 s, or from
+its consistent read within 60 s. After a decrease, it starts no new invocation above its new count, and the
+invocations that run finish (Requirement 10). After an increase, the push target Worker calls `prepare` on the new
+brokers.
 
-### 4.10 Pull delivery
+**A change of `P`.** A change of `loopsPerBroker` moves loops between brokers, so it has two steps. The first step
+writes the lower of the old and new counts for each broker. The second step writes the new `P` after 60 s.
 
-The pull API `pull(subscription, maxMessages, visibilityTimeoutMs)` goes to a pull broker of the region of the caller,
-`pbrk/<queueId>/<subId>/<region>/<index>`. The count of pull brokers in a region comes from the pull call rate: one
-broker for each 300 pull calls each second, at least 1. The lane controller sets it in the lane map.
+**When the catalog is unavailable.** A broker keeps the last value that it read, from its own storage
+(Requirement 11).
 
-A pull broker gets `ready` calls as a push broker does, from the cursors of all regions. It leases from the cursors of
-its own region first, then from the cursors of the other regions. When it has no due message, it holds the pull call
-for at most the wait time of the caller.
+**After a restart.** A broker starts its loops at once. An invocation of the old instance can still run if the
+platform does not cancel it when the broker resets. Section 6 has this question. If the platform does not cancel it,
+the broker must wait one lease period, 30 s, before it starts its loops.
+
+### 4.11 Pull delivery
+
+The pull API `pull(subscription, maxMessages, visibilityTimeoutMs, waitMs)` goes to a pull broker of the region of the
+caller, `pbrk/<queueId>/<subId>/<region>/<index>`. Each region with a Cloudflare colo has at least 2 pull brokers
+for each pull subscription. The API Worker picks one at random, and tries the other one and then the nearest
+publish region when a call fails. The lane controller of the region of the caller sets more pull brokers from the
+pull call rate: one for each 300 calls each second.
+
+A pull broker finds work in the same way as a push broker: the pointers of all regions send `ready` to its preferred
+pull brokers. A pull broker with no waiting call ignores `ready`. A pull broker leases from the segments of its own
+region first. It leases at most `maxMessages` of the waiting calls, and it holds a call for at most `waitMs`.
 
 Each message in the answer has a receipt: the message ID, the lease ID, and an HMAC of both with the subscription.
-`ack`, `nack`, and `extend` go from the API Worker straight to the cursor that the receipt names. The API Worker checks
-the HMAC and that the subscription is the subscription of the authenticated call.
+The HMAC key comes from a secret binding, and two keys are valid during a rotation. `ack`, `nack`, and `extend` go
+from the API Worker straight to the segment that the receipt names. The API Worker checks the HMAC, and checks that
+the subscription is the subscription of the authenticated call.
 
-### 4.11 Retention, deletion, and the backlog cap
+### 4.12 Retention, deletion, and the backlog cap
+
+**Ownership.** A subscription owns a window when `windowEnd + 30 s > startMs`. The segment of the window keeps its
+messages for each subscription that owns it. A subscription that owns the window also gets the messages of the
+window that were published before its creation. That is more than Requirement 7 asks.
 
 **Deletion of a segment.** A segment deletes itself when one of these is true:
 
-1. **Done.** The segment is sealed, `sealed_ms` is more than 5 minutes ago, the queue has at least one subscription,
-   and each subscription created before `windowEnd + 30 s` sent `done`. The segment reads the subscriptions with a
-   consistent `queryItems` of the catalog at this time, not from a cache.
-2. **Retention.** The time is after `sealed_ms + retention` for a normal segment, or after `slotEnd + retention` for
-   a delay slot. The segment reads the retention again when the alarm fires, so a change of the retention applies.
+1. **Done.** The segment is sealed, `sealed_ms` is more than 5 minutes ago, and each subscription that owns the
+   window has `done = 1`. The segment reads the subscriptions with a consistent read at this time.
+2. **Retention.** The time is after `sealed_ms + 60 s + retention` for a normal segment, or after
+   `windowEnd + 60 s + retention` for a delay slot. The 60 s cover the delay of a message in a normal segment. The
+   segment reads the retention again when the alarm fires.
+3. **No owner.** The queue is deleted, or no subscription owns the window.
 
-A subscription created after that read has a creation time after `sealed_ms + 5 min`, so it starts after the window.
-The 5 minutes also cover the clock difference between the catalog writer and the segment. A queue with no
-subscription keeps each segment until the retention (Requirement 6).
+A subscription created after the read of rule 1 has `startMs` after `sealed_ms + 5 min`, so it does not own the
+window. The 5 minutes cover the clock difference between the catalog and the segment. A deleted subscription is not
+in the read, so it does not hold a segment.
 
-To delete, the segment deletes its R2 object when it has one, and then calls `deleteAll()`. After that, it answers
-each read as a segment with no state (Section 4.5).
+To delete, the segment sends `done` to each pointer that it announced to, and then calls `deleteAll()`.
 
-**A deleted subscription or queue.** A deleted subscription is not in the consistent read, so it does not hold a
-segment. Its cursors and brokers delete themselves when their alarm reads the deleted state. A deleted queue stops
-each chain of preparation, and each of its objects deletes itself at its next alarm or call.
+**A deleted subscription or queue.** Its pointers and brokers delete themselves when they read the deleted state.
+A deleted queue stops each chain of preparation.
 
-**The backlog cap.** Each queue has `maxBacklogBytes` in the catalog. Each segment sends its bytes to the lane
-controller with its load report, one time when it seals, and one time when it is deleted. Each report has the segment
-name, so a report sent again counts one time. When the sum is above the cap, the lane controller writes
-`acceptPublishesUntilMs` to the lane map as a time in the past, and publishers answer `backlog_full`. Else it writes a
-time 60 s ahead, again each 30 s. When the lane controller is down, the time passes and publishes go on. The cap is
+**The backlog cap.** Each queue has `maxBacklogBytes` in the config. Each segment sends its bytes to the lane
+controller with its load report, one time when it seals, and one time when it is deleted. Each report has the
+segment name, so a report sent again counts one time. While the sum is above the cap, the lane controller writes
+`rejectPublishesUntilMs = now + 60 s`, again every 30 s, and publishers answer `backlog_full` until that time. The
+default is to accept. Thus a stale value or a controller that is down stops the rejection within 60 s. The cap is
 approximate: it can go over by the publishes of one cache TTL.
 
-**The optional offload to R2.** A queue can set `offloadAfter`, for example 1 hour. When a sealed segment is older than
-`offloadAfter` and it is not done, the segment does these steps:
+**The offload to R2 (optional, later).** A sealed segment that is older than `offloadAfter` and not done writes its
+entries to one R2 object in the bucket of its jurisdiction, reads it back to check it, and deletes its `entry` rows.
+It serves leases from range reads of the object, and deletes the object before `deleteAll()`.
 
-1. It writes its entries to one R2 object, `<queueId>/<region>/<lane>/<window>`, in the bucket of the jurisdiction of
-   the queue, with an index of the entries at the end.
-2. It reads the object back and compares its length and its checksum.
-3. It writes `r2_key`, and deletes the `entry` rows in chunks of 1,000 rows.
-4. It answers the reads of the cursors with range reads of the object.
-
-The object is written one time and never changed, so no reader can see a partial object.
-
-### 4.12 Regions and jurisdictions
+### 4.13 Regions and jurisdictions
 
 Publishers are global. A publish from Sydney to a segment in western North America has a round trip of about 150 ms
 before the commit. To keep the publish below 300 ms for all publishers, a queue can have more than one publish region:
 
-- Each region has its own lane map, lane controller, and mirror.
+- Each region has its own lanes and lane controller.
 - A publisher uses the region nearest to its colo. When all tries in that region fail, it uses the next region.
-- The segments and the cursors of a region have the location hint of that region.
-- The brokers of a subscription lease from the cursors of all regions (Sections 4.8 and 4.10). Thus a consumer gets
-  the messages of all regions, and one concurrency limit covers all regions.
+- The segments and the pointers of a region have the location hint of that region.
+- The brokers of a subscription lease from the segments of all regions. Thus a consumer gets the messages of all
+  regions, and one concurrency limit covers all regions.
 
-A queue with a jurisdiction gets each namespace through `namespace.jurisdiction(j)`, as `shared/do-stubs.ts` does
-in FokosDB, and it can use only the regions of its jurisdiction. Its R2 bucket has the same jurisdiction.
+A queue with a jurisdiction gets each namespace through `namespace.jurisdiction(j)`, as `shared/do-stubs.ts` does in
+FokosDB, and it can use only the regions of its jurisdiction.
 
-### 4.13 Failures and their effect
+### 4.14 Failures and their effect
 
 | Failure | Effect |
 | --- | --- |
-| One segment | Publishes go to other lanes, with one more try. The cursors read the other windows of the lane. The messages in the segment wait until it is back. No message is lost. |
-| One delay slot | The delayed messages of one lane and 10 minutes are late until it is back. |
-| One cursor | One subscription stops on one lane: `1 / L` of its messages. Other subscriptions and lanes continue. |
-| One broker | The other brokers continue with their loops. The leases of the broker expire within 30 s, and other brokers get the messages. The subscription runs below its limit until the broker is back. |
-| All brokers of a subscription with `max_concurrency = 1` | Push stops for that subscription until the broker is back. |
-| Lane controller | The lane map does not change. Publishers can use `2 * L` lanes. The backlog cap stops after 60 s. |
-| Catalog partition | Callers use the cache, their own storage, and the mirror. Config changes fail. |
+| One segment | Publishes go to other lanes, with one more try. The messages in the segment wait until it is back. No message is lost. |
+| One delay slot | The delayed messages of one lane and one hour are late until it is back. |
+| One pointer | The brokers lease from the segments that they know. New segments of one lane wait for one subscription. Their announcements wait in the segments. |
+| One broker | The other brokers continue with their loops. The leases of the broker expire within 30 s, and other brokers get the messages. |
+| The broker of a subscription with `max_concurrency = 1` | Push stops for that subscription until the broker is back. |
+| Lane controller | The lane count does not change. Publishers can use `2 * lanes` lanes. A full part continues in the next part. The backlog cap stops within 60 s. |
+| Catalog partition | Callers use the cache and their own storage. A new segment cannot read the subscriptions, so the first publish to it fails, and the publisher tries a lane with a segment that exists. Config changes fail. |
 | A region | Publishers use another region. Messages in the region wait. Brokers continue with the other regions. |
-| Consumer Worker | Leases expire, messages come back with backoff, and then go to the dead-letter queue. Other subscriptions continue. |
-| Dead-letter queue | The messages stay in retry until the retention ends. |
+| Consumer Worker | Messages come back with backoff, and then go to the dead-letter queue. Other subscriptions continue. |
+| Dead-letter queue | The messages stay in the segment with backoff until the retention ends. |
 
 No row in this table stops a whole queue, except the loss of all lanes of all regions.
 
-### 4.14 Capacity and cost
+### 4.15 Capacity and cost
 
-The budget of one lane is the lowest of these numbers. Each is below the limits of Section 1.2:
+A segment holds the publishes and the delivery calls of its lane, so the budget of a lane counts all calls:
 
-- 300 publish calls each second.
-- 2,000 messages each second.
+- 600 calls each second in total.
+- 250 publish calls each second.
+- 1,500 messages each second.
 - 2 MB each second of messages.
 
-The calls to one segment at the budget: 300 publishes, at most 200 index reads (10 cursors, 20 each second), the
-body reads of the leases (about 10), and the load report. That is about 510 calls each second, half of the soft limit.
-A segment has at most one commit in flight, so it makes 15 to 50 commits each second.
+The calls to one segment at 1,500 messages each second, with 10 push subscriptions and batches of 100:
 
-The calls to one cursor at the budget: at most 20 reads each second for each open window, about 4 leases, 4 extend
-calls, and 4 acknowledgement calls each second with leases of 500 messages. The acknowledgement groups of the brokers
-keep a cursor at or below 20 acknowledgement calls each second for each broker that serves it.
+| Calls each second | Count |
+| --- | --- |
+| Publishes | 250 |
+| Leases (15 for each subscription) | 150 |
+| Acknowledgements (one for each batch) | 150 |
+| Extends | about 15 |
+| Announcements, due calls, load reports | under 5 |
+| Total | about 570 |
+
+A consumer with small batches makes more lease and acknowledgement calls. The lane controller counts the calls of
+each segment, so it adds lanes for that load too. The total is near the soft limit of 1,000, so Milestone 1 must
+measure the call budget of one segment in production before the numbers are final. All writes of a segment go into
+one group commit, with at most one commit in flight, so a segment makes 15 to 50 commits each second.
 
 For 100,000 messages each second of 1 KB to 4 KB:
 
-| Publish calls | Limit | Lanes `L` | Cursors (10 subscriptions) |
-| --- | --- | --- | --- |
-| One message in each call | 300 calls each second | 334 | 3,340 |
-| `sendBatch` of 100 messages, 1 KB | 2,000 messages each second | 50 | 500 |
-| `sendBatch` of 100 messages, 4 KB | 2 MB each second | 200 | 2,000 |
+| Publish calls | Limit | Lanes |
+| --- | --- | --- |
+| One message in each call | 250 calls each second | 400 |
+| `sendBatch` of 100 messages, 1 KB | 1,500 messages each second | 67 |
+| `sendBatch` of 100 messages, 4 KB | 2 MB each second | 200 |
 
-Rows written each second, with one message in each publish call, 10 subscriptions, and consumer batches of 100:
+The queue then has 400 pointers for each subscription, and 9,600 new segments each day at 400 lanes.
+
+Rows written each second at 100,000 messages each second, with one message in each publish call, 10 push
+subscriptions, and batches of 100:
 
 | Path | Rows written each second |
 | --- | --- |
-| Publish: one `entry` row for each commit, 334 lanes at 50 commits | 16,700 |
-| Leases: one row and one delete for each lease of 500 messages | 4,000 |
-| Lease extends: about one for each invocation every 10 s | 1,000 to 5,000 |
-| Acknowledgements: one `ack_log` row and one delete for each group | 20,000 to 70,000 |
-| Checkpoints, read positions, alarms, reports | about 2,000 |
+| Publish: one `entry` row for each commit, 400 lanes at up to 50 commits | up to 20,000 |
+| Acknowledgements: one `ack_log` row for each batch | 10,000 |
+| Retries | under 1,000 with a healthy consumer |
+| Leases of push subscriptions | 0 (in memory) |
+| Checkpoints, announcements, alarms, reports | about 1,000 |
 | Deletion (`deleteAll()`) | 0 |
-| Total | about 44,000 to 98,000 |
+| Total | about 32,000, or about $2,800 each day |
 
-The acknowledgement path is the largest cost, and it depends on the group size of the brokers. A consumer batch of 10
-messages moves the total to the high end.
+A pull subscription with batches of 10 adds one `lease` row and one `ack_log` row for each 10 messages: 20,000 rows
+each second for each such subscription. With 10 such subscriptions, the total is about 230,000 rows each second.
 
-Storage in the normal case is a few windows of each lane. When all consumers stop for 7 days at 100,000 messages each
-second of 4 KB, the queue holds 242 TB. The backlog cap and the offload to R2 (Section 4.11) limit this.
+Storage in the normal case is about one hour of messages. When all consumers stop for 7 days at 100,000 messages
+each second of 4 KB, the queue holds 242 TB. The backlog cap limits this.
 
-An idle queue with 1 lane and `T = 24 h` creates 1 segment each day, and its 10 cursors each send 1 `park` and about
-24 fallback polls each day.
-
-### 4.15 Latency budget
+### 4.16 Latency budget
 
 The commit time is tens of milliseconds. The numbers are for the median commit. A p99 commit adds to each step that
-waits for a commit. The p99 of a commit in production is an open question (Section 6).
+waits for a commit. Section 6 has the question of the p99.
 
 Publish, inside one region:
 
@@ -662,36 +669,33 @@ Publish, inside one region:
 | Commit and `sync()` | one commit |
 | Total | about 30 ms to 150 ms, plus the time from the publisher to its colo |
 
-Push delivery, from the commit to the invocation of the consumer:
+Push delivery, from the publish answer to the invocation of the consumer:
 
 | Step | Time |
 | --- | --- |
-| Segment answers the long poll of the cursor | under 50 ms |
-| Cursor sends `ready` to the broker | 5 ms in the region, up to 150 ms across regions |
-| Lease: body read, wait for the commit in flight, commit of the lease row | 30 ms to 130 ms |
+| The long-poll lease of a preferred broker gets the message | the next group commit, 20 ms to 100 ms |
+| Segment to broker | 5 ms in the region, up to 150 ms across regions |
 | Broker batch window (`max_batch_timeout`) | the setting of the subscription, for example 50 ms |
 | Broker to consumer Worker | under 10 ms |
-| Total | about 130 ms to 250 ms in one region, up to 400 ms across regions |
+| Total | about 80 ms to 200 ms in one region, up to 350 ms across regions |
 
-The broker buffer removes the `ready` and the lease steps for most messages when the subscription has traffic. A
-delayed message has an error below 100 ms on its `deliverAt`.
+A delayed message is due at the start of its 10 s bucket or later. Its error on `deliverAt` is at most the time to
+the next lease: the long poll of a preferred broker ends when the bucket is due, so the error is about one commit.
 
-### 4.16 Invariants
+### 4.17 Invariants
 
 1. A segment answers a publish only after the entry of the message is durable.
-2. A cursor reads an entry only after it is durable.
-3. A segment that wrote `sealed_ms` never accepts an append again.
-4. A segment with no state accepts no append after its window, and answers each read as final.
-5. A delay slot never answers a read with `closedThroughMs` past a message that is not durable.
-6. A cursor gives a lease to a broker only after the lease row is durable.
-7. Two brokers never hold a lease of the same message at the same time.
-8. A segment is deleted only when each subscription is done with it, after a consistent read of the subscriptions,
-   or after its retention.
-9. A cursor can always start again from the catalog. A cursor deletes itself only when it has no window that is not
-   done.
-10. The sum of the loop counts of the brokers of a subscription is at most `max_concurrency`, apart from the stale
-    period of a change.
-11. No FokosDB item of the catalog changes its sort key.
+2. A segment answers a lease only with messages in durable entries.
+3. A segment that wrote `sealed_ms` never accepts an append again. A segment accepts no append after its window on
+   its clock.
+4. Each segment with a message announces itself to the pointer of each subscription that owns its window, and
+   repeats the announcement until the pointer answers.
+5. Two brokers never hold a lease of the same message at the same time.
+6. A segment is deleted only when each subscription that owns it is done, after a consistent read of the
+   subscriptions, or after its retention, or when no subscription owns it.
+7. A lease expiry with no result from the consumer does not change the attempt number of a push delivery.
+8. In each mix of old and new values of `max_concurrency`, the sum of the loop counts is at most the larger value.
+9. No FokosDB item of the catalog changes its sort key.
 
 ## 5. Alternative options
 
@@ -701,33 +705,32 @@ Each publish call writes one item that holds its messages. A client sends each w
 so the throughput grows with the leaf count, and a split by throughput can spread the load. The key of the item has
 two choices:
 
-- **One hash key for each lane and window, with an increasing sort key.** A cursor reads the window in order with
-  `queryItems`. But each new write goes to the last range partition of the hash key (E8). The lane then gets the
-  throughput of one Durable Object, the same as a segment, but with splits and imports on the write path.
+- **One hash key for each lane and window, with an increasing sort key.** But each new write goes to the last range
+  partition of the hash key (E8). The lane then gets the throughput of one Durable Object, the same as a segment, but
+  with splits and imports on the write path.
 - **A new hash key for each publish call.** The writes spread over all leaf partitions. But the messages of a lane are
-  no longer together, and a cursor needs a scan or an index to find them.
+  no longer together, and a broker needs a scan or an index to find them.
 
-The design of the segment is possible inside FokosDB, but each of these needs a change of FokosDB:
+A segment is possible inside FokosDB, but each of these needs a change of FokosDB:
 
 - **Group commit.** Each request to a partition is its own transaction. With one message in each publish call, a
-  partition writes 2 rows for each message (E7): 200,000 rows each second, against 16,700 for the segments.
-- **A tail read.** A partition has no long poll of new items, so a cursor must poll.
+  partition writes 2 rows for each message (E7): 200,000 rows each second, against 20,000 for the segments.
+- **A long-poll read** of new items.
 - **A lane of its own.** Hash keys share a partition until a size split, so a hot lane slows the other lanes of its
   partition, and a split copies the data of all of them when the partition is hot (E8).
 - **Deletion.** The TTL sweep deletes each item as a row written. `deleteAll()` of a segment costs nothing for each
   row, and no merge exists to remove the empty leaves after a peak.
 
-A segment never splits and never copies data: a new window starts in a new Durable Object. The cost is that this
-design adds its own routing outside `FokosShardingRuntime`: the lanes, the lane controller, the chains of preparation,
-and the deletion. The routing is simple, because a message has no key: any lane accepts any message, and a name comes
-from the clock.
+The cost of segments is that this design adds its own routing outside `FokosShardingRuntime`. The routing is simple,
+because a message has no key: any lane accepts any message, and a name comes from the clock.
 
-### 5.2 Subscription state in the segment
+### 5.2 Cursors with their own copy of the index
 
-Each segment holds the bitmaps, the leases, and the retries of each subscription for its window. The deletion is then
-local and atomic, and no cursor exists. Rejected: each lease, extend, and acknowledgement call of 10 subscriptions
-goes to the segment, on top of the publishes. A segment then reaches its request limit at a fraction of the lane
-budget, and the queue needs more lanes. A cursor takes that load away from the publish path.
+The first version of this RFC had a cursor for each subscription and lane. The cursor read the index of each segment,
+kept the acknowledgements and the leases, and read the bodies back from the segment at each lease. Rejected: the
+index reads were about 40 % of the calls to a segment, each lease had one more hop and one more commit, and the
+deletion and the recovery needed protocols between two objects. Each of these protocols had a way to lose a message.
+With the state in the segment, a lease and a deletion are local.
 
 ### 5.3 A fixed count of partitions for each queue
 
@@ -737,27 +740,43 @@ same structure with a count that the lane controller changes, because a message 
 ### 5.4 One subscription Durable Object for each subscription
 
 One object holds all acknowledgements of a subscription. At 100,000 messages each second, it gets more calls than one
-Durable Object can take. Cursors for each lane remove this limit.
+Durable Object can take.
 
 ### 5.5 A broker pool for each region, with loans of concurrency between regions
 
-Each region has its own brokers and a share of `max_concurrency`, and an allocator lends unused loops between regions.
 Rejected: a share rounds down to 0 for a small limit, a pull consumer in one region misses the other regions, and a
-loan that expires does not stop an invocation that runs, so the sum can go above the limit. One broker pool that leases
-from all regions has none of these problems.
+loan that expires does not stop an invocation that runs. One broker pool that leases from all regions has none of
+these problems.
 
 ### 5.6 A global counter for `max_concurrency`
 
 One Durable Object counts the running invocations. Each invocation needs two calls to it, and its failure stops all
 push delivery. The static loop counts need no counter.
 
+### 5.7 Two backends by rate
+
+A queue below about 100 messages each second stays on one Durable Object, as today, and moves to lanes above that
+rate. This removes the cost of segments, pointers, and brokers for small queues. Not chosen now: it is two backends
+and a move between them. Lanes with one lane and a fixed window already cost little for an idle queue. The move is
+simple if it becomes necessary, because messages have no order.
+
+### 5.8 K2 Streams as the storage of the segments
+
+Cloudflare K2 Streams gives durable logs with subscriptions. Not evaluated. Section 6 has the question.
+
 ## 6. Open questions
 
-1. What is the byte throughput of one segment in production? The 2 MB each second of the lane budget depends on it.
-2. What are the p99 and the p99.9 of a commit in production? The latency budget of Section 4.15 uses the median.
-3. Does an RPC call from a Durable Object to a Worker or another Durable Object count toward the 6 connections? Local
+1. What is the call budget of one segment in production, with publishes, leases, and acknowledgements together, and
+   what is its byte throughput? The lane budget of Section 4.15 depends on them.
+2. What are the p99 and the p99.9 of a commit in production? The latency budget of Section 4.16 uses the median.
+3. When a Durable Object resets, does the platform cancel the consumer invocations that it started through a service
+   binding? A restarted broker must wait 30 s if not (Section 4.10).
+4. Does an RPC call from a Durable Object to a Worker or another Durable Object count toward the 6 connections? Local
    workerd ran 24 calls at the same time without a queue (E5). The default `loopsPerBroker` depends on the answer.
-4. Does retention count from the publish time or from `deliverAt` for a delayed message? This RFC uses `deliverAt`.
+5. Does retention count from the publish time or from `deliverAt` for a delayed message? This RFC uses `deliverAt`.
+6. How many messages can a publisher delay to the same hour of one lane? Parts make a slot grow without a limit, so the
+   backlog cap is the only limit.
+7. Can K2 Streams hold the segments (Section 5.8)?
 
 ## 7. References
 
@@ -792,7 +811,7 @@ made 744 commits locally. In production each commit is slower, so each group is 
 **E3. RPC cost.** One segment answered about 1,000 calls each second one after another, and 3,000 to 4,000 calls each
 second with 50 in flight, for payloads up to 4 KB. With 500 KB payloads, it moved 300 MB to 660 MB each second.
 
-**E4. Long poll.** A cursor long poll answered 5 ms after the append that it waited for.
+**E4. Long poll.** A long poll answered 5 ms after the append that it waited for.
 
 **E5. Outgoing calls.** A Durable Object sent 24 calls of 200 ms at the same time. All ended after 245 ms.
 
