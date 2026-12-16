@@ -1,6 +1,7 @@
-import { FokosDBMaterializationDO, type ApplyLatestImagesRequest } from "../../src/server/materialization/do-materialization.js";
+import { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
+import type { ApplyLatestImagesRequest } from "../../src/protocol/fokosdb/materialization.js";
 import type { FokosTargetDefinition } from "../../src/server/materialization/targets.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 
 /**
  * A materialization class with two GSI targets over json items:

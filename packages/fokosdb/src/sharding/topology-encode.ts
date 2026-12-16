@@ -5,10 +5,10 @@
  */
 import { BloomFilter, bloomInitialLayerBytes } from "../shared/bloom-filter.js";
 import { SHARDING_VALIDATION_CODES } from "./errors.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
-import type { FokosSlice } from "./repartition-slice.js";
-import type { RepartitionKind } from "./sharding-store.js";
-import { asRoutingHash, compareRoutingHashes, ROUTING_HASH_BYTES, type RoutingHash } from "./hash-primitives.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import type { FokosSlice, RepartitionKind } from "../protocol/sharding/control.js";
+import { asRoutingHash, compareRoutingHashes, ROUTING_HASH_BYTES } from "./hash-primitives.js";
 import {
 	BODY_SCHEMA,
 	HASH_BODY_MAGIC,
@@ -19,9 +19,9 @@ import {
 	RANGE_BODY_MAGIC,
 	TOPOLOGY_RANK_BLOCK_WORDS,
 	type FokosStoredTopologyEvent,
-	type FokosTopologyEvent,
 	type HashTopologyView,
 } from "./topology-codec.js";
+import type { FokosTopologyEvent } from "../protocol/sharding/topology.js";
 import invariant from "../shared/invariant.js";
 import { FokosValidationError } from "../shared/errors.js";
 

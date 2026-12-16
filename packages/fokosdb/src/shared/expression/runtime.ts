@@ -1,8 +1,8 @@
-import { type KeyBytes } from "../../sharding/key-codec.js";
-import type { RoutingHash } from "../../sharding/hash-primitives.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import { materializedPlanBindings } from "./bindings.js";
 import { ExpressionError } from "./errors.js";
-import { decodeProjectedRow, type ProjectedWireRow } from "./projection.js";
+import { decodeProjectedRow } from "./projection.js";
+import type { ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
 import { tryOne } from "../sql-cursor.js";
 import {
 	composeConditionStatement,

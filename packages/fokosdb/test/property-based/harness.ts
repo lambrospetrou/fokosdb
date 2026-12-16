@@ -40,8 +40,8 @@ import {
 	UNAVAILABLE_CODES,
 } from "../../src/shared/errors.js";
 import { FokosTransactionCancelledError } from "../../src/shared/errors-operations.js";
-import type { ConditionExpression, UpdateExpression } from "../../src/shared/expression/types.js";
-import type { JsonComposite, JsonPrimitive, JsonValue } from "../../src/shared/json-types.js";
+import type { ConditionExpression, UpdateExpression } from "../../src/protocol/fokosdb/expressions.js";
+import type { JsonComposite, JsonPrimitive, JsonValue } from "../../src/protocol/fokosdb/json.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../../src/sharding/errors.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { MAX_HASH_KEY_BYTES, MAX_SORT_KEY_BYTES } from "../../src/shared/transaction-limits.js";

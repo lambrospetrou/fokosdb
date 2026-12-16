@@ -4,7 +4,7 @@ import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { FokosRuntimeConfigOverrides } from "../../src/sharding/runtime-config.js";
 import { testControlledPartitionStub, testPartitionStub } from "../stub-helpers.js";
 import { FokosShardingStore } from "../../src/sharding/sharding-store.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { PartitionIdHelper, resolveHashChildPartitionContexts } from "../../src/sharding/partition-id.js";
 import { childDigit } from "../hash-digits.js";

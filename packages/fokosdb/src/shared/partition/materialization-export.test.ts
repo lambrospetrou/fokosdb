@@ -2,7 +2,8 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import type { FokosDBPartitionDO } from "../../server/do-partition.js";
 import { testPartitionStub } from "../../../test/stub-helpers.js";
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import { PartitionStore } from "./partition-store.js";
 import {
 	MaterializationExporter,

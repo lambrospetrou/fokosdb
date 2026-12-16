@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest";
 import type { FokosDBPartitionDO } from "../../server/do-partition.js";
 import { testPartitionStub } from "../../../test/stub-helpers.js";
 import { projectionTree, updateTree } from "../expression/test-fixtures.js";
-import type { UpdateExpression } from "../expression/types.js";
-import { type KeyBytes, KeyCodec } from "../../sharding/key-codec.js";
+import type { ProjectedWireRow, UpdateExpression } from "../../protocol/fokosdb/expressions.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import invariant from "../invariant.js";
 import { estimateItemBytes, estimateProjectedRowBytes } from "./item-wire-bytes.js";
 import {
@@ -19,10 +20,8 @@ import {
 	type PendingTransactionCursor,
 	type PendingTxItem,
 	type StorageCursor,
-	type SqlMetrics,
-	type QueryWireItem,
 } from "./partition-store.js";
-import type { ProjectedWireRow } from "../expression/projection.js";
+import type { QueryWireItem, SqlMetrics } from "../../protocol/fokosdb/items.js";
 import { planRangeBoundaries } from "../../../test/range-planner-reference.js";
 import { estimate, itemFacts, ITEMS_MODEL, maxItemEstimate, NO_FACTS } from "./item-size.js";
 import { addFacts } from "./item-stats.js";

@@ -13,10 +13,10 @@ export { conditionTree } from "../../src/shared/expression/test-fixtures.js";
 import {
 	createTableConfig,
 	materializationTableConfig,
-	type FokosDBRouteContext,
 	type FokosTableIdentity,
 	type FokosTableOptions,
 } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { materializationStubByName } from "../../src/shared/do-stubs.js";
 import {
 	testNamespaces,
@@ -28,11 +28,12 @@ import {
 import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
-import type { ItemRpcPartitions, LeafMetrics, FokosDBPartitionDO, PartitionOps, SplitStatusView } from "../../src/server/do-partition.js";
+import type { FokosDBPartitionDO, PartitionOps, SplitStatusView } from "../../src/server/do-partition.js";
+import type { ItemRpcPartitions, LeafMetrics } from "../../src/protocol/fokosdb/items.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
-import type { TransactionItem } from "../../src/shared/transaction-wire-types.js";
+import type { TransactionItem } from "../../src/protocol/fokosdb/transactions.js";
 import type { QueryItemsResult, SinglePartitionMeta } from "../../src/shared/types.js";
-import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { answerMeta } from "../../src/shared/partition-meta.js";
 
 export const kb = (s?: string) => KeyCodec.encodeOptional(s);

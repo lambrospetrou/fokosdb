@@ -15,9 +15,10 @@
  * its other keys, and its cursors move past the moved items. Thus the pages of a promotion use the
  * cursor snapshot that the cutover stored.
  */
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import invariant from "../../shared/invariant.js";
-import { compareRoutingHashes, type RoutingHash } from "../../sharding/hash-primitives.js";
+import { compareRoutingHashes } from "../../sharding/hash-primitives.js";
 import {
 	assertItemFollows,
 	collectStream,
@@ -26,7 +27,7 @@ import {
 	type StreamReader,
 } from "../../shared/partition/fokos-migration-host.js";
 import type { KeyRange, StorageCursor } from "../../shared/partition/partition-store.js";
-import type { FokosSlice } from "../../sharding/repartition-slice.js";
+import type { FokosSlice } from "../../protocol/sharding/control.js";
 import type { MigrationHost, RouteKey } from "../../sharding/repartition-types.js";
 import type { FokosMigrationPageBudget } from "../../sharding/runtime-config.js";
 import type { MaterializationStore, MigratedLatestItem, MigratedState } from "./materialization-store.js";

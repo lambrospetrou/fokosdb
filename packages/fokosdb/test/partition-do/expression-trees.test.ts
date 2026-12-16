@@ -6,8 +6,13 @@ import {
 	compileUpdateExpression,
 } from "../../src/shared/expression/compiler.js";
 import { CONDITION_FIXED_BINDING_COUNT, POOL_PARAM } from "../../src/shared/expression/plan.js";
-import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "../../src/shared/expression/types.js";
-import type { QueryItemsRpcRequest } from "../../src/server/do-partition.js";
+import type {
+	ConditionExpression,
+	ProjectionExpression,
+	QueryExpressions,
+	UpdateExpression,
+} from "../../src/protocol/fokosdb/expressions.js";
+import type { QueryItemsRpcRequest } from "../../src/protocol/fokosdb/items.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { testCoordinatorRef } from "../stub-helpers.js";
 import { kb, lockKeys, makeStub, withOpIndex } from "./helpers.js";

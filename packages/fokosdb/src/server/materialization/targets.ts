@@ -2,11 +2,12 @@
  * The target definitions of `FokosDBMaterializationDO`, the wire types of a push target, and the lookup
  * of the stub of a push target.
  */
-import type { ExpressionValue, ProjectionExpression } from "../../shared/expression/types.js";
+import type { ExpressionValue, ProjectionExpression } from "../../protocol/fokosdb/expressions.js";
 import invariant from "../../shared/invariant.js";
 import { isValidTargetId } from "../../shared/partition-context.js";
 import { analyzeExpressionValue, validateProjectionExpression } from "../../shared/expression/semantic.js";
-import type { HashKey, ReadItemValue, SortKey } from "../../shared/types.js";
+import type { ReadItemValue } from "../../shared/types.js";
+import type { HashKey, SortKey } from "../../protocol/fokosdb/items.js";
 
 export type GsiTargetDefinition = {
 	kind: "gsi";

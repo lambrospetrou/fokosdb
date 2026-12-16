@@ -6,10 +6,11 @@ import { testPartitionStub } from "../../../test/stub-helpers.js";
 import { collidingHashKeys } from "../../../test/hash-digits.js";
 import { propertyRuns } from "../../../test/property-based/harness.js";
 import { updateTree } from "../expression/test-fixtures.js";
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
-import { routingHashOf, type RoutingHash } from "../../sharding/hash-primitives.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import { routingHashOf } from "../../sharding/hash-primitives.js";
 import type { FokosPartitionIdentity } from "../../sharding/route-context.js";
-import type { FokosDBPolicy } from "../partition-context.js";
+import type { FokosDBPolicy } from "../../protocol/fokosdb/policy.js";
 import { MAX_ITEM_BYTES } from "../transaction-limits.js";
 import {
 	estimate,

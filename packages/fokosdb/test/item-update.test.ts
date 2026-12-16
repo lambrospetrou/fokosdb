@@ -2,7 +2,8 @@ import { describe, expect, expectTypeOf, it } from "vitest";
 import type { FokosDB } from "../src/client/db.js";
 import { FokosConditionCheckError, isFokosDBError, type FokosDBError } from "../src/shared/errors-operations.js";
 import type { FokosLocalItemsAPI } from "../src/shared/custom-operation-types.js";
-import type { ReadItem, UpdateExpression, UpdateItemOptions } from "../src/shared/types.js";
+import type { ReadItem, UpdateItemOptions } from "../src/shared/types.js";
+import type { UpdateExpression } from "../src/protocol/fokosdb/expressions.js";
 import { fokosErrorWith } from "./errors-matchers.js";
 import { makeDB } from "./transactions/tx-helpers.js";
 

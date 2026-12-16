@@ -21,9 +21,11 @@
 import { systemPlatform, type FokosPlatform, type FokosTimer } from "../../shared/platform.js";
 import invariant from "../../shared/invariant.js";
 import { decodeItemKeys } from "../../shared/transaction-limits.js";
-import type { DataKind, HashKey, ReadItemValue, SortKey } from "../../shared/types.js";
-import type { JsonValue } from "../../shared/json-types.js";
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import type { ReadItemValue } from "../../shared/types.js";
+import type { DataKind, HashKey, SortKey } from "../../protocol/fokosdb/items.js";
+import type { JsonValue } from "../../protocol/fokosdb/json.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import type { MaterializationCleanup } from "./materialization-cleanup.js";
 import type { GsiKey, MaterializationStore, TargetImage, TargetItemRef } from "./materialization-store.js";
 import type {
@@ -34,7 +36,7 @@ import type {
 	PushTargetItem,
 	PushTargetResult,
 } from "./targets.js";
-import type { GsiWriteEntriesRequest, GsiWriteEntry } from "../do-partition.js";
+import type { GsiWriteEntriesRequest, GsiWriteEntry } from "../../protocol/fokosdb/materialization.js";
 import { gsiItemSortKey } from "../../shared/gsi/sort-key.js";
 import { GSI_VIOLATION_CODES, sameGsiKey, type GsiDesiredEntry } from "./gsi-target.js";
 

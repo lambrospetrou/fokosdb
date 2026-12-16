@@ -1,6 +1,7 @@
 import { SQLSchemaMigrations, type SQLSchemaMigration } from "durable-utils/sql-migrations";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "../../sharding/key-codec.js";
-import { asRoutingHash, type RoutingHash } from "../../sharding/hash-primitives.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import { asRoutingHash } from "../../sharding/hash-primitives.js";
 import { one, tryOne } from "../sql-cursor.js";
 import {
 	BUCKET_THRESHOLD_MAX,

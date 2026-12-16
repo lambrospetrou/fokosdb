@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
 import { MaterializationStore } from "../../src/server/materialization/materialization-store.js";
 import type { FokosTargetDefinition } from "../../src/server/materialization/targets.js";
-import type { ExpressionValue } from "../../src/shared/expression/types.js";
+import type { ExpressionValue } from "../../src/protocol/fokosdb/expressions.js";
 
 /** A tree of `+` with 8 levels: it passes the semantic checks, and its compiled SQL is above the SQL limit. */
 function aboveSqlLimit(): ExpressionValue {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { KeyBytes } from "../../src/sharding/key-codec.js";
+import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 import { routedError } from "../../src/sharding/envelope.js";
-import type { FokosRouting } from "../../src/sharding/runtime-types.js";
+import type { FokosRouting } from "../../src/protocol/sharding/envelope.js";
 import { txOrderTimestampNow } from "../../src/shared/transaction-limits.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { testCoordinatorRef } from "../stub-helpers.js";

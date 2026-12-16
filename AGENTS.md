@@ -25,12 +25,13 @@ This is a pnpm workspace. Run the scripts of the root `package.json` from the re
 
 ## Package layout
 
-`packages/fokosdb/src` has four parts. Convention keeps them apart, not the module system.
+`packages/fokosdb/src` has five parts. Convention keeps them apart, not the module system.
 
 - `client/` — the `FokosDB` client. Published as `fokosdb/client`.
 - `server/` — the Durable Object classes. Published as `fokosdb/server`.
 - `shared/` — what both sides use.
-- `sharding/` — the sharding library. It uses no FokosDB module, also not as `import type` (enforced by `oxlint.config.ts`). Published as `fokosdb/sharding/client` and `fokosdb/sharding/server`.
+- `sharding/` — the sharding library. It uses no FokosDB module, also not as `import type` (enforced by `oxlint.config.ts`). It can import `protocol/sharding/`. Published as `fokosdb/sharding/client` and `fokosdb/sharding/server`.
+- `protocol/` — each type that crosses an RPC boundary, and each type that such a type uses. `protocol/sharding/` has the shapes of the sharding library, and `protocol/fokosdb/` has the shapes of the FokosDB operations. A module of `protocol/` imports nothing from outside `protocol/`, and `protocol/sharding/` does not import `protocol/fokosdb/` (enforced by `oxlint.config.ts`). A change in `protocol/` is a change of the wire format: read `docs/agent-plans/2026-12-09-wire-protocol-version.md` (section 4.2.7) before you make one.
 
 **The client must never import a Durable Object class or a server runtime module as a value.** Keep each such import `import type`. `pnpm build` enforces this rule and a size budget on the client bundle.
 

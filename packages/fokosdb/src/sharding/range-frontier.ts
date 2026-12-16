@@ -10,8 +10,9 @@
  * are composite keys. The planner plans on that axis: the request is a half-open composite interval,
  * and a visit is a composite segment.
  */
-import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
-import type { FokosPartitionRef } from "./route-context.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosCompositeKey } from "../protocol/sharding/keys.js";
+import type { FokosPartitionRef } from "../protocol/sharding/route-context.js";
 import type { LearnedRangeSlice } from "./sharding-store.js";
 import type { CompositeInterval } from "./storage-position.js";
 

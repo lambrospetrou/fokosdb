@@ -1,17 +1,18 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { JsonValue } from "../json-types.js";
+import type { JsonValue } from "../../protocol/fokosdb/json.js";
 import type { FokosDBPartitionDO } from "../../server/do-partition.js";
 import { testPartitionStub } from "../../../test/stub-helpers.js";
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import { PartitionStore } from "../partition/partition-store.js";
-import type { DataKind } from "../types.js";
+import type { DataKind } from "../../protocol/fokosdb/items.js";
 import { compileConditionExpression, compileProjectionExpression, compileUpdateExpression } from "./compiler.js";
 import { composeConditionStatement } from "./plan.js";
 import { materializeExpressionBindings } from "./bindings.js";
 import { evaluateConditionPlan, probeUpdatePlan, readProjectedItem } from "./runtime.js";
 import { MISSING_NULL_SEMANTIC_FIXTURES, type ExpressionSemanticItem } from "./test-fixtures.js";
-import type { ConditionExpression } from "./types.js";
+import type { ConditionExpression } from "../../protocol/fokosdb/expressions.js";
 import { routingHashFor } from "../../../test/routing-hash.js";
 
 /** The routingHash of a hash key, as the partition stores it. */

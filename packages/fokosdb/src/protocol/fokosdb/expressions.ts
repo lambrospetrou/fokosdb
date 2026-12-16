@@ -1,4 +1,8 @@
-import type { JsonValue } from "../json-types.js";
+/**
+ * The expression trees of a condition, an update, a projection, and a query plan, and the positional
+ * row of a projection. Only a partition compiles an expression tree.
+ */
+import type { JsonValue } from "./json.js";
 
 export const EXPRESSION_NATIVE_TYPES = ["missing", "null", "boolean", "number", "text", "bytes", "array", "object"] as const;
 
@@ -59,3 +63,7 @@ export type UpdateExpression = readonly UpdateAction[];
 
 /** The filter and the projection of a query request. A request carries one of them or both. */
 export type QueryExpressions = { filter?: ConditionExpression; projection?: readonly ProjectionExpression[] };
+
+export type ProjectedWireCell = undefined | null | boolean | number | string | Uint8Array | { json: string };
+
+export type ProjectedWireRow = ProjectedWireCell[];

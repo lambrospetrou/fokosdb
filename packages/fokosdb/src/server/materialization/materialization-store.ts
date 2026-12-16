@@ -5,9 +5,10 @@
  * `itemStats`, which this store updates in the transaction of each image write.
  */
 import { SQLSchemaMigrations, type SQLSchemaMigration } from "durable-utils/sql-migrations";
-import { DATA_KINDS, type DataKind } from "../../shared/types.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "../../sharding/key-codec.js";
-import { asRoutingHash, type RoutingHash } from "../../sharding/hash-primitives.js";
+import { DATA_KINDS, type DataKind } from "../../protocol/fokosdb/items.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import { asRoutingHash } from "../../sharding/hash-primitives.js";
 import { exists, one, tryOne } from "../../shared/sql-cursor.js";
 import { itemBytesExpr, JSON_KIND_CODE } from "../../shared/partition/item-bytes.js";
 import {
@@ -23,7 +24,9 @@ import { compositeSliceTerms, intervalTerms, type KeyRange, type StorageCursor }
 import type { FokosTargetDefinition } from "./targets.js";
 import { materializedPlanBindings } from "../../shared/expression/bindings.js";
 import type { CompiledProjectionPlan } from "../../shared/expression/plan.js";
-import { decodeProjectedRow, type ProjectedWireRow } from "../../shared/expression/projection.js";
+import { decodeProjectedRow } from "../../shared/expression/projection.js";
+import type { ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
+import type { LatestImage } from "../../protocol/fokosdb/materialization.js";
 
 /** The KV key of the target list. The first valid list is stored, and the partition uses only it. */
 const TARGETS_KV_KEY = "__fokosdb/mat/targets";
@@ -40,23 +43,6 @@ const CURSOR_SNAPSHOTS_KV_KEY = "__fokosdb/mat/cursor_snapshots";
  * as an own key.
  */
 type CursorSnapshots = Map<string, Map<string, number>>;
-
-/**
- * One image that a producer exports. A live image carries the stored representation of the base item
- * (a json item as its JSONB blob), so the store writes it unchanged. A delete carries no data.
- */
-export type LatestImage =
-	| {
-			opIndex: number;
-			hashKey: KeyBytes;
-			sortKey: KeyBytes;
-			revision: number;
-			deleted: false;
-			data: string | Uint8Array;
-			kind: DataKind;
-			ttlAt: number | null;
-	  }
-	| { opIndex: number; hashKey: KeyBytes; sortKey: KeyBytes; revision: number; deleted: true };
 
 const sqlMigrations: SQLSchemaMigration[] = [
 	{

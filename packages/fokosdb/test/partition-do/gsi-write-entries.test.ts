@@ -3,11 +3,12 @@
  */
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { GsiWriteEntriesRequest, GsiWriteEntriesResponse, GsiWriteEntry, FokosDBPartitionDO } from "../../src/server/do-partition.js";
+import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
+import type { GsiWriteEntriesRequest, GsiWriteEntriesResponse, GsiWriteEntry } from "../../src/protocol/fokosdb/materialization.js";
 import { FokosMigrationHost } from "../../src/shared/partition/fokos-migration-host.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { gsiItemSortKey } from "../../src/shared/gsi/sort-key.js";
-import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { kb, makeStub } from "./helpers.js";
 import { ALL_ROWS, partitionRoutingHashOf, routingHashFor } from "../routing-hash.js";
 

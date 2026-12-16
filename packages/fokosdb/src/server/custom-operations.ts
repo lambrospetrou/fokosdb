@@ -7,15 +7,34 @@ import type { BatchGetItemsOptions, BatchWriteItemsOptions } from "../shared/bat
 import type {
 	AnsweredPartitionMeta,
 	DeleteItemOptions,
-	FokosMeta,
 	GetItemOptions,
-	HashKey,
 	PutItemOptions,
 	QueryItemsOptions,
-	SortKey,
 	UpdateItemOptions,
-	WirePartitionMeta,
 } from "../shared/types.js";
+import type { FokosMeta, WirePartitionMeta } from "../protocol/fokosdb/meta.js";
+import type {
+	BatchGetItemsRpcRequest,
+	BatchGetItemsRpcResponse,
+	BatchWriteItemsRpcRequest,
+	BatchWriteItemsRpcResponse,
+	CustomOperationRpcRequest,
+	CustomOperationRpcResponse,
+	DeleteItemRpcRequest,
+	DeleteItemRpcResponse,
+	GetItemRpcRequest,
+	GetItemRpcResponse,
+	HashKey,
+	ItemRpcPartitions,
+	PutItemRpcRequest,
+	PutItemRpcResponse,
+	QueryItemsRpcRequest,
+	QueryItemsRpcResponse,
+	SkInterval,
+	SortKey,
+	UpdateItemRpcRequest,
+	UpdateItemRpcResponse,
+} from "../protocol/fokosdb/items.js";
 import {
 	batchGetItemsRequest,
 	batchGetItemsResult,
@@ -31,7 +50,8 @@ import {
 	writeImageItem,
 	type BatchAnswerPart,
 } from "../shared/item-api.js";
-import { decodeItemKeys, encodeHashKey, encodeSortKey, validateItemKeys, type FokosDBLimits } from "../shared/transaction-limits.js";
+import { decodeItemKeys, encodeHashKey, encodeSortKey, validateItemKeys } from "../shared/transaction-limits.js";
+import type { FokosDBLimits } from "../protocol/fokosdb/policy.js";
 import {
 	FokosError,
 	FokosInternalError,
@@ -42,31 +62,12 @@ import {
 	type FokosUnavailableError,
 } from "../shared/errors.js";
 import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
-import type { SkInterval } from "../shared/query/sk-interval.js";
 import { SHARDING_INTERNAL_CODES } from "../sharding/errors.js";
-import { compareRoutingHashes, type RoutingHash } from "../sharding/hash-primitives.js";
-import { KeyCodec, type KeyBytes } from "../sharding/key-codec.js";
+import { compareRoutingHashes } from "../sharding/hash-primitives.js";
+import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import { KeyCodec } from "../sharding/key-codec.js";
 import { compareStorageKeys } from "../sharding/storage-position.js";
-import type { FokosLocalCall, FokosOperation, FokosStoragePosition } from "../sharding/runtime-types.js";
-import type {
-	BatchGetItemsRpcRequest,
-	BatchGetItemsRpcResponse,
-	BatchWriteItemsRpcRequest,
-	BatchWriteItemsRpcResponse,
-	CustomOperationRpcRequest,
-	CustomOperationRpcResponse,
-	DeleteItemRpcRequest,
-	DeleteItemRpcResponse,
-	GetItemRpcRequest,
-	GetItemRpcResponse,
-	ItemRpcPartitions,
-	PutItemRpcRequest,
-	PutItemRpcResponse,
-	QueryItemsRpcRequest,
-	QueryItemsRpcResponse,
-	UpdateItemRpcRequest,
-	UpdateItemRpcResponse,
-} from "./do-partition.js";
+import type { FokosLocalCall, FokosOperation } from "../sharding/runtime-types.js";
 
 /** The prefix of the registry name of a custom operation, so that it cannot collide with a FokosDB operation. */
 export const CUSTOM_OPERATION_PREFIX = "custom.";

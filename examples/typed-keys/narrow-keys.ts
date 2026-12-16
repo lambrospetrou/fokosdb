@@ -1,6 +1,6 @@
 /**
  * Regression check for FokosDB's HashKey/SortKey narrowing via module augmentation (see
- * `FokosTypeOverrides` in packages/fokosdb/src/shared/types.ts).
+ * `FokosTypeOverrides` in packages/fokosdb/src/protocol/fokosdb/items.ts).
  *
  * This lives in its own package, not inside packages/fokosdb, because the augmentation below is
  * program-wide: applied inside the library's own compilation it would narrow FokosDB's internal code

@@ -3,7 +3,7 @@ import { EXPRESSION_LIMITS } from "./limits.js";
 import { SQLITE_CORE_FUNCTIONS, SQLITE_FUNCTION_ARITY, SQLITE_MATH_FUNCTIONS, SQLITE_SCALAR_FUNCTIONS } from "./sqlite-functions.js";
 import { analyzeExpressionValue, validateConditionExpression } from "./semantic.js";
 import { INVALID_CONDITION_SHAPE_FIXTURES, VALID_CONDITION_SHAPE_FIXTURES } from "./test-fixtures.js";
-import type { ConditionExpression } from "./types.js";
+import type { ConditionExpression } from "../../protocol/fokosdb/expressions.js";
 
 const value = (expression: unknown) => analyzeExpressionValue(expression);
 const condition = (expression: unknown) => validateConditionExpression(expression);

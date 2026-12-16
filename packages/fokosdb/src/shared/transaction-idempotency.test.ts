@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { hashTransactionOperations } from "./transaction-idempotency.js";
 import { KeyCodec } from "../sharding/key-codec.js";
-import type { TCWriteOperation } from "./transaction-wire-types.js";
+import type { TCWriteOperation } from "../protocol/fokosdb/transactions.js";
 import { conditionTree } from "./expression/test-fixtures.js";
-import type { ConditionExpression, UpdateExpression } from "./expression/types.js";
+import type { ConditionExpression, UpdateExpression } from "../protocol/fokosdb/expressions.js";
 
 const STANDARD_FINGERPRINT = "21d8dc16298317e5";
 const hash = (ops: TCWriteOperation[]) => hashTransactionOperations(ops, "standard");

@@ -19,8 +19,8 @@ import {
 	isRuntimeRetryableError,
 	type FokosCodeDef,
 	type FokosErrorOptions,
-	type FokosErrorWire,
 } from "./errors.js";
+import type { FokosErrorWire } from "../protocol/sharding/errors.js";
 import { FOKOS_LIBRARY_CODE_TABLES, isFokosAnyError, type FokosAnyError } from "./errors-operations.js";
 import {
 	FOKOS_SHARDING_CODE_TABLES,

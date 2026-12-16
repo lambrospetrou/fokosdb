@@ -7,7 +7,6 @@ import {
 	MAX_HASH_KEY_BYTES,
 	MAX_SORT_KEY_BYTES,
 	resolveLimits,
-	type FokosDBLimitOverrides,
 	MAX_ITEM_BYTES,
 	MAX_ITEMS_PER_REQUEST,
 	MAX_PAYLOAD_BYTES_PER_TX,
@@ -19,6 +18,7 @@ import {
 	validateVersionReferences,
 	type TransactWriteOperationLike,
 } from "./transaction-limits.js";
+import type { FokosDBLimitOverrides } from "../protocol/fokosdb/policy.js";
 import { KeyCodec } from "../sharding/key-codec.js";
 import { conditionTree, updateTree } from "./expression/test-fixtures.js";
 import { fokosErrorWith } from "../../test/errors-matchers.js";

@@ -6,7 +6,7 @@
  * `catch` lets its error end the handler.
  */
 import type { FokosCustomOperationContext, FokosCustomOperations, FokosLocalItemsReader } from "../src/shared/custom-operation-types.js";
-import type { HashKey, SortKey } from "../src/shared/types.js";
+import type { HashKey, SortKey } from "../src/protocol/fokosdb/items.js";
 
 export type ScriptStep = {
 	op: "getItem" | "batchGetItems" | "queryItems" | "putItem" | "deleteItem" | "updateItem" | "batchWriteItems" | "owns" | "ownedSortKeyEnd";

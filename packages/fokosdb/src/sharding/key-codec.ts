@@ -18,9 +18,7 @@ import { hash32, hash64 } from "./hash-primitives.js";
 import { FokosValidationError } from "../shared/errors.js";
 import { SHARDING_VALIDATION_CODES } from "./errors.js";
 import invariant from "../shared/invariant.js";
-
-declare const KEY_BRAND: unique symbol;
-export type KeyBytes = Uint8Array & { readonly [KEY_BRAND]: true };
+import type { FokosCompositeKey, KeyBytes } from "../protocol/sharding/keys.js";
 
 // The 0xFF lead tags binary keys. UTF-8 never contains a 0xFF byte, so a string can never start with
 // 0xFF and the tag is unambiguous without escaping. See SPEC "Type tagging".
@@ -222,9 +220,6 @@ function shortestSeparator(lo: KeyBytes, hi: KeyBytes): KeyBytes {
 	// lo is a proper prefix of hi; one extra byte makes the result exceed lo.
 	return asKeyBytes(hi.slice(0, lo.length + 1));
 }
-
-/** A position inside one routingHash, in the order (hk, sk): a boundary of a range partition. */
-export type FokosCompositeKey = { hk: KeyBytes; sk: KeyBytes };
 
 /** The order of two composite keys: by `hk`, then by `sk`. */
 function compareComposite(a: FokosCompositeKey, b: FokosCompositeKey): number {

@@ -4,7 +4,7 @@ import type { FokosDB } from "../../src/client/db.js";
 import { isFokosDBError } from "../../src/shared/errors-operations.js";
 import { FokosTransactionCancelledError } from "../../src/shared/errors-operations.js";
 import { FokosError, TRANSACTION_PENDING_CODES } from "../../src/shared/errors.js";
-import type { ConditionExpression } from "../../src/shared/types.js";
+import type { ConditionExpression } from "../../src/protocol/fokosdb/expressions.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { TestPartition } from "../partition-do/partition-harness.js";
 import {

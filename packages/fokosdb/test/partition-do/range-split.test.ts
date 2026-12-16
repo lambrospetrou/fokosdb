@@ -3,7 +3,7 @@ import invariant from "../../src/shared/invariant.js";
 import { runInDurableObject } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { testCoordinatorRef } from "../stub-helpers.js";
 import { executedBy, kb, rangeAncestorsOf, withOpIndex } from "./helpers.js";

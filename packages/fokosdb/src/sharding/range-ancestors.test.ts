@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { RangeAncestorInfo } from "./types.js";
+import type { RangeAncestorInfo } from "../protocol/sharding/route-context.js";
 import { KeyCodec } from "./key-codec.js";
 import { selectRangeAncestors } from "./range-ancestors.js";
 

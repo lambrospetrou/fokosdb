@@ -8,15 +8,11 @@ import { FokosDB, type FokosDBOptions } from "../../src/client/db.js";
 import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import { materializationStubByName, partitionStubByName } from "../../src/shared/do-stubs.js";
-import {
-	createTableConfig,
-	gsiTableConfig,
-	materializationTableConfig,
-	type FokosDBTableConfig,
-} from "../../src/shared/partition-context.js";
+import { createTableConfig, gsiTableConfig, materializationTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBTableConfig } from "../../src/protocol/fokosdb/policy.js";
 import { FokosRouter } from "../../src/sharding/router.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
-import type { FokosRouteContext } from "../../src/sharding/route-context.js";
+import type { FokosRouteContext } from "../../src/protocol/sharding/route-context.js";
 import { TARGET_WAIT } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { testNamespaces, testResolver } from "../namespaces.js";

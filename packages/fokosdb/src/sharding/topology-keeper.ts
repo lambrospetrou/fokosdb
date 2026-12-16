@@ -18,11 +18,18 @@ import { one, tryOne } from "../shared/sql-cursor.js";
 import { FokosInternalError, FokosValidationError } from "../shared/errors.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_VALIDATION_CODES } from "./errors.js";
 import { INIT_RETRY_ALARM_MS } from "./scheduler.js";
-import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
-import { asRoutingHash, compareRoutingHashes, type RoutingHash } from "./hash-primitives.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosCompositeKey, RoutingHash } from "../protocol/sharding/keys.js";
+import { asRoutingHash, compareRoutingHashes } from "./hash-primitives.js";
 import { PartitionIdHelper } from "./partition-id.js";
 import { validateTopology } from "./route-context.js";
-import { parseHashBody, RANGE_BODY_MAGIC, readBodyVersion, type FokosTopologyEvent, type HashTopologyView } from "./topology-codec.js";
+import { parseHashBody, RANGE_BODY_MAGIC, readBodyVersion, type HashTopologyView } from "./topology-codec.js";
+import type {
+	FokosTopologyAdminMethods,
+	FokosTopologyAdminRpc,
+	FokosTopologyEvent,
+	FokosTopologyRead,
+} from "../protocol/sharding/topology.js";
 import {
 	encodeHashBitmap,
 	encodeHashBody,
@@ -78,15 +85,6 @@ export type FokosTopologyKeeperOptions = {
 	buildStepRows?: number;
 	/** Host code. Makes sure that `runDueBuilds` runs at `at` or soon after it, for example with the alarm. */
 	scheduleBuild(this: void, at: number): Promise<void> | void;
-};
-
-/** The answer of a topology read. `body` is the encoded body. 304: the body has the ETag that the caller gave. */
-export type FokosTopologyRead = { status: 200; etag: string; body: Uint8Array } | { status: 304; etag: string };
-
-/** The RPC methods of an admin Durable Object that the entrypoint helper calls. */
-export type FokosTopologyAdminRpc = {
-	getTopology(shardGroup: string, ifNoneMatch?: string): Promise<FokosTopologyRead>;
-	getRangeTopology(shardGroup: string, routingHash: RoutingHash, ifNoneMatch?: string): Promise<FokosTopologyRead>;
 };
 
 const sqlMigrations: SQLSchemaMigration[] = [
@@ -954,7 +952,7 @@ function sweepRangeIntervals(rows: Iterable<IntervalRow>, maxKeptRank: number): 
  * `FokosTopologyKeeper`. The host gives each shard group its own instance, `topologyAdminName(shardGroup)`.
  * The alarm runs the builds. A subclass can give the keeper options with `keeperOptions()`.
  */
-export class FokosShardingAutoAdminDO<Env = unknown> extends DurableObject<Env> {
+export class FokosShardingAutoAdminDO<Env = unknown> extends DurableObject<Env> implements FokosTopologyAdminMethods {
 	protected readonly keeper: FokosTopologyKeeper;
 	/**
 	 * The error of the migrations. While it stands, the RPCs answer `partition_init_failed` and the

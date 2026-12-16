@@ -2,11 +2,11 @@
  * Positions in the storage order `(routingHash, hk, sk)`. The sharding client and the runtime both use
  * this module, so it imports only modules that the client bundle already holds.
  */
-import { asRoutingHash, compareRoutingHashes, routingHashOf, type RoutingHash, type RoutingHashSeedResolver } from "./hash-primitives.js";
+import { asRoutingHash, compareRoutingHashes, routingHashOf, type RoutingHashSeedResolver } from "./hash-primitives.js";
+import type { FokosCompositeKey, FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { KeyCodec } from "./key-codec.js";
 import type { RouteKey } from "./repartition-types.js";
-import type { FokosSpan, FokosStorageInterval, FokosStoragePosition, NormalizedPosition } from "./runtime-types.js";
-import type { FokosCompositeKey, KeyBytes } from "./key-codec.js";
+import type { FokosSpan, FokosStorageInterval, NormalizedPosition } from "./runtime-types.js";
 
 /** The empty key: the minimum `hk` or `sk` of a position. */
 const NO_KEY = KeyCodec.encodeOptional(undefined);

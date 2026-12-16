@@ -1,14 +1,10 @@
 /**
  * The transaction shapes a caller of FokosDB writes and receives. Nothing here describes the wire:
- * the 2PC requests, responses and driver items live in `transaction-wire-types.ts`, which imports
- * this module and is never imported back.
+ * the 2PC requests, responses and driver items live in `protocol/fokosdb/transactions.ts`.
  */
 import type { ItemBatcher } from "./batch-api-types.js";
-import type { ConditionExpression, ProjectionExpression, UpdateExpression } from "./expression/types.js";
+import type { ConditionExpression, ProjectionExpression, UpdateExpression } from "../protocol/fokosdb/expressions.js";
 import type {
-	ConditionCheckImage,
-	FokosMeta,
-	HashKey,
 	ItemDeleter,
 	ItemGetter,
 	ItemKey,
@@ -17,56 +13,14 @@ import type {
 	ItemQuerier,
 	ItemScanner,
 	ItemUpdater,
-	JsonComposite,
 	ReadResultItem,
-	ReturnValuesOnConditionCheckFailure,
-	SortKey,
 } from "./types.js";
-
-// ─── Transaction identity ─────────────────────────────────────────────────────
-
-/** Internal per-attempt identifier. Always a UUID, never reused across retries. */
-export type TransactionId = string;
-
-/** External idempotency key. = clientRequestToken when provided, else transactionId. */
-export type IdempotencyToken = string;
+import type { JsonComposite } from "../protocol/fokosdb/json.js";
+import type { FokosMeta } from "../protocol/fokosdb/meta.js";
+import type { ConditionCheckImage, HashKey, ReturnValuesOnConditionCheckFailure, SortKey } from "../protocol/fokosdb/items.js";
+import type { IdempotencyToken, RejectionReasonOf, TransactionId, TransactWriteExecutionMode } from "../protocol/fokosdb/transactions.js";
 
 // ─── Rejection reasons ────────────────────────────────────────────────────────
-
-// Result/OUT type: keys are decoded to the public form (string for UTF-8, Uint8Array for binary) by
-// the producing participant, so rejections are user-readable and JSON-serializable for the TC.
-export type RejectionReasonOf<I = ConditionCheckImage> =
-	| { code: "condition_failed"; hashKey: HashKey; sortKey?: SortKey; item?: I }
-	| { code: "timestamp_conflict"; hashKey: HashKey; sortKey?: SortKey }
-	| {
-			code: "pending_conflict";
-			hashKey: HashKey;
-			sortKey?: SortKey;
-			conflictingTransactionId: TransactionId;
-	  }
-	/** The transaction timestamp is too far ahead of the clock of the partition that owns the operation. */
-	| {
-			code: "clock_skew";
-			hashKey: HashKey;
-			sortKey?: SortKey;
-			/** Both timestamps are in the transaction order unit: the partition wall clock and the transaction timestamp. */
-			serverTimestampMicros: number;
-			transactionTimestampMicros: number;
-	  }
-	| { code: "update_not_applicable"; hashKey: HashKey; sortKey?: SortKey }
-	/**
-	 * A `set` value evaluated to bytes for this item, and a JSON document cannot hold bytes. It is one
-	 * cause of an inapplicable update, reported on its own because the caller can act on it: a key
-	 * reference is a valid update value for a text key and not for a binary one, and a SQLite function
-	 * can return a blob for one item and text for the next.
-	 */
-	| { code: "update_value_is_bytes"; hashKey: HashKey; sortKey?: SortKey }
-	/**
-	 * A `set` value of `ttlAt` evaluated to a value that is not a whole number greater than zero for
-	 * this item. A missing value is `update_not_applicable`.
-	 */
-	| { code: "update_ttl_invalid"; hashKey: HashKey; sortKey?: SortKey }
-	| { code: "item_too_large"; hashKey: HashKey; sortKey?: SortKey };
 
 /** The codes of the rejections that say a premise of an operation did not hold. */
 export type PremiseRejectionCode =
@@ -189,8 +143,6 @@ export type TransactWriteItemsOptions = {
 	 */
 	executionMode?: TransactWriteExecutionMode;
 };
-
-export type TransactWriteExecutionMode = "standard" | "ordered_per_item";
 
 /**
  * The public result of FokosDB.transactWriteItems. It carries no outcome: this value exists only when

@@ -1,6 +1,7 @@
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import { hash64 } from "../../sharding/hash-primitives.js";
-import type { SkInterval } from "./sk-interval.js";
+import type { SkInterval } from "../../protocol/fokosdb/items.js";
 import { FokosValidationError, VALIDATION_CODES } from "../errors.js";
 
 const encoder = new TextEncoder();

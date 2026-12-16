@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { EXPRESSION_LIMITS, EXPRESSION_NATIVE_TYPES, type ConditionExpression, type ProjectionExpression } from "../types.js";
+import { EXPRESSION_LIMITS } from "../types.js";
+import { type ConditionExpression, EXPRESSION_NATIVE_TYPES, type ProjectionExpression } from "../../protocol/fokosdb/expressions.js";
 
 const condition: ConditionExpression = {
 	op: "and",

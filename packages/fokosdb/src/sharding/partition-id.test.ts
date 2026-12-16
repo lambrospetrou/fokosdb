@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosCompositeKey } from "../protocol/sharding/keys.js";
 import {
 	encodeRangeComponent,
 	identityDepth,
@@ -13,7 +14,8 @@ import {
 } from "./partition-id.js";
 import { FokosRouter } from "./router.js";
 import { asRoutingHash, routingHashSeedOf, defaultRoutingHashSeedResolver, MAX_HASH_DEPTH } from "./hash-primitives.js";
-import { validateTopology, type FokosRouteContext } from "./route-context.js";
+import { validateTopology } from "./route-context.js";
+import type { FokosRouteContext } from "../protocol/sharding/route-context.js";
 import { fokosErrorWith, invariantFailure } from "../../test/errors-matchers.js";
 
 const kb = (s: string) => KeyCodec.encode(s);

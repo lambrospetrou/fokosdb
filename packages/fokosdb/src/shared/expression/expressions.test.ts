@@ -2,13 +2,13 @@ import { runInDurableObject } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { FokosDBPartitionDO } from "../../server/do-partition.js";
 import { testPartitionStub } from "../../../test/stub-helpers.js";
-import type { JsonValue } from "../json-types.js";
+import type { JsonValue } from "../../protocol/fokosdb/json.js";
 import { KeyCodec } from "../../sharding/key-codec.js";
 import { PartitionStore } from "../partition/partition-store.js";
-import type { DataKind } from "../types.js";
+import type { DataKind } from "../../protocol/fokosdb/items.js";
 import { compileConditionExpression } from "./compiler.js";
 import { evaluateConditionPlan } from "./runtime.js";
-import type { ConditionExpression, UpdateExpression } from "./types.js";
+import type { ConditionExpression, UpdateExpression } from "../../protocol/fokosdb/expressions.js";
 import { routingHashFor } from "../../../test/routing-hash.js";
 
 /** The routingHash of a hash key, as the partition stores it. */

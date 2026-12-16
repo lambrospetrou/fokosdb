@@ -21,7 +21,7 @@ import {
 	type FokosDBError,
 } from "./errors-operations.js";
 import { SHARDING_UNAVAILABLE_CODES, SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
-import type { ConditionCheckImage } from "./types.js";
+import type { ConditionCheckImage } from "../protocol/fokosdb/items.js";
 import type { RejectionReason, TransactWriteOperationResult } from "./transaction-api-types.js";
 
 const DEFS = FOKOS_LIBRARY_CODE_TABLES.flatMap((table) => Object.values(table));

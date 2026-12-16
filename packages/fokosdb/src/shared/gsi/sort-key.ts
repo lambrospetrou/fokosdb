@@ -18,7 +18,8 @@
  * ASCII digit. The decoder refuses an unknown flag. `GSI_SORT_KEY_VALUE` in `expression/compiler.ts` reads
  * each flag other than `'!'` as `':'`, so a new flag value also changes that expression.
  */
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import invariant from "../invariant.js";
 
 const NUL = 0x00;

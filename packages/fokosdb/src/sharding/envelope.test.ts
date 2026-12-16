@@ -3,7 +3,7 @@ import { FokosInternalError, FokosError } from "../shared/errors.js";
 import { SHARDING_INTERNAL_CODES } from "./errors.js";
 import { attachRouting, ROUTE_EVIDENCE_MAX_BYTES, RouteCollector, routedError, routeNodeBytes } from "./envelope.js";
 import { KeyCodec } from "./key-codec.js";
-import type { FokosRouteNode, FokosRouting, FokosServedRole } from "./runtime-types.js";
+import type { FokosRouteNode, FokosRouting, FokosServedRole } from "../protocol/sharding/envelope.js";
 
 function node(name: string, role: FokosServedRole = "executed", hashDepth = 0): FokosRouteNode {
 	return { ref: { partitionId: `00${name}`, doName: `t.h.${name}` }, actorId: `actor-${name}`, hashDepth, rangeDepth: 0, role };

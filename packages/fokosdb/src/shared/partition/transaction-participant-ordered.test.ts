@@ -11,7 +11,7 @@ import { fokosErrorWith, invariantFailure } from "../../../test/errors-matchers.
 import { KeyCodec, KeyPairMap } from "../../sharding/key-codec.js";
 import { conditionTree, updateTree } from "../expression/test-fixtures.js";
 import { MAX_ITEM_BYTES, TX_ORDER_TS_UNITS_PER_MS } from "../transaction-limits.js";
-import type { PrepareRequest, TransactionItem, TransactionItemKey } from "../transaction-wire-types.js";
+import type { PrepareRequest, TransactionItem, TransactionItemKey } from "../../protocol/fokosdb/transactions.js";
 import { PartitionStore } from "./partition-store.js";
 import { TransactionParticipant } from "./transaction-participant.js";
 import { routingHashFor } from "../../../test/routing-hash.js";

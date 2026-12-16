@@ -14,7 +14,7 @@ import type { FokosDBPartitionDO } from "../server/do-partition.js";
 import type { FokosDBTransactionCoordinatorDO } from "../server/do-transaction-coordinator.js";
 import type { FokosDBMaterializationDO } from "../server/materialization/do-materialization.js";
 import invariant from "./invariant.js";
-import type { RoutingHash } from "../sharding/hash-primitives.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
 import type { FokosDBAutoAdminDO } from "../server/do-auto-admin.js";
 import type { FokosNamespaceResolver, FokosNamespaceRole } from "./namespaces.js";
 import { routingHashTopologyAdminName, topologyAdminName, type FokosDBStubContext } from "./partition-context.js";

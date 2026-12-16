@@ -1,92 +1,21 @@
-import type { JsonComposite, JsonValue } from "./json-types.js";
-import type { ConditionExpression, ProjectionExpression, UpdateExpression } from "./expression/types.js";
+import type { JsonComposite, JsonValue } from "../protocol/fokosdb/json.js";
+import type { ConditionExpression, ProjectionExpression, UpdateExpression } from "../protocol/fokosdb/expressions.js";
 import type { ProjectedItem } from "./expression/projection.js";
+import type {
+	HashKey,
+	QuerySelect,
+	ReturnValues,
+	ReturnValuesOnConditionCheckFailure,
+	SortKey,
+	UpdateReturnValues,
+} from "../protocol/fokosdb/items.js";
+import type { FokosMeta, OperationMetrics, PartitionMeta } from "../protocol/fokosdb/meta.js";
 
 // ─── Item data kinds ────────────────────────────────────────────────────────────
 
-export type { JsonComposite, JsonPrimitive, JsonValue } from "./json-types.js";
-
 export { EXPRESSION_LIMITS } from "./expression/limits.js";
 export type { ExpressionLimitName } from "./expression/limits.js";
-export { EXPRESSION_NATIVE_TYPES } from "./expression/types.js";
-export type {
-	ConditionExpression,
-	ExpressionNativeType,
-	ExpressionReference,
-	ExpressionValue,
-	ProjectionExpression,
-	UpdateAction,
-	UpdateExpression,
-	UpdateTarget,
-} from "./expression/types.js";
 export type { ProjectedItem, ProjectedValue } from "./expression/projection.js";
-
-// ONE source of truth: the array. The on-disk `data_kind` column stores the compact integer code =
-// the array index; the TS/public discriminant is the readable string literal. Both lookups are index
-// math (`DATA_KINDS.indexOf(kind)` / `DATA_KINDS[code]`), so nothing can drift.
-//
-// ATTENTION: NEVER change the order of this array. The index is the on-disk code, so reordering would break existing data.
-export const DATA_KINDS = ["bytes", "text", "json"] as const; // index = on-disk code
-export type DataKind = (typeof DATA_KINDS)[number]; // "bytes" | "text" | "json"
-
-/**
- * "all_old" returns the item image when the condition fails. In a `transactWriteItems` with
- * "ordered_per_item" mode, the image can show the state that the earlier operations of the same
- * transaction left. The transaction cancelled, so that state never committed.
- */
-export type ReturnValuesOnConditionCheckFailure = "none" | "all_old";
-
-/** What a `putItem` or `deleteItem` that succeeds returns in `item`: nothing, or the old item. */
-export type ReturnValues = "none" | "all_old";
-
-/** What an `updateItem` that succeeds returns in `item`: nothing, the old item, or the new item. */
-export type UpdateReturnValues = "none" | "all_old" | "all_new";
-
-/**
- * Empty by default, so `HashKey`/`SortKey` below are `string | Uint8Array` for every caller. An
- * application that only ever uses one of the two can narrow both across its whole codebase — every
- * FokosDB method, and every type this package exports that carries a key — by augmenting this
- * interface once, via TypeScript module augmentation on the client entry point:
- *
- * ```ts
- * import "fokosdb/client";
- *
- * declare module "fokosdb/client" {
- *   interface FokosTypeOverrides {
- *     HashKey: string;
- *     SortKey: string;
- *   }
- * }
- * ```
- *
- * The `import` line is not optional: without it, this file has no top-level import/export, so
- * TypeScript treats the `declare module` block as a brand new ambient module instead of an
- * augmentation of the real one — silently replacing every other export of "fokosdb/client" with
- * nothing but this interface.
- *
- * This is a compile-time narrowing only: `putItem`/`getItem`/etc. still accept and validate
- * `string | Uint8Array` at runtime regardless of this interface.
- */
-export interface FokosTypeOverrides {}
-
-export type HashKey = FokosTypeOverrides extends { HashKey: infer H } ? H : string | Uint8Array;
-export type SortKey = FokosTypeOverrides extends { SortKey: infer S } ? S : string | Uint8Array;
-
-export type ConditionCheckImageOf<D> = {
-	hashKey: HashKey;
-	sortKey?: SortKey;
-	data: D;
-	kind: DataKind;
-	version: number;
-	/** Epoch UTC seconds. Absent when the item has no expiry instant. */
-	ttlAt?: number;
-};
-
-/** Wire variant. json data is JSON text, which db.ts parses once at the public boundary. */
-export type ConditionCheckImageEncoded = ConditionCheckImageOf<string | Uint8Array>;
-
-/** Public variant, surfaced by db.ts. */
-export type ConditionCheckImage = ConditionCheckImageOf<string | Uint8Array | JsonValue>;
 
 // Encoded for the wire / store WRITE — JSON already stringified at the db.ts boundary, so the DO
 // only ever sees `string | Uint8Array`. JSON text → store as jsonb(data)
@@ -285,60 +214,11 @@ export type GetItemProjectedResult<T = never> = {
 	meta: SinglePartitionMeta;
 };
 
-/** One partition that ran a request. */
-export type PartitionMeta = {
-	/** The DurableObjectId of the partition, 64 hex characters. */
-	servedByActorId: string;
-	/** The name of the partition. Absent when the client does not know it. */
-	servedByActorName?: string;
-	/** FOR DEBUGGING ONLY. The depth in the hash tree. Absent for a range partition, which has no hash depth. */
-	hashDepth?: number;
-	/** FOR DEBUGGING ONLY. The depth in the range tree. Absent for a hash partition, which has no range depth. */
-	rangeDepth?: number;
-	/** Absent when the partition did not answer, or when its answer carries no counts. */
-	rowsRead?: number;
-	/** Absent when the partition did not answer, or when its answer carries no counts. */
-	rowsWritten?: number;
-	/** Absent when the partition did not answer, or when its answer carries no counts. */
-	databaseSize?: number;
-};
-
-/** The `meta` of every result and every error of a FokosDB method. */
-export type FokosMeta<P extends PartitionMeta = PartitionMeta> = {
-	/** The partition-to-partition forwards of the whole request. */
-	forwardCount: number;
-	/** One entry for each partition that ran the request. */
-	partitions: P[];
-	/** The transaction coordinator that answered. Present only on the coordinator path of `transactWriteItems`. */
-	txCoordinator?: PartitionMeta;
-};
-
 /** An entry with every count, for a result where every partition answered. */
 export type AnsweredPartitionMeta = PartitionMeta & OperationMetrics;
 
 /** The `meta` of a method that one partition runs. */
 export type SinglePartitionMeta = FokosMeta<AnsweredPartitionMeta> & { partitions: [AnsweredPartitionMeta] };
-
-/**
- * The entry that a partition writes about itself into its answer. It holds no name and no partition ID,
- * because both can hold the keys, so the size of an entry does not depend on the keys.
- */
-export type WirePartitionMeta = {
-	actorId: string;
-	/** Absent in the entry that a range partition writes. */
-	hashDepth?: number;
-	/** Absent in the entry that a hash partition writes. */
-	rangeDepth?: number;
-	rowsRead?: number;
-	rowsWritten?: number;
-	databaseSize?: number;
-};
-
-export type OperationMetrics = {
-	rowsRead: number;
-	rowsWritten: number;
-	databaseSize: number;
-};
 
 // ─── queryItems public API ────────────────────────────────────────────────────
 
@@ -359,9 +239,6 @@ export interface ItemQuerier {
 	queryItems<T = never>(opts: QueryItemsOptions & { projection?: undefined }): Promise<QueryItemsResult<T>>;
 	queryItems<T = never>(opts: QueryItemsOptions): Promise<QueryItemsResult<T> | QueryItemsProjectedResult<T>>;
 }
-
-/** The selection of a queryItems page: materialized items, or the matched count only. */
-export type QuerySelect = "projection" | "count";
 
 // The field names what the list contains: `queries` here, `items` on the two transaction methods.
 export type QueryItemsOptions = {

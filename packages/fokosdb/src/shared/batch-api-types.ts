@@ -4,10 +4,12 @@
  * its own item. Nothing here describes the wire: the partition RPC types live with the item RPC types
  * in `server/do-partition.ts`.
  */
-import type { ConditionExpression, ProjectionExpression } from "./expression/types.js";
-import type { JsonComposite } from "./json-types.js";
+import type { ConditionExpression, ProjectionExpression } from "../protocol/fokosdb/expressions.js";
+import type { JsonComposite } from "../protocol/fokosdb/json.js";
 import type { ConditionFailedReason } from "./transaction-api-types.js";
-import type { FokosMeta, HashKey, ItemKey, ReadResultItem, ReturnValuesOnConditionCheckFailure, SortKey } from "./types.js";
+import type { ItemKey, ReadResultItem } from "./types.js";
+import type { FokosMeta } from "../protocol/fokosdb/meta.js";
+import type { BatchUnprocessedCode, HashKey, ReturnValuesOnConditionCheckFailure, SortKey } from "../protocol/fokosdb/items.js";
 import type { FokosPlatform } from "./platform.js";
 import type { FokosDBRetryOptions } from "../client/db.js";
 
@@ -29,12 +31,6 @@ export type BatchGetItemsOptions<Ts extends readonly unknown[] = never[]> = {
 	 */
 	maxResponseBytes?: number;
 };
-
-/**
- * `code` is the code of a FokosDB error, or `response_too_large` when the item did not fit in
- * `maxResponseBytes`. The set of codes is open: narrow a known error code with `FOKOS_DB_CODES`.
- */
-export type BatchUnprocessedCode = string;
 
 /**
  * The answer for one key of `batchGetItems`. `partitionIndex` is the index of the partition of the

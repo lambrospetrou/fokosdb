@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { FokosDB } from "../src/client/db.js";
 import { CORE_INTERNAL_CODES, FokosError } from "../src/shared/errors.js";
-import type { UpdateExpression } from "../src/shared/types.js";
+import type { UpdateExpression } from "../src/protocol/fokosdb/expressions.js";
 import type { TxOp } from "./controlled-partition-do.js";
 import {
 	controlledCoordinator,

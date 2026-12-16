@@ -27,7 +27,7 @@
  * parameters, not through the SQL text.
  */
 
-import type { JsonPrimitive } from "../json-types.js";
+import type { JsonPrimitive } from "../../protocol/fokosdb/json.js";
 import { materializeExpressionBindings } from "./bindings.js";
 import { decodeByteLiteral } from "./byte-literal.js";
 import { ExpressionError } from "./errors.js";
@@ -72,7 +72,7 @@ import {
 	validateUpdateExpression,
 } from "./semantic.js";
 import { joinBalanced } from "./sql-join.js";
-import { DATA_KINDS } from "../types.js";
+import { DATA_KINDS } from "../../protocol/fokosdb/items.js";
 import type {
 	ConditionExpression,
 	ExpressionReference,
@@ -81,7 +81,7 @@ import type {
 	UpdateAction,
 	UpdateExpression,
 	UpdateTarget,
-} from "./types.js";
+} from "../../protocol/fokosdb/expressions.js";
 import { utf8WithinLimit } from "./utf8.js";
 
 type CompileContext = {

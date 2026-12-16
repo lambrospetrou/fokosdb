@@ -3,7 +3,7 @@
  * classify with this function, so an error gets the same outcome wherever it lands.
  */
 import { routedError } from "../sharding/envelope.js";
-import type { BatchUnprocessedCode } from "./batch-api-types.js";
+import type { BatchUnprocessedCode } from "../protocol/fokosdb/items.js";
 import {
 	FokosError,
 	FokosInternalError,

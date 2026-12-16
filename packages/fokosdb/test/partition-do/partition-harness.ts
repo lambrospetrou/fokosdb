@@ -6,12 +6,12 @@ import { testControlledPartitionStub, testPartitionStubOf } from "../stub-helper
 import { env } from "cloudflare:workers";
 import { namespaceFingerprint } from "../../src/shared/namespaces.js";
 import type { ControlledPartitionDO } from "../controlled-partition-do.js";
-import type { GetItemRpcRequest, PutItemRpcRequest } from "../../src/server/do-partition.js";
+import type { GetItemRpcRequest, PutItemRpcRequest } from "../../src/protocol/fokosdb/items.js";
 import { DEFAULT_PARTITION_CONFIG } from "../../src/server/host-config.js";
 import invariant from "../../src/shared/invariant.js";
 import { FokosError, UNAVAILABLE_CODES } from "../../src/shared/errors.js";
 import type { PromotedKeyStatus } from "../../src/shared/partition/partition-store.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import {
 	PartitionIdHelper,
@@ -23,7 +23,8 @@ import {
 } from "../../src/sharding/partition-id.js";
 import { FokosRouter } from "../../src/sharding/router.js";
 import { childDigit, hashDigits } from "../hash-digits.js";
-import { routingHashOf, type RoutingHash } from "../../src/sharding/hash-primitives.js";
+import { routingHashOf } from "../../src/sharding/hash-primitives.js";
+import type { RoutingHash } from "../../src/protocol/sharding/keys.js";
 import { PartialRangeTopology } from "../../src/sharding/partial-range-topology.js";
 import { FOKOS_KV_KEYS, FokosShardingStore } from "../../src/sharding/sharding-store.js";
 import type { SplitStatusView } from "../../src/server/do-partition.js";

@@ -9,7 +9,7 @@
 import { systemPlatform, type FokosPlatform } from "../src/shared/platform.js";
 import { FokosDBTransactionCoordinatorDO } from "../src/server/do-transaction-coordinator.js";
 import type { TransactionCoordinatorDOConfigOverrides } from "../src/server/host-config.js";
-import type { RecoverTransactionRequest, RecoverTransactionResult } from "../src/shared/transaction-wire-types.js";
+import type { RecoverTransactionRequest, RecoverTransactionResult } from "../src/protocol/fokosdb/transactions.js";
 
 /**
  * The answer of `recoverTransactionForParticipant` in place of its work. With `hold`, each call waits

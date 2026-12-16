@@ -1,17 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
 import type { RoutingHashSeedResolver } from "../../sharding/hash-primitives.js";
-import {
-	baseTableName,
-	fokosDBRoutingHashSeedResolverOf,
-	type FokosDBPolicy,
-	type FokosDBRouteContext,
-} from "../../shared/partition-context.js";
+import { baseTableName, fokosDBRoutingHashSeedResolverOf } from "../../shared/partition-context.js";
+import type { FokosDBPolicy, FokosDBRouteContext } from "../../protocol/fokosdb/policy.js";
 import { FokosShardingRuntime } from "../../sharding/runtime.js";
 import { systemPlatform, type FokosPlatform } from "../../shared/platform.js";
 import { INIT_RETRY_ALARM_MS } from "../../sharding/scheduler.js";
 import type { FokosRuntimeConfigOverrides } from "../../sharding/runtime-config.js";
-import type { FokosEnvelope, FokosLifecycle, FokosLocalCall, FokosOperations, FokosShardingHooks } from "../../sharding/runtime-types.js";
-import type { FokosShardingAction, FokosShardingActions, FokosShardingRpc } from "../../sharding/repartition-types.js";
+import type { FokosLifecycle, FokosLocalCall, FokosOperations, FokosShardingHooks } from "../../sharding/runtime-types.js";
+import type { FokosEnvelope } from "../../protocol/sharding/envelope.js";
+import type { FokosShardingRpc } from "../../sharding/repartition-types.js";
+import type { FokosShardingAction, FokosShardingActions } from "../../protocol/sharding/control.js";
 import { promotedRoutingHashOf } from "../../sharding/repartition-slice.js";
 import { identityDepth } from "../../sharding/partition-id.js";
 import { materializationStubByName, partitionStubByName } from "../../shared/do-stubs.js";
@@ -33,12 +31,12 @@ import {
 } from "../../shared/errors.js";
 import { SHARDING_INTERNAL_CODES } from "../../sharding/errors.js";
 import { classifyBatchFailure } from "../../shared/batch-failure.js";
-import { mergeBatchParts, withOffset, type BatchFailure } from "../../shared/batch-merge.js";
+import { mergeBatchParts, withOffset } from "../../shared/batch-merge.js";
 import { ADMISSION_MARGIN } from "../../shared/transaction-limits.js";
-import type { WirePartitionMeta } from "../../shared/types.js";
-import type { KeyBytes } from "../../sharding/key-codec.js";
+import type { WirePartitionMeta } from "../../protocol/fokosdb/meta.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import { resolveMaterializationConfig, type MaterializationDOConfig, type MaterializationDOConfigOverrides } from "../host-config.js";
-import { MaterializationStore, type LatestImage, type TargetPositions } from "./materialization-store.js";
+import { MaterializationStore, type TargetPositions } from "./materialization-store.js";
 import { MaterializationCleanup } from "./materialization-cleanup.js";
 import { MaterializationMigrationHost } from "./materialization-migration-host.js";
 import { maxSplitBytes, promotionFloor, SplitPlanner } from "../../shared/partition/split-planner.js";
@@ -50,8 +48,9 @@ import {
 	type FokosTargetDefinition,
 	type PushSinkTargetDefinition,
 } from "./targets.js";
+import type { ApplyLatestImagesRequest, ApplyLatestImagesResponse } from "../../protocol/fokosdb/materialization.js";
+import type { MaterializationMethods, MaterializationOps } from "../../protocol/fokosdb/operations.js";
 
-export type { LatestImage } from "./materialization-store.js";
 export type {
 	FokosTargetDefinition,
 	GsiTargetDefinition,
@@ -64,44 +63,13 @@ export type {
 /** The host job that starts the target runner again after a restart, an eviction, a backoff, or a probe time. */
 const JOB_TARGET_PUSH = "target_push";
 
-/** An ancestor that a split child names, so that each receiver rejects the late calls of that ancestor. */
-export type AncestorFence = {
-	/** The `DurableObjectId` of the ancestor, as `DurableObjectId.toString()` gives it. */
-	ancestorId: string;
-	minEpoch: number;
-};
-
-/** One export call of a base partition. Its items are the latest images of the changed base items. */
-export type ApplyLatestImagesRequest = {
-	/** The `DurableObjectId` of the sending base partition, as `DurableObjectId.toString()` gives it. */
-	producerId: string;
-	/** The export epoch of the producer. A receiver that stored a higher epoch applies nothing. */
-	epoch: number;
-	ancestorFences: readonly AncestorFence[];
-	items: LatestImage[];
-};
-
-/**
- * The answer for each item, by its `opIndex`. An acknowledged item needs no new export at the revision
- * that the call carried: the receiver applied it now, applied it before, or holds a newer revision. A
- * failed item applied nothing, except an item that is `unknown`.
- */
-export type ApplyLatestImagesResponse = {
-	acknowledged: Array<{ opIndex: number; partitionIndex: number }>;
-	failed: BatchFailure[];
-	partitions: WirePartitionMeta[];
-};
-
-export type MaterializationOps = {
-	applyLatestImages: { req: ApplyLatestImagesRequest; res: ApplyLatestImagesResponse };
-};
-
-type MaterializationRpc = FokosShardingRpc & {
-	[K in keyof MaterializationOps]: (
-		ctx: FokosDBRouteContext,
-		req: MaterializationOps[K]["req"],
-	) => Promise<FokosEnvelope<MaterializationOps[K]["res"]>>;
-};
+type MaterializationRpc = FokosShardingRpc &
+	MaterializationMethods & {
+		[K in keyof MaterializationOps]: (
+			ctx: FokosDBRouteContext,
+			req: MaterializationOps[K]["req"],
+		) => Promise<FokosEnvelope<MaterializationOps[K]["res"]>>;
+	};
 
 /**
  * The latest image of each changed base item of a table, in the shard group `fokos.m.<tableName>.<fp(ns)>`. It

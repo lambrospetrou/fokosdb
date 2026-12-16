@@ -1,60 +1,65 @@
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { DurableObject } from "cloudflare:workers";
+import type { WirePartitionMeta } from "../protocol/fokosdb/meta.js";
 import type {
+	BatchFailure,
+	BatchGetItemsRpcRequest,
+	BatchGetItemsRpcResponse,
+	BatchWriteItemsRpcRequest,
+	BatchWriteItemsRpcResponse,
+	CustomOperationRpcRequest,
+	CustomOperationRpcResponse,
 	DataKind,
-	OperationMetrics,
-	QuerySelect,
-	ReturnValues,
-	ReturnValuesOnConditionCheckFailure,
-	UpdateReturnValues,
-	WirePartitionMeta,
-} from "../shared/types.js";
-import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "../shared/expression/types.js";
-import type { ProjectedWireRow } from "../shared/expression/projection.js";
+	DeleteItemRpcRequest,
+	DeleteItemRpcResponse,
+	GetItemRpcItem,
+	GetItemRpcRequest,
+	GetItemRpcResponse,
+	ItemImageRead,
+	ItemRpcPartitions,
+	PutItemRpcRequest,
+	PutItemRpcResponse,
+	QueryItemsRpcRequest,
+	QueryItemsRpcResponse,
+	ScanCursor,
+	ScanItemsRpcRequest,
+	ScanItemsRpcResponse,
+	UpdateItemRpcRequest,
+	UpdateItemRpcResponse,
+} from "../protocol/fokosdb/items.js";
+import type { ConditionExpression, ProjectionExpression } from "../protocol/fokosdb/expressions.js";
 import type {
-	CancelRequest,
-	CancelResponse,
-	CommitRequest,
-	CommitResponse,
 	AdminForceResolveTransactionRequest,
-	AdminForceResolveTransactionResponse,
+	CancelRequest,
+	CommitRequest,
 	IndexedReadItemEncoded,
 	ParticipantOperationResultEncoded,
 	PrepareRequest,
 	PrepareResponse,
 	ReadForTransactionRequest,
-	ReadForTransactionResponse,
 	ReadSnapshotRequest,
-	ReadSnapshotResponse,
-	RejectionReasonEncoded,
 	SingleShotRequest,
-	SingleShotResponse,
 	TransactionItemKey,
 	TransactionPartitionsAnswer,
-} from "../shared/transaction-wire-types.js";
-import type { FokosPartitionIdentity, FokosPartitionRef } from "../sharding/route-context.js";
+} from "../protocol/fokosdb/transactions.js";
+import type { FokosPartitionIdentity } from "../sharding/route-context.js";
+import type { FokosPartitionRef } from "../protocol/sharding/route-context.js";
 import {
 	coordinatorShardGroup,
 	fokosDBRoutingHashSeedResolverOf,
 	isGsiShardGroup,
 	materializationTableConfig,
-	type FokosDBPolicy,
-	type FokosDBRouteContext,
 } from "../shared/partition-context.js";
+import type { FokosDBLimits, FokosDBPolicy, FokosDBRouteContext } from "../protocol/fokosdb/policy.js";
 import { identityDepth } from "../sharding/partition-id.js";
-import { KeyCodec, type KeyBytes } from "../sharding/key-codec.js";
-import type { RoutingHash, RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
+import { KeyCodec } from "../sharding/key-codec.js";
+import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import type { RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import type { SplitType } from "../sharding/types.js";
 import invariant from "../shared/invariant.js";
 import { estimateItemBytes, estimateProjectedRowBytes, estimateReadItemBytes } from "../shared/partition/item-wire-bytes.js";
-import {
-	PartitionStore,
-	type ItemImageRead,
-	type QueryWireItem,
-	type ScanCursor,
-	type PromotedKeyStatus,
-} from "../shared/partition/partition-store.js";
-import type { RepartitionState } from "../sharding/sharding-store.js";
+import { PartitionStore, type PromotedKeyStatus } from "../shared/partition/partition-store.js";
+import type { FokosImportState, FokosShardingAction, FokosShardingActions, RepartitionState } from "../protocol/sharding/control.js";
 import {
 	ownsByHashKey,
 	parseCoordinatorRef,
@@ -70,7 +75,6 @@ import { FokosShardingRuntime } from "../sharding/runtime.js";
 import { INIT_RETRY_ALARM_MS } from "../sharding/scheduler.js";
 import type { FokosRuntimeConfigOverrides } from "../sharding/runtime-config.js";
 import type {
-	FokosEnvelope,
 	FokosPartFailure,
 	FokosPart,
 	FokosLifecycle,
@@ -79,16 +83,15 @@ import type {
 	FokosSpan,
 	FokosVisit,
 	FokosShardingHooks,
-	FokosStoragePosition,
 } from "../sharding/runtime-types.js";
-import type { FokosImportState, FokosShardingAction, FokosShardingActions, FokosShardingRpc } from "../sharding/repartition-types.js";
+import type { FokosEnvelope } from "../protocol/sharding/envelope.js";
+import type { FokosShardingRpc } from "../sharding/repartition-types.js";
 import {
 	clipToChildRange,
 	cursorFallsInChild,
 	isChildFullyBeforeCursor,
 	makeBoundaryCursor,
 	rangeIntersects,
-	type SkInterval,
 } from "../shared/query/sk-interval.js";
 import { QueryPageBudget } from "../shared/query/page-budget.js";
 import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
@@ -100,7 +103,7 @@ import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceRe
 import { hostNamespaceResolver } from "./host-namespaces.js";
 import { FokosShardingClient } from "../sharding/client.js";
 import { MaterializationExporter, type ExportCall, type ExportItemOutcome } from "../shared/partition/materialization-export.js";
-import type { MaterializationOps } from "./materialization/do-materialization.js";
+import type { MaterializationOps, PartitionWireOps } from "../protocol/fokosdb/operations.js";
 import { TopologyCacheMemo } from "./topology-cache-memo.js";
 import { topologyCacheFor } from "../shared/topology-hooks.js";
 import { adminOutboxFor } from "./admin-outbox.js";
@@ -118,7 +121,6 @@ import {
 	ttlSourcesError,
 	txOrderTimestampNow,
 	validateTransactResponseBytes,
-	type FokosDBLimits,
 } from "../shared/transaction-limits.js";
 import {
 	checkCustomOperations,
@@ -145,163 +147,9 @@ import { CONDITION_CHECK_CODES } from "../shared/errors-operations.js";
 import type { ConditionEvaluationResult } from "../shared/expression/runtime.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES } from "../sharding/errors.js";
 import { classifyBatchFailure } from "../shared/batch-failure.js";
-import { mergeBatchParts, withOffset, type BatchFailure } from "../shared/batch-merge.js";
+import { mergeBatchParts, withOffset } from "../shared/batch-merge.js";
 import { fitBatchResponse } from "../shared/batch-response.js";
-
-// ─── item RPC types ───────────────────────────────────────────────────────────
-
-/**
- * Wire types for the item RPCs (db.ts → FokosDBPartitionDO). Keys are canonical KeyBytes, encoded at the
- * db.ts entry, and `sortKey` is always present — the empty KeyBytes ([]) is the absent sentinel.
- * This matches the transaction and query RPCs, so every key crossing into a DO has one form.
- *
- * No response carries a key: `db.ts` answers with the caller's own keys, which are the only ones the
- * caller can recognise. No response carries a routing fact either: the envelope around it does. Each
- * response carries the entry of the partition that ran it, with its counts.
- */
-export type ItemRpcKeys = { hashKey: KeyBytes; sortKey: KeyBytes };
-
-/** The entry of the one partition that ran an item RPC. */
-export type ItemRpcPartitions = [WirePartitionMeta & OperationMetrics];
-
-export type PutItemRpcRequest = ItemRpcKeys & {
-	/** Encoded at the db.ts boundary (json ⇒ JSON text). */
-	data: string | Uint8Array;
-	kind: DataKind;
-	ttlAt?: number;
-	condition?: ConditionExpression;
-	returnValuesOnConditionCheckFailure?: ReturnValuesOnConditionCheckFailure;
-	returnValues?: ReturnValues;
-};
-
-/**
- * The old item or the new item of a write that asked for it in `returnValues`: the row that the
- * partition read before or after the write. It has no keys, because db.ts has them, and db.ts drops
- * `imageBytes`.
- */
-export type WriteImageItem = NonNullable<ItemImageRead["row"]>;
-
-export type PutItemRpcResponse =
-	| { outcome: "ok"; version: number; old?: WriteImageItem; partitions: ItemRpcPartitions }
-	| { outcome: "rejected"; reason: RejectionReasonEncoded; partitions: ItemRpcPartitions };
-
-export type DeleteItemRpcRequest = ItemRpcKeys & {
-	condition?: ConditionExpression;
-	returnValuesOnConditionCheckFailure?: ReturnValuesOnConditionCheckFailure;
-	returnValues?: ReturnValues;
-};
-
-export type DeleteItemRpcResponse =
-	| { outcome: "ok"; deleted: boolean; old?: WriteImageItem; partitions: ItemRpcPartitions }
-	| { outcome: "rejected"; reason: RejectionReasonEncoded; partitions: ItemRpcPartitions };
-
-export type UpdateItemRpcRequest = ItemRpcKeys & {
-	update: UpdateExpression;
-	ttlAt?: number;
-	condition?: ConditionExpression;
-	returnValuesOnConditionCheckFailure?: ReturnValuesOnConditionCheckFailure;
-	returnValues?: UpdateReturnValues;
-};
-
-/** At most one of `old` and `new` is present: the image that `returnValues` asked for. */
-export type UpdateItemRpcResponse =
-	| { outcome: "ok"; version: number; old?: WriteImageItem; new?: WriteImageItem; partitions: ItemRpcPartitions }
-	| { outcome: "rejected"; reason: RejectionReasonEncoded; partitions: ItemRpcPartitions };
-
-export type GetItemRpcRequest = ItemRpcKeys & { projection?: readonly ProjectionExpression[] };
-
-// json data is JSON text here; db.ts parses it once at the public boundary. The type is free of the
-// recursive JsonValue so the Workers-RPC type machinery does not instantiate infinitely deep.
-//
-// A projected read carries only the positional row, because the public result of a projection is
-// only its record.
-export type GetItemRpcItem =
-	| { data: string | Uint8Array; kind: DataKind; ttlAt?: number; version: number }
-	| { projected: ProjectedWireRow };
-
-export type GetItemRpcResponse =
-	| { found: true; item: GetItemRpcItem; partitions: ItemRpcPartitions }
-	| { found: false; partitions: ItemRpcPartitions };
-
-// ─── batch item RPC types ─────────────────────────────────────────────────────
-
-/**
- * Wire types for the batch item RPCs. Each item carries its `opIndex`, the position of the item in the
- * batch, and every answer names its items by `opIndex` and carries no key: `db.ts` builds the public
- * results from its own request. An answer lists its partitions as a `group` answer does, and each
- * `partitionIndex` points into that list.
- */
-export type BatchGetItemsRpcRequest = {
-	items: Array<{ opIndex: number; hashKey: KeyBytes; sortKey: KeyBytes; projection?: readonly ProjectionExpression[] }>;
-	/** The projection of each item that has no projection of its own. */
-	projection?: readonly ProjectionExpression[];
-	/** The `maxResponseBytes` of the batch. Every part gets the same value. */
-	maxResponseBytes: number;
-};
-
-export type BatchGetItemsRpcResponse = {
-	/** `bytes` is the estimate of the size of `item`, which `fitBatchResponse` adds up. */
-	found: Array<{ opIndex: number; item: GetItemRpcItem; bytes: number; partitionIndex: number }>;
-	notFound: Array<{ opIndex: number; partitionIndex: number }>;
-	failed: BatchFailure[];
-	partitions: WirePartitionMeta[];
-};
-
-export type BatchWriteRpcItem = {
-	opIndex: number;
-	hashKey: KeyBytes;
-	sortKey: KeyBytes;
-	condition?: ConditionExpression;
-	returnValuesOnConditionCheckFailure?: ReturnValuesOnConditionCheckFailure;
-} & ({ operation: "put"; data: string | Uint8Array; kind: DataKind; ttlAt?: number } | { operation: "delete" });
-
-export type BatchWriteItemsRpcRequest = { items: BatchWriteRpcItem[] };
-
-// ─── custom operation RPC types ───────────────────────────────────────────────
-
-/** The route key of a custom operation, encoded. The partition that owns the key runs the handler. */
-export type CustomOperationRoute = { kind: "key"; hashKey: KeyBytes; sortKey: KeyBytes };
-
-/** The RPC request of `apiCustom`. `req` is the request of the handler, in the format of the application. */
-export type CustomOperationRpcRequest = { name: string; route: CustomOperationRoute; req: unknown };
-
-/** The RPC response of `apiCustom`: the value of the handler, and the meta of the partition that ran it. */
-export type CustomOperationRpcResponse = { value: unknown; partitions: ItemRpcPartitions };
-
-/**
- * One entry of a GSI write. `hashKey` is the GSI hash key and `sortKey` is the stored physical sort key
- * (`gsiItemSortKey`), so that the runtime routes the entry as any other item.
- */
-export type GsiWriteEntry = { opIndex: number; hashKey: KeyBytes; sortKey: KeyBytes } & (
-	| { op: "put"; data: string | Uint8Array; kind: DataKind; ttlAt?: number; baseRevision: number }
-	| { op: "delete" }
-);
-
-/** An ancestor of the producer whose late calls the receiver must reject. */
-export type GsiProducerFence = { ancestorId: string; minEpoch: number };
-
-/** A write of one `FokosDBMaterializationDO` to a GSI table. Only `FokosDBMaterializationDO` sends it. */
-export type GsiWriteEntriesRequest = {
-	/** The `DurableObjectId` of the producer, as `DurableObjectId.toString()` gives it. */
-	producerId: string;
-	/** The epoch of the producer. A receiver that stored a higher epoch applies nothing. */
-	epoch: number;
-	ancestorFences: readonly GsiProducerFence[];
-	items: GsiWriteEntry[];
-};
-
-export type GsiWriteEntriesResponse = {
-	applied: Array<{ opIndex: number; partitionIndex: number }>;
-	failed: BatchFailure[];
-	partitions: WirePartitionMeta[];
-};
-
-export type BatchWriteItemsRpcResponse = {
-	appliedPuts: Array<{ opIndex: number; version: number; partitionIndex: number }>;
-	appliedDeletes: Array<{ opIndex: number; deleted: boolean; partitionIndex: number }>;
-	failed: BatchFailure[];
-	partitions: WirePartitionMeta[];
-};
+import type { GsiWriteEntriesRequest, GsiWriteEntriesResponse } from "../protocol/fokosdb/materialization.js";
 
 /**
  * The answer of `conditionalWrite`. `image` is present only when the caller asked for it and the item
@@ -311,99 +159,7 @@ type ConditionalWriteResult<W> =
 	| { outcome: "rejected"; conditionRes: ConditionEvaluationResult; image?: ItemImageRead }
 	| { outcome: "ok"; writeRes: W; conditionRes: ConditionEvaluationResult | null; old?: ItemImageRead; newImage?: ItemImageRead };
 
-export type { BatchFailure } from "../shared/batch-merge.js";
-
-// ─── queryItems internal types ────────────────────────────────────────────────
-
-export type { SkInterval } from "../shared/query/sk-interval.js";
-export type { ScanCursor } from "../shared/partition/partition-store.js";
-export type { ProjectedWireRow } from "../shared/expression/projection.js";
-
-export type QueryItemsRpcRequest = {
-	hashKey: KeyBytes;
-	interval: SkInterval;
-	direction: "asc" | "desc";
-	remainingEvaluatedItems: number;
-	remainingEvaluatedBytes: number;
-	remainingResponseBytes: number;
-	/** Leaf partitions this request may still visit before it stops with a boundary cursor. Bounds the cross-DO fan-out of one page. */
-	remainingPartitionVisits: number;
-	/** True until any leaf of the page materialized an item. Lets the first item of a page exceed the response budget. */
-	allowOversizedFirstItem: boolean;
-	cursor: ScanCursor | null;
-	select: QuerySelect;
-	/** The filter and the projection, as expression trees, or null for a request with neither. */
-	plan: QueryExpressions | null;
-};
-
-/** The entry of one leaf scan, with its counts. `itemCount` is the number of items of the response that the leaf gave. */
-export type LeafMetrics = WirePartitionMeta & OperationMetrics & { itemCount: number };
-
-export type QueryItemsRpcResponse = {
-	/** One shape per request: complete items, or positional projected rows. The client narrows by the plan it sent. */
-	items: Array<QueryWireItem | ProjectedWireRow>;
-	/** Matched items in this response. */
-	count: number;
-	/** Evaluated items in this response. */
-	scannedCount: number;
-	/** Stored bytes of the evaluated items, charged to the evaluated-byte budget. */
-	evaluatedBytes: number;
-	/** Estimated RPC bytes of the materialized items, charged to the response-byte budget. */
-	responseBytes: number;
-	/** SQL result rows that the leaf scans consumed in JavaScript. */
-	rowsReturned: number;
-	/** The last candidate that entered the logical page, or null when none did. */
-	lastEvaluatedCursor: ScanCursor | null;
-	nextCursor: ScanCursor | null;
-	/**
-	 * Leaf-only: hash leaves and non-split range partitions that scanned rows, in visit order. The items of
-	 * a leaf are one contiguous block of `items`. Routers appear in the envelope only.
-	 */
-	partitions: LeafMetrics[];
-};
-
-/** A scan of the storage interval `[start, end)`, which crosses routingHashes. */
-export type ScanItemsRpcRequest = {
-	/** The first position of the scan, inclusive. The position after a key is `(routingHash, hk, KeyCodec.after(sk))`. */
-	start: FokosStoragePosition;
-	/** The end of the scan, exclusive: the end of the segment or of the root of `start`. Null at the end of the table. */
-	end: FokosStoragePosition | null;
-	remainingEvaluatedItems: number;
-	remainingEvaluatedBytes: number;
-	remainingResponseBytes: number;
-	remainingPartitionVisits: number;
-	allowOversizedFirstItem: boolean;
-	select: QuerySelect;
-	plan: QueryExpressions | null;
-};
-
-export type ScanItemsRpcResponse = {
-	items: Array<QueryWireItem | ProjectedWireRow>;
-	count: number;
-	scannedCount: number;
-	/** Stored bytes of the evaluated items, charged to the evaluated-byte budget. */
-	evaluatedBytes: number;
-	/** Estimated RPC bytes of the materialized items, charged to the response-byte budget. */
-	responseBytes: number;
-	rowsReturned: number;
-	/** The entry of the partition that read the slice. */
-	partitions: LeafMetrics[];
-	/** The key of the last row that the scan evaluated. Null when it evaluated no row. */
-	lastEvaluated: { hk: KeyBytes; sk: KeyBytes } | null;
-	/**
-	 * The position where the scan continues, inclusive, or null when it read the whole interval. A budget,
-	 * the visit budget, or the limit of a plan stops the scan before the end of the interval.
-	 */
-	next: FokosStoragePosition | null;
-	/**
-	 * True when a budget or the visit budget stopped the scan at `next`: the page ends there. False when
-	 * the scan read the whole interval, or when the limit of a plan stopped it and the page continues.
-	 * A row that does not fit the remaining bytes stops the scan, and leaves the budget not exhausted.
-	 */
-	budgetStopped: boolean;
-};
-
-export type { FokosPartitionRef } from "../sharding/repartition-types.js";
+// ─── the test view ────────────────────────────────────────────────────────────
 
 export type DebugForcePromoteKeyRequest = { hashKey: KeyBytes };
 
@@ -413,8 +169,6 @@ export type DebugForcePromoteKeyResponse = {
 	/** The key's promotion status after the call. */
 	status: PromotedKeyStatus | undefined;
 };
-
-// ─── the test view ────────────────────────────────────────────────────────────
 
 /** The split lifecycle as the partition suites read it. Derived from the runtime on every call, and never stored. */
 export type SplitStatusView =
@@ -442,26 +196,13 @@ export type PartitionStatusView = {
 /** The one span of a query: the interval of its hash key. */
 export type QueryItemsSpan = Extract<FokosSpan, { kind: "interval" }>;
 
-/** The operations of the partition. The registry, `dispatch`, `forward`, and the RPC surface derive from it. */
-export type PartitionOps = {
-	apiPutItem: { req: PutItemRpcRequest; res: PutItemRpcResponse };
-	apiGetItem: { req: GetItemRpcRequest; res: GetItemRpcResponse };
-	apiDeleteItem: { req: DeleteItemRpcRequest; res: DeleteItemRpcResponse };
-	apiUpdateItem: { req: UpdateItemRpcRequest; res: UpdateItemRpcResponse };
-	apiQueryItems: { req: QueryItemsRpcRequest; res: QueryItemsRpcResponse; span: QueryItemsSpan };
-	apiScanItems: { req: ScanItemsRpcRequest; res: ScanItemsRpcResponse };
-	apiBatchGetItems: { req: BatchGetItemsRpcRequest; res: BatchGetItemsRpcResponse };
-	apiBatchWriteItems: { req: BatchWriteItemsRpcRequest; res: BatchWriteItemsRpcResponse };
-	/** Runs the custom operation `name`. The registry holds it as `custom.<name>`. */
-	apiCustom: { req: CustomOperationRpcRequest; res: CustomOperationRpcResponse };
-	gsiWriteEntries: { req: GsiWriteEntriesRequest; res: GsiWriteEntriesResponse };
-	txPrepare: { req: PrepareRequest; res: PrepareResponse };
-	txCommit: { req: CommitRequest; res: CommitResponse };
-	txCancel: { req: CancelRequest; res: CancelResponse };
-	txReadForTransaction: { req: ReadForTransactionRequest; res: ReadForTransactionResponse };
-	txReadSnapshot: { req: ReadSnapshotRequest; res: ReadSnapshotResponse };
-	txExecuteSingleShot: { req: SingleShotRequest; res: SingleShotResponse };
-	adminForceResolveTransaction: { req: AdminForceResolveTransactionRequest; res: AdminForceResolveTransactionResponse };
+/**
+ * The operations of the partition: the operations of the wire, and the operations that only a test
+ * calls. The registry, `dispatch`, `forward`, and the RPC surface derive from it. `span` is a type for
+ * the footprint of the query. It never goes on the wire.
+ */
+export type PartitionOps = Omit<PartitionWireOps, "apiQueryItems"> & {
+	apiQueryItems: PartitionWireOps["apiQueryItems"] & { span: QueryItemsSpan };
 	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
 	debugForcePromoteKey: { req: DebugForcePromoteKeyRequest; res: DebugForcePromoteKeyResponse };
 	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */

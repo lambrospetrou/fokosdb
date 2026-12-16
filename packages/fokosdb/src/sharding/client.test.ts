@@ -9,11 +9,18 @@ import { FokosShardingClient, type FokosCallCost, type FokosRetryPolicy } from "
 import { attachRouting } from "./envelope.js";
 import { SHARDING_UNAVAILABLE_CODES } from "./errors.js";
 import { KeyCodec } from "./key-codec.js";
-import { asRoutingHash, type RoutingHash } from "./hash-primitives.js";
-import type { FokosPromotionsPage, FokosStatusEntry, FokosStatusPage, RouteKey } from "./repartition-types.js";
-import type { FokosPartitionRef, FokosRouteContext } from "./route-context.js";
-import type { FokosEnvelope, FokosRouteNode, FokosRouting } from "./runtime-types.js";
-import type { RepartitionKind, RepartitionState } from "./sharding-store.js";
+import { asRoutingHash } from "./hash-primitives.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
+import type { RouteKey } from "./repartition-types.js";
+import type {
+	FokosPromotionsPage,
+	FokosStatusEntry,
+	FokosStatusPage,
+	RepartitionKind,
+	RepartitionState,
+} from "../protocol/sharding/control.js";
+import type { FokosPartitionRef, FokosRouteContext } from "../protocol/sharding/route-context.js";
+import type { FokosEnvelope, FokosRouteNode, FokosRouting } from "../protocol/sharding/envelope.js";
 import { FokosError, FokosUnavailableError } from "../shared/errors.js";
 import { itemSpan } from "./storage-position.js";
 

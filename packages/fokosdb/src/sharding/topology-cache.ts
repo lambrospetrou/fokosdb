@@ -16,8 +16,8 @@ import {
 	type RangeTopologyView,
 	type TopologyVersion,
 } from "./topology-codec.js";
-import type { FokosTopology } from "./route-context.js";
-import type { RoutingHash } from "./hash-primitives.js";
+import type { FokosTopology } from "../protocol/sharding/route-context.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 
 export type FokosTopologyCacheOptions = {

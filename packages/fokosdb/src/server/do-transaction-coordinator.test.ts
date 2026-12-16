@@ -21,10 +21,11 @@ import {
 	UNAVAILABLE_CODES,
 	UNPROCESSABLE_CODES,
 	VALIDATION_CODES,
-	type FokosErrorWire,
 } from "../shared/errors.js";
+import type { FokosErrorWire } from "../protocol/sharding/errors.js";
 import { SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
-import { KeyCodec, type KeyBytes } from "../sharding/key-codec.js";
+import { KeyCodec } from "../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { PartitionIdHelper, resolveRangePartitionContext } from "../sharding/partition-id.js";
 import { FokosRouter } from "../sharding/router.js";
 import { FOKOS_KV_KEYS } from "../sharding/sharding-store.js";
@@ -40,19 +41,15 @@ import type {
 	TCState,
 	TransactionPartitionsAnswer,
 	TransactWriteOperationResultEncoded,
-} from "../shared/transaction-wire-types.js";
+} from "../protocol/fokosdb/transactions.js";
 import { fokosErrorWith } from "../../test/errors-matchers.js";
 import type { FokosMigrationPageBudget } from "../sharding/runtime-config.js";
-import type { FokosEnvelope, FokosShardingHooks, FokosStorageInterval } from "../sharding/runtime-types.js";
-import { asRoutingHash, compareRoutingHashes, routingHashOf, type RoutingHash } from "../sharding/hash-primitives.js";
+import type { FokosShardingHooks, FokosStorageInterval } from "../sharding/runtime-types.js";
+import type { FokosEnvelope } from "../protocol/sharding/envelope.js";
+import { asRoutingHash, compareRoutingHashes, routingHashOf } from "../sharding/hash-primitives.js";
 import { hashStorageInterval } from "../sharding/repartition-slice.js";
-import {
-	fokosDBRoutingHashSeedResolver,
-	partitionShardGroupOfCoordinator,
-	type FokosDBPolicy,
-	type FokosDBRouteContext,
-	type FokosDBTableConfig,
-} from "../shared/partition-context.js";
+import { fokosDBRoutingHashSeedResolver, partitionShardGroupOfCoordinator } from "../shared/partition-context.js";
+import type { FokosDBPolicy, FokosDBRouteContext, FokosDBTableConfig } from "../protocol/fokosdb/policy.js";
 import { fokosOf } from "../../test/fokos-of.js";
 
 const kb = (s: string) => KeyCodec.encode(s);

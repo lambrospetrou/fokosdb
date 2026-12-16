@@ -1,16 +1,6 @@
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
-
-/**
- * A resume position of a range read inside one hash key. `hk` and `sk` are encoded keys. With
- * `inclusive: true`, the read starts at `sk`. Without it, the read starts after `sk` in the read direction.
- */
-export type FokosRangeCursor = { hk: KeyBytes; sk: KeyBytes; inclusive?: boolean };
-
-/** Byte-space sort-key interval. Both ends are optional (absent = unbounded). */
-export type SkInterval = {
-	lower?: { value: KeyBytes; inclusive: boolean };
-	upper?: { value: KeyBytes; inclusive: boolean };
-};
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
+import type { FokosRangeCursor, SkInterval } from "../../protocol/fokosdb/items.js";
 
 /**
  * Check whether a child range [childStart, childEnd) intersects an SkInterval.

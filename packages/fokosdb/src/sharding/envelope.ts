@@ -8,7 +8,7 @@
  * `forwardCount` is never dropped.
  */
 import { FokosError } from "../shared/errors.js";
-import type { FokosEnvelope, FokosRouteNode, FokosRouting, FokosServedRole } from "./runtime-types.js";
+import type { FokosEnvelope, FokosRouteNode, FokosRouting, FokosServedRole } from "../protocol/sharding/envelope.js";
 
 /** The cap over the serialized `servedBy` list of one envelope, measured with `routeNodeBytes`. */
 export const ROUTE_EVIDENCE_MAX_BYTES = 10 * 1024;

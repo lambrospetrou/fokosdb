@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { FokosInternalError } from "../shared/errors.js";
 import { FokosShardingClient } from "./client.js";
 import { SHARDING_ROUTING_CODES } from "./errors.js";
-import { KeyCodec, type KeyBytes } from "./key-codec.js";
+import { KeyCodec } from "./key-codec.js";
+import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { PartitionIdHelper, resolveRangePartitionContext } from "./partition-id.js";
 import { itemSpan, hashKeyInterval } from "./storage-position.js";
-import type { FokosRouteContext } from "./route-context.js";
-import type { FokosEnvelope } from "./runtime-types.js";
+import type { FokosRouteContext } from "../protocol/sharding/route-context.js";
+import type { FokosEnvelope } from "../protocol/sharding/envelope.js";
 import {
 	cachedHashTopology,
 	cachedRangeTopology,
@@ -26,13 +27,7 @@ import {
 	promotedKeysBloom,
 } from "./topology-encode.js";
 import { hashDigits } from "../../test/hash-digits.js";
-import {
-	compareRoutingHashes,
-	routingHashInterval,
-	routingHashOf,
-	type RoutingHash,
-	defaultRoutingHashSeedResolver,
-} from "./hash-primitives.js";
+import { compareRoutingHashes, routingHashInterval, routingHashOf, defaultRoutingHashSeedResolver } from "./hash-primitives.js";
 
 type Ops = { op: { req: { n: number }; res: string } };
 

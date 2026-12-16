@@ -1,4 +1,4 @@
-import type { RangeAncestorInfo } from "./types.js";
+import type { RangeAncestorInfo } from "../protocol/sharding/route-context.js";
 
 /**
  * Selects the bounded ancestor set a splitting range partition passes to its children: the

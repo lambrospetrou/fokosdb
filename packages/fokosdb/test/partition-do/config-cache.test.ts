@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, it } from "vitest";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { PartitionDOConfig, PartitionDOConfigOverrides } from "../../src/server/host-config.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { kb, makeStub } from "./helpers.js";
 import { fokosOf } from "../fokos-of.js";
 

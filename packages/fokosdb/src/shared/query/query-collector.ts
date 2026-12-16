@@ -1,7 +1,7 @@
-import type { KeyBytes } from "../../sharding/key-codec.js";
-import type { ProjectedWireRow } from "../expression/projection.js";
-import type { QueryCandidateConsumer, QueryWireItem, ScanCursor } from "../partition/partition-store.js";
-import type { QuerySelect } from "../types.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
+import type { ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
+import type { QueryCandidateConsumer } from "../partition/partition-store.js";
+import type { QuerySelect, QueryWireItem, ScanCursor } from "../../protocol/fokosdb/items.js";
 import type { QueryPageBudgetState } from "./page-budget.js";
 
 export type QueryCollectionState = {

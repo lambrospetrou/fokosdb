@@ -18,13 +18,15 @@ import invariant from "../shared/invariant.js";
 import { SHARDING_INTERNAL_CODES } from "./errors.js";
 import { DEFAULT_RUNTIME_CONFIG } from "./runtime-config.js";
 import { one, tryOne } from "../shared/sql-cursor.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
-import { asRoutingHash, type RoutingHash } from "./hash-primitives.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import { asRoutingHash } from "./hash-primitives.js";
 import type { HashTopologySnapshot } from "./hash-topology.js";
 import type { PartialRangeTopologySnapshot } from "./partial-range-topology.js";
 import type { FokosPartitionIdentity, FokosStoredPartitionIdentity, FokosStoredPolicy } from "./route-context.js";
 import { partitionRefOf } from "./partition-id.js";
 import type { FokosImportRecord, FokosStoredRepartitionPlan } from "./repartition-types.js";
+import type { PromotedKeyCursor, RepartitionKind, RepartitionState, TargetInitialization } from "../protocol/sharding/control.js";
 
 // ---------------------------------------------------------------------------
 // KV keys
@@ -62,19 +64,6 @@ export type FokosJobsRecord = Record<string, { nextRunAt: number; failed?: true 
 // ---------------------------------------------------------------------------
 // Row and cursor types
 // ---------------------------------------------------------------------------
-
-/** What one repartition moves: every key, one composite interval, or one routingHash. */
-export type RepartitionKind = "hash_split" | "range_split" | "key_promotion";
-
-/**
- * The source lifecycle, identical for all three kinds. `completed` means every target acknowledged
- * and source cleanup is pending; `cleaned` means that cleanup finished and is terminal. A split has
- * nothing to reclaim, so it passes through `completed` and reaches `cleaned` on the next pass.
- */
-export type RepartitionState = "queued" | "planned" | "cutover" | "completed" | "cleaned";
-
-/** Where one target stands in the source's initialization fan-out. */
-export type TargetInitialization = "pending" | "initializing" | "initialized";
 
 /**
  * The stored part of a target's slice. A hash child carries no depth: its depth is the source depth
@@ -138,9 +127,6 @@ export type RepartitionStatusRow = {
 
 /** One row of the admin outbox. `eventJson` is the JSON text of the event. */
 export type AdminOutboxRow = { eventType: string; id: string; eventJson: string; attempt: number };
-
-/** Scan checkpoint of the route-override stream, in `routing_hash` order. */
-export type PromotedKeyCursor = { routingHash: RoutingHash };
 
 /** One learned range slice of a range tree. `null` boundaries are unbounded edges. */
 export type LearnedRangeSlice = { depth: number; startBoundary: FokosCompositeKey | null; endBoundary: FokosCompositeKey | null };

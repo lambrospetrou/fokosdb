@@ -21,9 +21,10 @@
 // harness.ts says how to replay a failure.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "../../src/sharding/key-codec.js";
+import { KeyCodec } from "../../src/sharding/key-codec.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../src/protocol/sharding/keys.js";
 import { encodeRangeComponent, isHashPartition, isRangePartition, PartitionIdHelper } from "../../src/sharding/partition-id.js";
-import { asRoutingHash, type RoutingHash } from "../../src/sharding/hash-primitives.js";
+import { asRoutingHash } from "../../src/sharding/hash-primitives.js";
 import { propertyRuns, textEncoder } from "./harness.js";
 
 const PROPERTY_RUNS = propertyRuns(2_000);

@@ -4,7 +4,7 @@ import { compileConditionExpression, compileProjectionExpression, compileUpdateE
 import { EXPRESSION_LIMITS, STATEMENT_LIMITS } from "../../src/shared/expression/limits.js";
 import { OPERATION_REGISTRY } from "../../src/shared/expression/operation-registry.js";
 import { CONDITION_FIXED_BINDING_COUNT } from "../../src/shared/expression/plan.js";
-import type { ConditionExpression, ExpressionValue, UpdateExpression } from "../../src/shared/expression/types.js";
+import type { ConditionExpression, ExpressionValue, UpdateExpression } from "../../src/protocol/fokosdb/expressions.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { kb, makeStub } from "./helpers.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";

@@ -4,9 +4,11 @@ import type { FokosDBMaterializationDO } from "../../src/server/materialization/
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import { partitionStubByName } from "../../src/shared/do-stubs.js";
 import { decodeGsiSortKey } from "../../src/shared/gsi/sort-key.js";
-import { gsiTableConfig, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import { gsiTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { FokosRouter } from "../../src/sharding/router.js";
-import { KeyCodec, type KeyBytes } from "../../src/sharding/key-codec.js";
+import { KeyCodec } from "../../src/sharding/key-codec.js";
+import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 import { MaterializationStore } from "../../src/server/materialization/materialization-store.js";
 import { captureConsoleError, kb, makeStub, materializationOf, TARGET_WAIT } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";

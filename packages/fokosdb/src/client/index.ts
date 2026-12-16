@@ -16,21 +16,16 @@ export type { FokosPlatform, FokosTimer } from "../shared/platform.js";
 
 // ─── Item data and single-item operations ─────────────────────────────────────
 
-export { DATA_KINDS } from "../shared/types.js";
+export { DATA_KINDS } from "../protocol/fokosdb/items.js";
 export type {
 	AnsweredPartitionMeta,
-	ConditionCheckImage,
-	DataKind,
 	DecodedItemData,
 	DeleteItemOptions,
 	DeleteItemResult,
-	FokosMeta,
-	FokosTypeOverrides,
 	GetItemOptions,
 	GetItemResult,
 	GetItemProjectedOptions,
 	GetItemProjectedResult,
-	HashKey,
 	ItemDeleter,
 	ItemGetter,
 	ItemKey,
@@ -39,8 +34,6 @@ export type {
 	ItemScanner,
 	ItemUpdater,
 	GsiReader,
-	OperationMetrics,
-	PartitionMeta,
 	PutItemOptions,
 	PutItemResult,
 	QueryItemsOptions,
@@ -53,29 +46,36 @@ export type {
 	GsiReadItem,
 	GsiScanItemsOptions,
 	GsiScanItemsProjectedOptions,
-	QuerySelect,
 	ReadItem,
 	ReadItemValue,
 	ProjectedReadItem,
 	ReadResultItem,
-	ReturnValues,
-	ReturnValuesOnConditionCheckFailure,
 	ScanItemsOptions,
 	ScanItemsProjectedOptions,
 	ScanItemsResult,
 	SinglePartitionMeta,
-	SortKey,
 	SortKeyCondition,
 	UpdateItemOptions,
 	UpdateItemResult,
-	UpdateReturnValues,
 } from "../shared/types.js";
+export type {
+	ConditionCheckImage,
+	DataKind,
+	FokosTypeOverrides,
+	HashKey,
+	QuerySelect,
+	ReturnValues,
+	ReturnValuesOnConditionCheckFailure,
+	SortKey,
+	UpdateReturnValues,
+} from "../protocol/fokosdb/items.js";
+export type { FokosMeta, OperationMetrics, PartitionMeta } from "../protocol/fokosdb/meta.js";
 
 // ─── Transactions ─────────────────────────────────────────────────────────────
 
 // Only what a caller of FokosDB needs. The 2PC wire types — the coordinator requests, the driver
 // items, and the encoded read results that carry `projected` as a positional row — live in
-// `shared/transaction-wire-types.ts`, so the public surface shows one read envelope and never the
+// `protocol/fokosdb/transactions.ts`, so the public surface shows one read envelope and never the
 // wire beneath it.
 export type {
 	FokosDBAPI,
@@ -87,10 +87,10 @@ export type {
 	TransactGetItemsResult,
 	TransactWriteItem,
 	TransactWriteItemsOptions,
-	TransactWriteExecutionMode,
 	TransactWriteItemsResult,
 	TransactWriteOperationResult,
 } from "../shared/transaction-api-types.js";
+export type { TransactWriteExecutionMode } from "../protocol/fokosdb/transactions.js";
 
 // ─── Batch item operations ────────────────────────────────────────────────────
 
@@ -99,13 +99,13 @@ export type {
 	BatchGetItemResult,
 	BatchGetItemsOptions,
 	BatchGetItemsResult,
-	BatchUnprocessedCode,
 	BatchWriteItem,
 	BatchWriteItemResult,
 	BatchWriteItemsOptions,
 	BatchWriteItemsResult,
 	ItemBatcher,
 } from "../shared/batch-api-types.js";
+export type { BatchUnprocessedCode } from "../protocol/fokosdb/items.js";
 
 // ─── Custom partition operations ──────────────────────────────────────────────
 
@@ -113,11 +113,11 @@ export type { CallPartitionOptions, CallPartitionResult, FokosCustomOperationSpe
 
 // ─── Expressions ──────────────────────────────────────────────────────────────
 
-export type { JsonComposite, JsonPrimitive, JsonValue } from "../shared/json-types.js";
+export type { JsonComposite, JsonPrimitive, JsonValue } from "../protocol/fokosdb/json.js";
 
 export { EXPRESSION_LIMITS } from "../shared/expression/limits.js";
 export type { ExpressionLimitName } from "../shared/expression/limits.js";
-export { EXPRESSION_NATIVE_TYPES } from "../shared/expression/types.js";
+export { EXPRESSION_NATIVE_TYPES } from "../protocol/fokosdb/expressions.js";
 export type {
 	ConditionExpression,
 	ExpressionNativeType,
@@ -127,15 +127,16 @@ export type {
 	UpdateAction,
 	UpdateExpression,
 	UpdateTarget,
-} from "../shared/expression/types.js";
+} from "../protocol/fokosdb/expressions.js";
 export type { ProjectedItem, ProjectedValue } from "../shared/expression/projection.js";
 export type { ExpressionErrorCode } from "../shared/expression/errors.js";
 
 // ─── Table options ────────────────────────────────────────────────────────────
 
-export type { FokosDBNamespaces, FokosTableIdentity, FokosTableOptions, SplitConditions } from "../shared/partition-context.js";
+export type { FokosDBNamespaces, FokosTableIdentity, FokosTableOptions } from "../shared/partition-context.js";
+export type { SplitConditions } from "../protocol/fokosdb/policy.js";
 export { DEFAULT_LIMITS } from "../shared/transaction-limits.js";
-export type { FokosDBLimitOverrides, FokosDBLimits } from "../shared/transaction-limits.js";
+export type { FokosDBLimitOverrides, FokosDBLimits } from "../protocol/fokosdb/policy.js";
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -149,6 +150,6 @@ export {
 	FokosTransactionPendingError,
 	FokosInternalError,
 } from "../shared/errors.js";
-export type { FokosErrorOrigin, FokosErrorWire } from "../shared/errors.js";
+export type { FokosErrorOrigin, FokosErrorWire } from "../protocol/sharding/errors.js";
 export { FOKOS_DB_CODES, FokosConditionCheckError, FokosTransactionCancelledError, isFokosDBError } from "../shared/errors-operations.js";
 export type { FokosDBError } from "../shared/errors-operations.js";

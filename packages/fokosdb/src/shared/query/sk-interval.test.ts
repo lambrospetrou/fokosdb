@@ -1,13 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { KeyCodec } from "../../sharding/key-codec.js";
-import {
-	clipToChildRange,
-	cursorFallsInChild,
-	isChildFullyBeforeCursor,
-	makeBoundaryCursor,
-	rangeIntersects,
-	type SkInterval,
-} from "./sk-interval.js";
+import { clipToChildRange, cursorFallsInChild, isChildFullyBeforeCursor, makeBoundaryCursor, rangeIntersects } from "./sk-interval.js";
+import type { SkInterval } from "../../protocol/fokosdb/items.js";
 
 const kb = (s: string) => KeyCodec.encode(s);
 const sentinel = () => KeyCodec.encodeOptional(undefined);

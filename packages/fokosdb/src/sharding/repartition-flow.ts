@@ -32,9 +32,11 @@ import { collectBatch } from "./batch-scan.js";
 import type { FokosPlatform } from "../shared/platform.js";
 import { jitterBackoff } from "durable-utils/retries";
 import invariant from "../shared/invariant.js";
-import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosCompositeKey, RoutingHash } from "../protocol/sharding/keys.js";
 
-import { refOf, type FokosPartitionIdentity, type FokosRouteContext } from "./route-context.js";
+import { refOf, type FokosPartitionIdentity } from "./route-context.js";
+import type { FokosPartitionRef, FokosRouteContext } from "../protocol/sharding/route-context.js";
 import {
 	identityDepth,
 	PartitionIdHelper,
@@ -45,35 +47,25 @@ import {
 import { selectRangeAncestors } from "./range-ancestors.js";
 import { FokosInternalError, FokosUnavailableError, FokosError } from "../shared/errors.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
+import type { FokosShardingStore, RepartitionRow, RepartitionSlice, RepartitionStatusRow, RepartitionTargetRow } from "./sharding-store.js";
 import type {
-	FokosShardingStore,
-	PromotedKeyCursor,
-	RepartitionKind,
-	RepartitionRow,
-	RepartitionSlice,
-	RepartitionState,
-	RepartitionStatusRow,
-	RepartitionTargetRow,
-} from "./sharding-store.js";
-import type { FokosSlice } from "./repartition-slice.js";
-import { hashStorageInterval, rangeStorageInterval, sliceIncludesRoutingHash, sliceIncludesItem } from "./repartition-slice.js";
-import { compareRoutingHashes, routingHashOf, type RoutingHash, type RoutingHashSeedResolver } from "./hash-primitives.js";
-import type {
-	FokosImportRecord,
 	FokosImportState,
 	FokosInitRequest,
 	FokosMigrationAckRequest,
 	FokosMigrationCursor,
 	FokosMigrationPage,
 	FokosMigrationPullRequest,
-	FokosPartitionRef,
-	FokosRepartitionPeer,
-	FokosStartImportRequest,
 	FokosPromotionsCursor,
+	FokosSlice,
+	FokosStartImportRequest,
 	FokosStatusEntry,
-	FokosStoredRepartitionPlan,
-	RouteKey,
-} from "./repartition-types.js";
+	PromotedKeyCursor,
+	RepartitionKind,
+	RepartitionState,
+} from "../protocol/sharding/control.js";
+import { hashStorageInterval, rangeStorageInterval, sliceIncludesRoutingHash, sliceIncludesItem } from "./repartition-slice.js";
+import { compareRoutingHashes, routingHashOf, type RoutingHashSeedResolver } from "./hash-primitives.js";
+import type { FokosImportRecord, FokosRepartitionPeer, FokosStoredRepartitionPlan, RouteKey } from "./repartition-types.js";
 import type { FokosRepartitionPlan, FokosShardingHooks, FokosStorageInterval } from "./runtime-types.js";
 import type { FokosMigrationPageBudget, FokosRuntimeConfig } from "./runtime-config.js";
 

@@ -5,26 +5,9 @@
 import type { FokosPartFailure, FokosPart } from "../sharding/runtime-types.js";
 import { routedError } from "../sharding/envelope.js";
 import { isRangePartition } from "../sharding/partition-id.js";
-import type { BatchUnprocessedCode } from "./batch-api-types.js";
 import { classifyBatchFailure } from "./batch-failure.js";
-import type { RejectionReasonEncoded } from "./transaction-wire-types.js";
-import type { WirePartitionMeta } from "./types.js";
-
-/** One error that stopped one or more items. */
-export type BatchFailure = {
-	outcome: "rejected" | "unprocessed" | "unknown";
-	code: BatchUnprocessedCode;
-	/** Absent only for `response_too_large`, which is no error. */
-	error_id?: string;
-	/** Absent when no partition answered. */
-	partitionIndex?: number;
-	opIndexes: number[];
-	/** Only for `condition_failed`, which stops one operation. `reason.item` is the old image. */
-	reason?: RejectionReasonEncoded;
-	/** The byte length of the image in `reason.item`, which `applyBatchImageCap` adds up. */
-	imageBytes?: number;
-	itemOmitted?: "response_too_large";
-};
+import type { WirePartitionMeta } from "../protocol/fokosdb/meta.js";
+import type { BatchFailure } from "../protocol/fokosdb/items.js";
 
 /**
  * Joins the parts of a batch operation. A part that answered adds its lists, with each

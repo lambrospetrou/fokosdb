@@ -6,7 +6,7 @@ import {
 	type CompiledQueryPlan,
 	type CompiledUpdatePlan,
 } from "./plan.js";
-import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "./types.js";
+import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "../../protocol/fokosdb/expressions.js";
 
 // Each function compiles the expression tree of a request, and refuses a request that carries a
 // compiled plan.

@@ -1,13 +1,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import {
-	FokosError,
-	FokosShardingStore,
-	HashTopology,
-	KeyCodec,
-	SHARDING_UNAVAILABLE_CODES,
-	type FokosEnvelope,
-} from "../../src/sharding/index-server.js";
+import { FokosError, FokosShardingStore, HashTopology, KeyCodec, SHARDING_UNAVAILABLE_CODES } from "../../src/sharding/index-server.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { counterKey, makeCounterTable, stub } from "./counter-table.js";

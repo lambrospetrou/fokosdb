@@ -5,16 +5,12 @@
 import { env } from "cloudflare:workers";
 import type { FokosDBPartitionDO } from "../src/server/do-partition.js";
 import type { FokosDBTransactionCoordinatorDO } from "../src/server/do-transaction-coordinator.js";
-import {
-	coordinatorShardGroup,
-	createTableConfig,
-	type FokosDBRouteContext,
-	type FokosDBTableConfig,
-} from "../src/shared/partition-context.js";
+import { coordinatorShardGroup, createTableConfig } from "../src/shared/partition-context.js";
+import type { FokosDBRouteContext, FokosDBTableConfig } from "../src/protocol/fokosdb/policy.js";
 import { testNamespaces, testResolver, type PartitionNamespaceKey, type TransactionCoordinatorNamespaceKey } from "./namespaces.js";
 import { partitionStubByName } from "../src/shared/do-stubs.js";
 import { FokosRouter } from "../src/sharding/router.js";
-import { COORDINATOR_REF_VERSION, type CoordinatorRef } from "../src/shared/transaction-wire-types.js";
+import { COORDINATOR_REF_VERSION, type CoordinatorRef } from "../src/protocol/fokosdb/transactions.js";
 import type { ControlledPartitionDO } from "./controlled-partition-do.js";
 import type { ControlledTransactionCoordinatorDO } from "./controlled-transaction-coordinator-do.js";
 import { testRoutingHashSeedResolver } from "./routing-hash.js";

@@ -15,7 +15,7 @@ import {
 	type CompiledUpdatePlan,
 } from "./plan.js";
 import { materializeExpressionBindings } from "./bindings.js";
-import type { ConditionExpression, UpdateExpression } from "./types.js";
+import type { ConditionExpression, UpdateExpression } from "../../protocol/fokosdb/expressions.js";
 
 /**
  * Runs a compiled update plan against a literal document, with no items row.

@@ -1,6 +1,7 @@
-import { PartitionIdHelper, topologyEventToJson, type FokosTopologyEvent, type KeyBytes } from "../../src/sharding/index-server.js";
-import { routingHashOf, type RoutingHash } from "../../src/sharding/hash-primitives.js";
-import type { FokosCompositeKey } from "../../src/sharding/key-codec.js";
+import { PartitionIdHelper, topologyEventToJson } from "../../src/sharding/index-server.js";
+import type { FokosTopologyEvent } from "../../src/protocol/sharding/topology.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../src/protocol/sharding/keys.js";
+import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 
 /**

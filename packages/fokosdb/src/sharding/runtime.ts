@@ -25,11 +25,11 @@ import {
 	routingHashOf,
 	defaultRoutingHashSeedResolver,
 	inRoutingHashInterval,
-	type RoutingHash,
 	type RoutingHashSeedResolver,
 } from "./hash-primitives.js";
+import type { FokosCompositeKey, FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { HashTopology } from "./hash-topology.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
+import { KeyCodec } from "./key-codec.js";
 import { PartialRangeTopology } from "./partial-range-topology.js";
 import {
 	identityDepth,
@@ -49,7 +49,6 @@ import {
 	rangeStorageInterval,
 	sliceIncludesRoutingHash,
 	sliceIncludesPosition,
-	type FokosSlice,
 } from "./repartition-slice.js";
 import type {
 	FokosExecuteLocalRequest,
@@ -58,14 +57,16 @@ import type {
 	FokosPromotionsPage,
 	FokosPromotionsRequest,
 	FokosRequestPromotionRequest,
+	FokosRequestPromotionResult,
 	FokosShardingAction,
 	FokosShardingActions,
-	FokosShardingRpc,
 	FokosShardingRpcRequest,
+	FokosSlice,
 	FokosStatusPage,
 	FokosStatusRequest,
-	RouteKey,
-} from "./repartition-types.js";
+	RepartitionState,
+} from "../protocol/sharding/control.js";
+import type { FokosShardingRpc, RouteKey } from "./repartition-types.js";
 import {
 	refOf,
 	structurallyEqual,
@@ -74,13 +75,11 @@ import {
 	validateRangeConfig,
 	validateTopology,
 	type FokosPartitionIdentity,
-	type FokosPartitionRef,
-	type FokosRouteContext,
 	type FokosStoredPolicy,
 } from "./route-context.js";
+import type { FokosPartitionRef, FokosRouteContext, RangeAncestorInfo } from "../protocol/sharding/route-context.js";
 import type {
 	FokosChild,
-	FokosEnvelope,
 	FokosJob,
 	FokosLifecycle,
 	FokosLocalCall,
@@ -96,25 +95,21 @@ import type {
 	FokosSpan,
 	FokosVisit,
 	FokosRepartitionPlan,
-	FokosRequestPromotionResult,
-	FokosRouteNode,
 	FokosRuntimeOptions,
-	FokosServedRole,
 	FokosShardingHooks,
 	FokosSignals,
 	FokosStorageInterval,
-	FokosStoragePosition,
 	NormalizedPosition,
 } from "./runtime-types.js";
+import type { FokosEnvelope, FokosRouteNode, FokosServedRole } from "../protocol/sharding/envelope.js";
 import { FokosScheduler, INIT_RETRY_ALARM_MS } from "./scheduler.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { jitterBackoff } from "durable-utils/retries";
 import { PROMOTION_BLOOM_MAX_BYTES, resolveRuntimeConfig, type FokosRuntimeConfig } from "./runtime-config.js";
-import { FokosShardingStore, type LearnedRangeSlice, type RepartitionState } from "./sharding-store.js";
+import { FokosShardingStore, type LearnedRangeSlice } from "./sharding-store.js";
 import { cachedHashTopology, cutTopologyHint, type TopologyEntry } from "./topology-cache.js";
 import { findLeaf, TOPOLOGY_EVENT_TYPE, type FokosStoredTopologyEvent, type HashTopologyView } from "./topology-codec.js";
 import { topologyEventToJson } from "./topology-encode.js";
-import type { RangeAncestorInfo } from "./types.js";
 
 const NO_SORT_KEY = KeyCodec.encodeOptional(undefined);
 const LOCAL: OwnedResolution = { kind: "local" };

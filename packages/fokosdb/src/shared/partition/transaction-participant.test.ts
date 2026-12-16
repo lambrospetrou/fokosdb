@@ -5,7 +5,7 @@ import { DEFAULT_PARTITION_CONFIG } from "../../server/host-config.js";
 import { testCoordinatorRef, testPartitionStub } from "../../../test/stub-helpers.js";
 import { PartitionStore } from "./partition-store.js";
 import { parseCoordinatorRef, TransactionParticipant } from "./transaction-participant.js";
-import type { PrepareRequest, TransactionItem } from "../transaction-wire-types.js";
+import type { PrepareRequest, TransactionItem } from "../../protocol/fokosdb/transactions.js";
 import { KeyCodec } from "../../sharding/key-codec.js";
 import { TX_ORDER_TS_UNITS_PER_MS } from "../transaction-limits.js";
 import invariant from "../invariant.js";

@@ -1,21 +1,10 @@
 import { PartitionIdHelper } from "./partition-id.js";
-import {
-	RoutingHashDigitCursor,
-	routingHashOf,
-	defaultRoutingHashSeedResolver,
-	type RoutingHash,
-	type RoutingHashSeedResolver,
-} from "./hash-primitives.js";
-import type { KeyBytes } from "./key-codec.js";
-import {
-	validatePolicyVersion,
-	validateRangeConfig,
-	validateTopology,
-	type FokosRangeConfig,
-	type FokosRouteContext,
-	type FokosTopology,
-} from "./route-context.js";
-import type { FokosEnvelope, FokosPublicRoute, FokosPublicRouting, FokosRouteNode, FokosRouting } from "./runtime-types.js";
+import { RoutingHashDigitCursor, routingHashOf, defaultRoutingHashSeedResolver, type RoutingHashSeedResolver } from "./hash-primitives.js";
+import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import { validatePolicyVersion, validateRangeConfig, validateTopology } from "./route-context.js";
+import type { FokosRangeConfig, FokosRouteContext, FokosTopology } from "../protocol/sharding/route-context.js";
+import type { FokosPublicRoute, FokosPublicRouting } from "./runtime-types.js";
+import type { FokosEnvelope, FokosRouteNode, FokosRouting } from "../protocol/sharding/envelope.js";
 
 /**
  * The Worker-side router of one shard group. It hashes a hash key to a root partition and builds
