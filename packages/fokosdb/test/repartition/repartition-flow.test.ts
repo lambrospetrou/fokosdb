@@ -35,6 +35,7 @@ import { FOKOS_KV_KEYS, type FokosShardingStore } from "../../src/sharding/shard
 import type { RepartitionKind } from "../../src/protocol/sharding/control.js";
 import type { FokosStoredPartitionIdentity } from "../../src/sharding/route-context.js";
 import type { FokosImportRecord } from "../../src/sharding/repartition-types.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 /**
  * Asserts a jittered retry deadline. `jitterBackoff` picks uniformly from [0, 2^attempt * base) and
@@ -260,7 +261,7 @@ describe("Repartition — initialization and cutover", () => {
 		const child = await firstChild(c, root);
 		const req = await initRequestFor(root, child);
 		// The child holds the import of a different repartition, so the init of r1 conflicts with it.
-		await child.peer.fokosRpc("init", { ...req, repartitionId: "conflict" });
+		await child.peer.fokosRpc("init", { protocol: FOKOS_PROTOCOL_LEVEL, ...req, repartitionId: "conflict" });
 
 		await root.enter(async ({ source, sharding }) => {
 			expect(await source.sourceStep(T0)).toBe("progressed");
@@ -743,7 +744,7 @@ describe("Repartition — the init action and the startImport action", () => {
 		const before = c.alarms(child.doName).length;
 		expect(before).toBeGreaterThan(0);
 		const req = await initRequestFor(root, child);
-		await child.peer.fokosRpc("init", req);
+		await child.peer.fokosRpc("init", { protocol: FOKOS_PROTOCOL_LEVEL, ...req });
 		// A lost reply leaves the source believing the target is initialized; without a restored alarm
 		// the target would have nothing to start itself with.
 		expect(c.alarms(child.doName).length).toBe(before + 1);
@@ -756,15 +757,15 @@ describe("Repartition — the init action and the startImport action", () => {
 		const child = await firstChild(c, root);
 		const req = await initRequestFor(root, child);
 
-		await expect(child.peer.fokosRpc("init", { ...req, repartitionId: "r99" })).rejects.toThrow(
+		await expect(child.peer.fokosRpc("init", { protocol: FOKOS_PROTOCOL_LEVEL, ...req, repartitionId: "r99" })).rejects.toThrow(
 			fokosErrorWith("partition_context_mismatch"),
 		);
-		await expect(child.peer.fokosRpc("init", { ...req, source: { ...req.source, doName: "impostor" } })).rejects.toThrow(
-			fokosErrorWith("partition_context_mismatch"),
-		);
-		await expect(child.peer.fokosRpc("init", { ...req, slice: { kind: "hash_child", childIndex: 9, depth: 1 } })).rejects.toThrow(
-			fokosErrorWith("partition_context_mismatch"),
-		);
+		await expect(
+			child.peer.fokosRpc("init", { protocol: FOKOS_PROTOCOL_LEVEL, ...req, source: { ...req.source, doName: "impostor" } }),
+		).rejects.toThrow(fokosErrorWith("partition_context_mismatch"));
+		await expect(
+			child.peer.fokosRpc("init", { protocol: FOKOS_PROTOCOL_LEVEL, ...req, slice: { kind: "hash_child", childIndex: 9, depth: 1 } }),
+		).rejects.toThrow(fokosErrorWith("partition_context_mismatch"));
 	});
 
 	it("refuses a start-import for a repartition or a source it does not hold", async () => {
@@ -773,11 +774,15 @@ describe("Repartition — the init action and the startImport action", () => {
 		await cutOver(root, { kind: "hash_split" });
 		const child = await firstChild(c, root);
 
-		await expect(child.peer.fokosRpc("startImport", { repartitionId: "r99", source: root.ref })).rejects.toThrow(
-			fokosErrorWith("repartition_unknown"),
-		);
 		await expect(
-			child.peer.fokosRpc("startImport", { repartitionId: "r1", source: { partitionId: root.ctx.partitionId, doName: "impostor" } }),
+			child.peer.fokosRpc("startImport", { protocol: FOKOS_PROTOCOL_LEVEL, repartitionId: "r99", source: root.ref }),
+		).rejects.toThrow(fokosErrorWith("repartition_unknown"));
+		await expect(
+			child.peer.fokosRpc("startImport", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
+				repartitionId: "r1",
+				source: { partitionId: root.ctx.partitionId, doName: "impostor" },
+			}),
 		).rejects.toThrow(fokosErrorWith("partition_context_mismatch"));
 	});
 });
@@ -859,7 +864,7 @@ describe("Repartition — promotions", () => {
 		});
 
 		// A repeat of the last acknowledgement deletes nothing and changes no state.
-		await root.peer.fokosRpc("migrationAck", ack);
+		await root.peer.fokosRpc("migrationAck", { protocol: FOKOS_PROTOCOL_LEVEL, ...ack });
 		await root.enter(({ store, sharding }) => {
 			expect(sharding.getRepartition("r1")!.state).toBe("completed");
 			expect(lockCount(store, "alice")).toBe(WIDE_TX_KEYS + 1);

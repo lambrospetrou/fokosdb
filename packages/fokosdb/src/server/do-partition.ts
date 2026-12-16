@@ -72,6 +72,7 @@ import { promotedRoutingHashOf } from "../sharding/repartition-slice.js";
 import { resolvePartitionConfig, type PartitionDOConfig, type PartitionDOConfigOverrides } from "./host-config.js";
 import { FokosMigrationHost } from "../shared/partition/fokos-migration-host.js";
 import { FokosShardingRuntime } from "../sharding/runtime.js";
+import { checkProtocolLevel } from "../sharding/protocol-level.js";
 import { INIT_RETRY_ALARM_MS } from "../sharding/scheduler.js";
 import type { FokosRuntimeConfigOverrides } from "../sharding/runtime-config.js";
 import type {
@@ -150,6 +151,7 @@ import { classifyBatchFailure } from "../shared/batch-failure.js";
 import { mergeBatchParts, withOffset } from "../shared/batch-merge.js";
 import { fitBatchResponse } from "../shared/batch-response.js";
 import type { GsiWriteEntriesRequest, GsiWriteEntriesResponse } from "../protocol/fokosdb/materialization.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 
 /**
  * The answer of `conditionalWrite`. `image` is present only when the caller asked for it and the item
@@ -432,7 +434,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 * that this class does not declare before the runtime routes the call.
 	 */
 	async apiCustom(ctx: FokosDBRouteContext, req: CustomOperationRpcRequest) {
-		this.#enterApi("apiCustom");
+		this.#enterApi("apiCustom", ctx);
 		const name = typeof req?.name === "string" ? req.name : "";
 		if (!this.#customOperations.has(name)) {
 			throw unknownCustomOperation(name);
@@ -491,6 +493,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 
 	async fokosRpc<A extends FokosShardingAction>(action: A, req: FokosShardingActions[A]["req"]): Promise<FokosShardingActions[A]["res"]> {
+		checkProtocolLevel(req);
 		if (action === "destroy") {
 			this.#ttl.disarm();
 		}
@@ -569,12 +572,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 * arrives between the fence and the `destroy` action must not start the timer again.
 	 */
 	#api<K extends keyof PartitionRegistryOps & keyof PartitionOps>(op: K, ctx: FokosDBRouteContext, req: PartitionOps[K]["req"]) {
-		this.#enterApi(op);
+		this.#enterApi(op, ctx);
 		return this.fokos.dispatch(op, ctx, req);
 	}
 
-	/** The checks of `#api` before its dispatch. */
-	#enterApi(op: string): void {
+	/** The checks of `#api` before its dispatch. The level comes first, so a refused request has no effect. */
+	#enterApi(op: string, ctx: FokosDBRouteContext): void {
+		checkProtocolLevel(ctx);
 		this.#checkInit(op);
 		try {
 			if (!this.fokos.isFenced()) {
@@ -1893,7 +1897,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		const identity = this.fokos.identity();
 		const routeContext = this.fokos.routeContext();
 		const importInfo = this.fokos.lifecycle().import;
-		const entries = (await this.fokos.fokosRpc("status", {})).split;
+		const entries = (await this.fokos.fokosRpc("status", { protocol: FOKOS_PROTOCOL_LEVEL })).split;
 
 		const split = entries[0]?.repartition;
 		let splitStatus: SplitStatusView | undefined;
@@ -1961,6 +1965,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				};
 				const result = await txCoordinatorStubForParticipant(this.#namespaces, address, coordinatorDoName).recoverTransactionForParticipant(
 					{
+						protocol: FOKOS_PROTOCOL_LEVEL,
 						transactionId: row.transaction_id,
 						idempotencyToken,
 					},

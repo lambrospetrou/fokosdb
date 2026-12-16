@@ -10,6 +10,7 @@ import { TARGET_WAIT } from "../partition-do/helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { testNamespaces, testResolver } from "../namespaces.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 function makeDB() {
 	return new FokosDB({
@@ -131,6 +132,7 @@ describe("db.gsi(indexName).queryItems", () => {
 		});
 		for await (const node of materializations.walk()) {
 			await callFokosRpc(materializationStubByName(testResolver, node.ctx, node.ctx.doName), "prepareDestroy", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
 				rootContext: node.parent === null ? node.ctx : undefined,
 			});
 		}

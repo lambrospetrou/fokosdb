@@ -17,6 +17,7 @@ import { counterKey, makeCounterTable, stub } from "./counter-table.js";
 import { hashSplitReport } from "./topology-events.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { itemSpan } from "../../src/sharding/storage-position.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 const WAIT = { timeout: 20_000, interval: 50 };
 
@@ -26,7 +27,7 @@ function admin(shardGroup: string) {
 
 /** The hash body that the admin of the shard group serves now. */
 async function servedTopology(shardGroup: string) {
-	const read = (await admin(shardGroup).getTopology(shardGroup)) as FokosTopologyRead;
+	const read = (await admin(shardGroup).getTopology({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup)) as FokosTopologyRead;
 	return parseHashBody((read as { body: Uint8Array }).body);
 }
 
@@ -105,7 +106,10 @@ describe.concurrent("Sharding runtime — admin outbox and topology", () => {
 		await withRootTopologyCache(table);
 		await splitRoot(table);
 		// A report of a split that did not occur: the children of child 0 do not exist.
-		await admin(shardGroup).registerRepartition(hashSplitReport(shardGroup, table.root.topology, 0, [0]));
+		await admin(shardGroup).registerRepartition(
+			{ protocol: FOKOS_PROTOCOL_LEVEL },
+			hashSplitReport(shardGroup, table.root.topology, 0, [0]),
+		);
 		await vi.waitFor(async () => expect((await servedTopology(shardGroup)).bitCount).toBe(1 + 4 + 4), WAIT);
 		const [inside, outside] = keysByChild(table.root.topology, 0);
 		await refreshRootTopology(table, outside);
@@ -158,7 +162,7 @@ describe.concurrent("Sharding runtime — admin outbox and topology", () => {
 		await root(table).debugSetOutbox({ failures: 1_000 });
 		await splitRoot(table);
 		await vi.waitFor(async () => expect((await root(table).debugOutbox()).rows).toHaveLength(1), WAIT);
-		await callFokosRpc(root(table), "prepareDestroy", {});
+		await callFokosRpc(root(table), "prepareDestroy", { protocol: FOKOS_PROTOCOL_LEVEL });
 		const before = await root(table).debugOutbox();
 		// Longer than the first backoff delay of the outbox job (at most 3 s).
 		await scheduler.wait(3_500);
@@ -212,7 +216,7 @@ async function withOutboxRuntime(
 			},
 			adminOutbox: () => ({ send }),
 		});
-		await runtime.fokosRpc("status", { rootContext: table.root });
+		await runtime.fokosRpc("status", { protocol: FOKOS_PROTOCOL_LEVEL, rootContext: table.root });
 		try {
 			await fn({
 				runtime,
@@ -232,7 +236,7 @@ async function withOutboxRuntime(
 						.toArray(),
 			});
 		} finally {
-			await runtime.fokosRpc("prepareDestroy", {});
+			await runtime.fokosRpc("prepareDestroy", { protocol: FOKOS_PROTOCOL_LEVEL });
 		}
 	});
 }
@@ -283,7 +287,7 @@ describe.concurrent("Sharding runtime — admin outbox timeout", () => {
 			try {
 				await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1), WAIT);
 				let finished = false;
-				destroy = runtime.fokosRpc("prepareDestroy", {}).then(() => {
+				destroy = runtime.fokosRpc("prepareDestroy", { protocol: FOKOS_PROTOCOL_LEVEL }).then(() => {
 					finished = true;
 				});
 				await vi.waitFor(() => expect(finished).toBe(true), { timeout: 7_500, interval: 50 });

@@ -8,6 +8,7 @@ import type { FokosDBStubContext } from "../shared/partition-context.js";
 import type { FokosAdminOutbox } from "../sharding/runtime-types.js";
 import { topologyEventFromWire } from "../sharding/topology-encode.js";
 import invariant from "../shared/invariant.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 
 /**
  * The admin outbox of a partition or a coordinator of `ctx`, or undefined when the table has no
@@ -38,10 +39,16 @@ export function adminOutboxFor(
 				// `address` exists, so the table has `nsAdminFp`.
 				const routingHashAddress = topologyAdminAddress(ctx, binding, slice.routingHash);
 				invariant(routingHashAddress !== undefined, "routingHashAddress must exist");
-				await topologyAdminStub(resolve, routingHashAddress, ctx.topology.shardGroup).registerRepartition(entry.event);
+				await topologyAdminStub(resolve, routingHashAddress, ctx.topology.shardGroup).registerRepartition(
+					{ protocol: FOKOS_PROTOCOL_LEVEL },
+					entry.event,
+				);
 			}
 			if (event.kind !== "range_split") {
-				await topologyAdminStub(resolve, address, ctx.topology.shardGroup).registerRepartition(entry.event);
+				await topologyAdminStub(resolve, address, ctx.topology.shardGroup).registerRepartition(
+					{ protocol: FOKOS_PROTOCOL_LEVEL },
+					entry.event,
+				);
 			}
 		},
 	};

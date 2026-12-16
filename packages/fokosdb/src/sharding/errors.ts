@@ -47,6 +47,12 @@ export const SHARDING_UNAVAILABLE_CODES = defineCodes(
 		partition_migrating: "4rpgyu",
 		/** The repartition source still owns the slice, so the target must ask again after cutover. */
 		repartition_not_cut_over: "spf2v8",
+		/**
+		 * The level of the request is outside the window of the receiver, or the request has no valid level.
+		 * The receiver refused the request before it had an effect. The category, the code, and the attributes
+		 * `senderLevel`, `receiverLevel`, `min`, and `max` never change.
+		 */
+		protocol_version_unsupported: "hd3uu8",
 	},
 	{ retryable: true },
 );

@@ -3,6 +3,7 @@
  * `dispatch` runs, and the methods that do not go through `dispatch`. A method name, its arguments, and
  * its answer are part of the wire format.
  */
+import type { FokosProtocolField } from "../sharding/level.js";
 import type {
 	BatchGetItemsRpcRequest,
 	BatchGetItemsRpcResponse,
@@ -90,8 +91,8 @@ export type CoordinatorOps = {
 
 /** The RPC methods of the coordinator that do not go through `dispatch`. */
 export type CoordinatorMethods = {
-	/** Called by a partition whose lock is stale. */
-	recoverTransactionForParticipant(req: RecoverTransactionRequest): Promise<RecoverTransactionResult>;
+	/** Called by a partition whose lock is stale. `protocol` is the level of the partition. */
+	recoverTransactionForParticipant(req: RecoverTransactionRequest & FokosProtocolField): Promise<RecoverTransactionResult>;
 };
 
 // ─── FokosDBMaterializationDO ────────────────────────────────────────────────
@@ -103,5 +104,5 @@ export type MaterializationOps = {
 /** The RPC methods of `FokosDBMaterializationDO` that do not go through `dispatch`. */
 export type MaterializationMethods = {
 	/** The `targetId` of each GSI target of the stored target list, or null when the object has no list. */
-	fokosGsiTargetIds(): string[] | null;
+	fokosGsiTargetIds(args: FokosProtocolField): string[] | null;
 };

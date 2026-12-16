@@ -14,6 +14,7 @@ import {
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import type { FokosRouteContext } from "../../src/protocol/sharding/route-context.js";
 import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 /** The admin Durable Object of a counter shard group. The generic library leaves this name to its host. */
 export function counterAdminName(shardGroup: string): string {
@@ -120,7 +121,10 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 			throw new Error("counter host: the admin outbox send fails");
 		}
 		const shardGroup = this.fokos.routeContext().topology.shardGroup;
-		await this.env.TOPOLOGY_ADMIN_DO.getByName(counterAdminName(shardGroup)).registerRepartition(entry.event);
+		await this.env.TOPOLOGY_ADMIN_DO.getByName(counterAdminName(shardGroup)).registerRepartition(
+			{ protocol: FOKOS_PROTOCOL_LEVEL },
+			entry.event,
+		);
 	}
 
 	/** The topology cache through the entrypoint helper. A short refresh, so a test waits little for a new topology. */

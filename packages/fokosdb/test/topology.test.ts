@@ -28,6 +28,7 @@ import { untilAvailable } from "./property-based/harness.js";
 import { testPartitionStub } from "./stub-helpers.js";
 import { testRoutingHashSeedResolver } from "./routing-hash.js";
 import { systemPlatform } from "../src/shared/platform.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../src/protocol/sharding/level.js";
 
 // maxSizeMb 0.25 is 262,144 bytes. The empty schema holds about 100 KB, so a few 50 KB items split a root.
 const ITEM_DATA = "x".repeat(50 * 1024);
@@ -50,7 +51,7 @@ function adminOf(shardGroup: string, ns: AnyDurableObjectNamespace = env.PARTITI
 }
 
 async function servedBitCount(shardGroup: string, ns?: AnyDurableObjectNamespace): Promise<number> {
-	const read = (await adminOf(shardGroup, ns).getTopology(shardGroup)) as FokosTopologyRead;
+	const read = (await adminOf(shardGroup, ns).getTopology({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup)) as FokosTopologyRead;
 	return parseHashBody((read as { body: Uint8Array }).body).bitCount;
 }
 
@@ -300,7 +301,7 @@ describe("FokosDB — encoded topology", () => {
 			});
 			await instance.alarm();
 		});
-		const read = (await admin.getTopology(shardGroup)) as FokosTopologyRead;
+		const read = (await admin.getTopology({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup)) as FokosTopologyRead;
 		const view = parseHashBody((read as { body: Uint8Array }).body);
 		// A key that no repartition promoted, and that the Bloom filter holds: a false positive.
 		const candidates = Array.from({ length: 5_000 }, (_, i) => `fp-${i}`);
@@ -388,7 +389,10 @@ describe("FokosDB — two tables with the same name on two partition namespaces"
 		const shardGroup = `fokos.p.${tableName}`;
 		await splitRoot(a);
 		await vi.waitFor(async () => expect(await servedBitCount(shardGroup)).toBeGreaterThanOrEqual(1 + 2), WAIT);
-		const read = (await adminOf(shardGroup, env.CUSTOM_PARTITION_DO).getTopology(shardGroup)) as FokosTopologyRead;
+		const read = (await adminOf(shardGroup, env.CUSTOM_PARTITION_DO).getTopology(
+			{ protocol: FOKOS_PROTOCOL_LEVEL },
+			shardGroup,
+		)) as FokosTopologyRead;
 		expect(parseHashBody((read as { body: Uint8Array }).body).bitCount).toBe(0);
 	});
 
@@ -469,7 +473,11 @@ describe("FokosDB — the admin of a promoted routingHash", () => {
 
 		// A caller reads the range topology from the admin of the routingHash, after its build.
 		await vi.waitFor(async () => {
-			const read = (await env.FOKOS_ADMIN_DO.getByName(routingHashAdmin).getRangeTopology(shardGroup, routingHash)) as FokosTopologyRead;
+			const read = (await env.FOKOS_ADMIN_DO.getByName(routingHashAdmin).getRangeTopology(
+				{ protocol: FOKOS_PROTOCOL_LEVEL },
+				shardGroup,
+				routingHash,
+			)) as FokosTopologyRead;
 			expect(parseRangeBody((read as { body: Uint8Array }).body).n).toBeGreaterThan(0);
 		}, WAIT);
 		const cache = topologyCacheFor(hashPartition.ctx, "nsFp", () => {}, systemPlatform);

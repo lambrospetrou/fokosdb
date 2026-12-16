@@ -11,6 +11,7 @@ import { testNamespaces } from "./namespaces.js";
 import type { FokosDBNamespaces } from "../src/shared/partition-context.js";
 import { MAX_ITEM_BYTES } from "../src/shared/transaction-limits.js";
 import { controlledPartition, makeDB, partitionRouter } from "./transactions/tx-helpers.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../src/protocol/sharding/level.js";
 
 /**
  * The errors a partition raises reach the caller of FokosDB as FokosErrors with their codes, and every
@@ -84,8 +85,10 @@ describe("the errors of a partition, through the public API", () => {
 		const partitionContext = partitionRouter(db).rootContext(hashKey);
 		const rpc = openedRpc(testPartitionStub(partitionContext.doName));
 
-		// A request without a partition context fails inside the partition with a plain TypeError.
-		const err = await errorOf(() => rpc.apiGetItem(null as never, { hashKey, sortKey: KeyCodec.encodeOptional(undefined) }));
+		// A partition context with only a protocol level fails inside the partition with a plain TypeError.
+		const err = await errorOf(() =>
+			rpc.apiGetItem({ protocol: FOKOS_PROTOCOL_LEVEL } as never, { hashKey, sortKey: KeyCodec.encodeOptional(undefined) }),
+		);
 
 		expect(err).toMatchObject({ _tag: "FokosInternalError", code: "foreign_error" });
 		expect(err.cause).toBeInstanceOf(Error);

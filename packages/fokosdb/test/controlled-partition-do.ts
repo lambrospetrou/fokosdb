@@ -259,7 +259,7 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		req: FokosShardingActions[A]["req"],
 	): Promise<FokosShardingActions[A]["res"]> {
 		if (action === "migrationPull") {
-			return (await this.#migrationPull(req as FokosMigrationPullRequest)) as FokosShardingActions[A]["res"];
+			return (await this.#migrationPull(req as FokosShardingActions["migrationPull"]["req"])) as FokosShardingActions[A]["res"];
 		}
 		if (action === "migrationAck" && this.#refuseAcks) {
 			throw new Error("the test refuses the acknowledgement");
@@ -274,7 +274,7 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		return result;
 	}
 
-	async #migrationPull(req: FokosMigrationPullRequest): Promise<FokosMigrationPage> {
+	async #migrationPull(req: FokosShardingActions["migrationPull"]["req"]): Promise<FokosMigrationPage> {
 		this.#pullStats.calls++;
 		const pullGate = this.#pullGate;
 		const matches =

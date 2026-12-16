@@ -54,8 +54,11 @@ export type FokosRangeConfig = {
 };
 
 export type FokosRouteContext<TPolicy> = {
-	/** 2: the shape differs from the earlier partition context, and a reader must reject the old record. */
-	schema: 2;
+	/**
+	 * The protocol level of the sender. A router that relays the request keeps the level of the
+	 * original sender (`FOKOS_PROTOCOL_LEVEL`).
+	 */
+	protocol: number;
 	/**
 	 * Immutable identity of the target partition, the wire format of `PartitionIdHelper`: hex text for
 	 * a hash partition, and `"01"` and two base64url parts for a range partition.

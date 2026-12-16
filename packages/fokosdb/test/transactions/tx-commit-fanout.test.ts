@@ -6,6 +6,7 @@ import { controlledCoordinator, controlledPartition, keysAcrossPartitions, makeD
 import { FokosError, TRANSACTION_PENDING_CODES } from "../../src/shared/errors.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 /**
  * The commit fan-out carries keys only, and the `committed` answer waits for every participant: a
@@ -293,7 +294,11 @@ describe("transactions - commit fan-out: keys only, and the gated committed answ
 			const { coordinator, token, transactionId, state } = await commitPendingTransaction("recover-transaction-at-once");
 
 			const start = Date.now();
-			const result = await coordinator.recoverTransactionForParticipant({ transactionId, idempotencyToken: token });
+			const result = await coordinator.recoverTransactionForParticipant({
+				protocol: FOKOS_PROTOCOL_LEVEL,
+				transactionId,
+				idempotencyToken: token,
+			});
 			const elapsed = Date.now() - start;
 
 			expect(result).toEqual({ state: "driving" });

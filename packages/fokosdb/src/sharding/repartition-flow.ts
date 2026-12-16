@@ -68,6 +68,7 @@ import { compareRoutingHashes, routingHashOf, type RoutingHashSeedResolver } fro
 import type { FokosImportRecord, FokosRepartitionPeer, FokosStoredRepartitionPlan, RouteKey } from "./repartition-types.js";
 import type { FokosRepartitionPlan, FokosShardingHooks, FokosStorageInterval } from "./runtime-types.js";
 import type { FokosMigrationPageBudget, FokosRuntimeConfig } from "./runtime-config.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 
 /** The stored form of an unbounded ancestor edge: the empty hash key, which `KeyCodec` never makes for a real key. */
 const UNBOUNDED_BOUNDARY: FokosCompositeKey = { hk: KeyCodec.encodeOptional(undefined), sk: KeyCodec.encodeOptional(undefined) };
@@ -517,6 +518,7 @@ export class RepartitionSource {
 			due.map(async (target) => {
 				const peer = this.deps.getPeer(this.#targetRef(target.partitionId));
 				await peer.fokosRpc("init", {
+					protocol: FOKOS_PROTOCOL_LEVEL,
 					repartitionId: row.id,
 					source: refOf(ctx),
 					target: this.#targetContext(ctx, target),
@@ -613,7 +615,7 @@ export class RepartitionSource {
 		const results = await Promise.allSettled(
 			due.map(async (target) => {
 				const peer = this.deps.getPeer(this.#targetRef(target.partitionId));
-				await peer.fokosRpc("startImport", { repartitionId: row.id, source: sourceRef });
+				await peer.fokosRpc("startImport", { protocol: FOKOS_PROTOCOL_LEVEL, repartitionId: row.id, source: sourceRef });
 			}),
 		);
 
@@ -987,6 +989,7 @@ export class RepartitionTarget {
 		let page: FokosMigrationPage;
 		try {
 			page = await peer.fokosRpc("migrationPull", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
 				repartitionId: rec.repartitionId,
 				target: refOf(this.deps.identity().ctx),
 				cursor: rec.cursor,
@@ -1277,6 +1280,7 @@ export class RepartitionTarget {
 		const peer = this.deps.getPeer(this.sourceRef(rec));
 		try {
 			await peer.fokosRpc("migrationAck", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
 				repartitionId: rec.repartitionId,
 				target: refOf(this.deps.identity().ctx),
 			});

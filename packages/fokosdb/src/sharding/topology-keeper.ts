@@ -20,6 +20,8 @@ import { SHARDING_INTERNAL_CODES, SHARDING_VALIDATION_CODES } from "./errors.js"
 import { INIT_RETRY_ALARM_MS } from "./scheduler.js";
 import { KeyCodec } from "./key-codec.js";
 import type { FokosCompositeKey, RoutingHash } from "../protocol/sharding/keys.js";
+import { FOKOS_PROTOCOL_LEVEL, type FokosProtocolField } from "../protocol/sharding/level.js";
+import { checkProtocolLevel } from "./protocol-level.js";
 import { asRoutingHash, compareRoutingHashes } from "./hash-primitives.js";
 import { PartitionIdHelper } from "./partition-id.js";
 import { validateTopology } from "./route-context.js";
@@ -1013,22 +1015,31 @@ export class FokosShardingAutoAdminDO<Env = unknown> extends DurableObject<Env> 
 		}
 	}
 
-	async registerRepartition(event: unknown): Promise<void> {
+	async registerRepartition(args: FokosProtocolField, event: unknown): Promise<void> {
+		checkProtocolLevel(args);
 		this.#checkInit("registerRepartition");
 		await this.keeper.registerRepartition(event);
 	}
 
-	async resetShardGroup(shardGroup: string): Promise<void> {
+	async resetShardGroup(args: FokosProtocolField, shardGroup: string): Promise<void> {
+		checkProtocolLevel(args);
 		this.#checkInit("resetShardGroup");
 		this.keeper.resetShardGroup(shardGroup);
 	}
 
-	async getTopology(shardGroup: string, ifNoneMatch?: string): Promise<FokosTopologyRead> {
+	async getTopology(args: FokosProtocolField, shardGroup: string, ifNoneMatch?: string): Promise<FokosTopologyRead> {
+		checkProtocolLevel(args);
 		this.#checkInit("getTopology");
 		return this.keeper.getTopology(shardGroup, ifNoneMatch);
 	}
 
-	async getRangeTopology(shardGroup: string, routingHash: RoutingHash, ifNoneMatch?: string): Promise<FokosTopologyRead> {
+	async getRangeTopology(
+		args: FokosProtocolField,
+		shardGroup: string,
+		routingHash: RoutingHash,
+		ifNoneMatch?: string,
+	): Promise<FokosTopologyRead> {
+		checkProtocolLevel(args);
 		this.#checkInit("getRangeTopology");
 		return this.keeper.getRangeTopology(shardGroup, routingHash, ifNoneMatch);
 	}
@@ -1138,8 +1149,8 @@ export async function fokosTopologyEntrypointFetch(request: Request, opts: Fokos
 	try {
 		const admin = opts.admin(shardGroup, routingHash);
 		read = routingHash
-			? await admin.getRangeTopology(shardGroup, routingHash, ifNoneMatch)
-			: await admin.getTopology(shardGroup, ifNoneMatch);
+			? await admin.getRangeTopology({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup, routingHash, ifNoneMatch)
+			: await admin.getTopology({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup, ifNoneMatch);
 	} catch (error) {
 		console.error({ message: "fokos/topology-entrypoint: the admin Durable Object failed.", shardGroup, error: String(error) });
 		return noStore(503);

@@ -16,6 +16,8 @@ import { throttleTrailing } from "../shared/tsutils.js";
 import { AddResult } from "../shared/bloom-filter.js";
 import { attachRouting, envelope, RouteCollector, routedError } from "./envelope.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
+import { FOKOS_PROTOCOL_LEVEL, type FokosLevelStep } from "../protocol/sharding/level.js";
+import { checkProtocolLevel, runAtLevel } from "./protocol-level.js";
 import {
 	asRoutingHash,
 	compareRoutingHashes,
@@ -133,6 +135,12 @@ const RPC_OPERATION_NAMES: { readonly [A in FokosShardingAction]: `fokosRpc.${A}
 	prepareDestroy: "fokosRpc.prepareDestroy",
 	destroy: "fokosRpc.destroy",
 };
+
+/**
+ * The level steps of the request and the answer of each control-plane action. An action that is not in
+ * the table has no step.
+ */
+const CONTROL_LEVEL_STEPS: { readonly [A in FokosShardingAction]?: readonly FokosLevelStep[] } = {};
 
 /** The names of the built-in jobs. They run first, in this order. */
 const BUILTIN_JOBS = ["target_import", "target_ack", "source_repartition", "source_cleanup", "admin_outbox"] as const;
@@ -466,9 +474,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		let collector: RouteCollector | undefined;
 		return await this.#guard(
 			op,
-			async () => {
+			routeCtx,
+			async (level) => {
 				this.#ensureIdentity(routeCtx)();
-				collector = new RouteCollector();
+				collector = new RouteCollector(level);
 				return (await this.#dispatch(op, compiled, req, collector)) as FokosEnvelope<Ops[K]["res"]>;
 			},
 			() => collector,
@@ -488,7 +497,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				});
 			}
 			const { call, signals } = this.#localCall();
-			const value = await descriptor.local(req, call);
+			const value = await runAtLevel(descriptor.levelSteps ?? [], collector.level, req, (r) => descriptor.local(r, call));
 			await this.#applySignals(signals);
 			return envelope(value, collector.build());
 		}
@@ -518,7 +527,11 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			case "one_owner":
 				return await this.#runOneOwner(op, compiled, pointSpans(spans), req, collector, scope);
 			case "fan_out":
-				return await this.#runFanOut(op, compiled, pointSpans(spans), req, collector, scope);
+				// A `fan_out` router builds new sub-requests with `split` and a new answer with `merge`, so it
+				// converts the request up to its own level first, and the merged answer down at the end.
+				return await runAtLevel(routedDescriptor(compiled).levelSteps ?? [], collector.level, req, (r) =>
+					this.#runFanOut(op, compiled, pointSpans(spans), r, collector, scope),
+				);
 			case "walk":
 				return scope.kind === "owned"
 					? await this.#runWalk(op, compiled, intervalSpan(spans), req, collector)
@@ -648,7 +661,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		collector.countForward();
 		let result: FokosEnvelope<unknown>;
 		try {
+			// The source runs the request of the original sender, so the call carries the level of that sender.
 			result = await this.#peer(this.#target.sourceRef(record)).fokosRpc("executeLocal", {
+				protocol: collector.level,
 				op,
 				repartitionId: record.repartitionId,
 				caller: this.identity().ref,
@@ -993,7 +1008,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			this.#admitIn(scope, op, descriptor, []);
 			const before = this.#beforeForwardIn(scope, descriptor, req);
 			const { call, signals } = this.#localCall(sliceOf(scope));
-			const value = await this.#runLocal(descriptor, req, call);
+			const value = await this.#runLocal(descriptor, req, call, collector.level);
 			await this.#applySignalsIn(scope, [...before, ...signals]);
 			return value;
 		}
@@ -1085,7 +1100,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					this.#admitIn(scope, op, descriptor, local);
 				}
 				this.#assertEpoch(plan.epoch);
-				localCall = { request, value: this.#runLocal(descriptor, request, call), signals: own };
+				localCall = { request, value: this.#runLocal(descriptor, request, call, collector.level), signals: own };
 			} catch (error) {
 				if (!settleAll) {
 					throw error;
@@ -1247,7 +1262,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			return await this.#forwardTo(collector, root, op, request, [routingHash]);
 		}
 		collector.add(this.#selfNode("executed"));
-		return await this.#runLocal(descriptor, request, this.#localCall(slice, [part]).call);
+		return await this.#runLocal(descriptor, request, this.#localCall(slice, [part]).call, collector.level);
 	}
 
 	/** Runs a walk on this partition: the host walks the planned visits of the interval. */
@@ -1312,7 +1327,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const local = (r: unknown, spans: () => readonly NormalizedSpan[]) => {
 			const { call, signals: own } = this.#localCall(slice, spans);
 			collector.add(this.#selfNode("executed"));
-			const out = this.#runLocal(descriptor, r, call);
+			const out = this.#runLocal(descriptor, r, call, collector.level);
 			signals.push(...own);
 			return out;
 		};
@@ -1695,7 +1710,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	async forward<K extends keyof Ops & string>(target: FokosPartitionRef, op: K, req: Ops[K]["req"]): Promise<FokosEnvelope<Ops[K]["res"]>> {
 		const compiled = this.#compiled[op];
 		invariant(compiled && compiled.kind !== "local", () => `fokos/runtime: ${op} cannot be forwarded`);
-		const collector = new RouteCollector();
+		const collector = new RouteCollector(FOKOS_PROTOCOL_LEVEL);
 		const value = await this.#forwardTo(collector, target, op, req, routingHashesOf(this.#spansOf(op, compiled, req)));
 		return envelope(value as Ops[K]["res"], collector.build());
 	}
@@ -1706,7 +1721,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		invariant(compiled?.kind === "walk", () => `fokos/runtime: ${op} is not a walk`);
 		const descriptor = routedDescriptor(compiled);
 		const execution = walkExecution(compiled);
-		const collector = new RouteCollector();
+		const collector = new RouteCollector(FOKOS_PROTOCOL_LEVEL);
 		const signals: FokosSignals[] = [];
 		// A fallback that plans the visit again walks the new plan with the walk of the operation. A local
 		// visit of it admits and signals as a planned local visit does.
@@ -1715,7 +1730,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			this.#admit(op, descriptor, spans);
 			const { call, signals: own } = this.#localCall(null, spans);
 			collector.add(this.#selfNode("executed"));
-			const out = this.#runLocal(descriptor, r, call);
+			const out = this.#runLocal(descriptor, r, call, collector.level);
 			signals.push(...own);
 			return out;
 		};
@@ -1799,45 +1814,53 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * - `destroy`: cancels the schedule, deletes all storage, and aborts the instance (see `#destroy`).
 	 */
 	async fokosRpc<A extends FokosShardingAction>(action: A, req: FokosShardingActions[A]["req"]): Promise<FokosShardingActions[A]["res"]> {
-		const call = { action, req } as FokosShardingRpcRequest;
 		let collector: RouteCollector | undefined;
+		// A caller of another version can send an action that this version does not know.
+		const known = Object.hasOwn(RPC_OPERATION_NAMES, action);
 		const result = await this.#guard(
-			// A caller of another version can send an action that this version does not know.
-			Object.hasOwn(RPC_OPERATION_NAMES, action) ? RPC_OPERATION_NAMES[action] : `fokosRpc.${String(action)}`,
-			async (): Promise<FokosShardingActions[FokosShardingAction]["res"]> => {
-				switch (call.action) {
-					case "init":
-						return await this.#target.initAsTarget(call.req);
-					case "startImport":
-						return await this.#target.startImport(call.req);
-					case "migrationPull":
-						return this.#source.servePage(call.req);
-					case "migrationAck":
-						return this.#source.acceptAck(call.req);
-					case "executeLocal":
-						collector = new RouteCollector();
-						return await this.#executeLocal(call.req, collector);
-					case "requestPromotion":
-						return await this.#requestPromotionRpc(call.req);
-					case "status":
-						return this.#status(call.req);
-					case "promotions":
-						return this.#promotions(call.req);
-					case "prepareDestroy":
-						return await this.#prepareDestroy(call.req);
-					case "destroy":
-						return await this.#destroy();
-					default: {
-						// The type is `never`, so an action without a case does not compile. At runtime, a caller of
-						// another version can send an action that this version does not know.
-						const unknownCall: never = call;
-						throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
-							message: "the control-plane action is not known",
-							attributes: { action: String((unknownCall as { action: unknown }).action) },
-						});
-					}
-				}
-			},
+			known ? RPC_OPERATION_NAMES[action] : `fokosRpc.${String(action)}`,
+			req,
+			async (level) =>
+				await runAtLevel(
+					(known ? CONTROL_LEVEL_STEPS[action] : undefined) ?? [],
+					level,
+					req,
+					async (converted): Promise<FokosShardingActions[FokosShardingAction]["res"]> => {
+						const call = { action, req: converted } as FokosShardingRpcRequest;
+						switch (call.action) {
+							case "init":
+								return await this.#target.initAsTarget(call.req);
+							case "startImport":
+								return await this.#target.startImport(call.req);
+							case "migrationPull":
+								return this.#source.servePage(call.req);
+							case "migrationAck":
+								return this.#source.acceptAck(call.req);
+							case "executeLocal":
+								collector = new RouteCollector(level);
+								return await this.#executeLocal(call.req, collector);
+							case "requestPromotion":
+								return await this.#requestPromotionRpc(call.req);
+							case "status":
+								return this.#status(call.req);
+							case "promotions":
+								return this.#promotions(call.req);
+							case "prepareDestroy":
+								return await this.#prepareDestroy(call.req);
+							case "destroy":
+								return await this.#destroy();
+							default: {
+								// The type is `never`, so an action without a case does not compile. At runtime, a caller of
+								// another version can send an action that this version does not know.
+								const unknownCall: never = call;
+								throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
+									message: "the control-plane action is not known",
+									attributes: { action: String((unknownCall as { action: unknown }).action) },
+								});
+							}
+						}
+					},
+				),
 			() => collector,
 		);
 		return result as FokosShardingActions[A]["res"];
@@ -1914,7 +1937,12 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			throw misrouted(RPC_OPERATION_NAMES.requestPromotion, "key outside this partition");
 		}
 		if (resolution.kind === "remote") {
-			return await this.#peer(resolution.target).fokosRpc("requestPromotion", { target: resolution.target, hashKey, data });
+			return await this.#peer(resolution.target).fokosRpc("requestPromotion", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
+				target: resolution.target,
+				hashKey,
+				data,
+			});
 		}
 		if (!this.#source.canQueue({ kind: "key_promotion", routingHash })) {
 			return { owner, queued: false, reason: "split_in_progress" };
@@ -2145,7 +2173,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	#setIdentity(identity: FokosPartitionIdentity, stored: FokosStoredPolicy<TPolicy>): void {
 		this.#identity = identity;
 		this.#stored = stored;
-		this.#routeCtx = { schema: 2, ...identity.ref, topology: identity.topology, ...stored };
+		this.#routeCtx = { protocol: FOKOS_PROTOCOL_LEVEL, ...identity.ref, topology: identity.topology, ...stored };
 		// The own slice is not in the list: a learner decodes it from the partition ID of the node.
 		this.#rangeAncestors = identity.range?.ancestors ?? [];
 	}
@@ -2523,7 +2551,13 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const compiled = this.#compiled[op];
 		invariant(compiled && compiled.kind !== "local", () => `fokos/runtime: ${op} cannot be forwarded`);
 		const descriptor = routedDescriptor(compiled);
-		const targetCtx: FokosRouteContext<TPolicy> = { ...this.routeContext(), partitionId: target.partitionId, doName: target.doName };
+		// A relay keeps the level of the original sender. A `fan_out` sub-request has the level of its body.
+		const targetCtx: FokosRouteContext<TPolicy> = {
+			...this.routeContext(),
+			protocol: this.#bodyLevel(descriptor, collector.level),
+			partitionId: target.partitionId,
+			doName: target.doName,
+		};
 		const stub = this.#stub(targetCtx, target.doName);
 		collector.countForward();
 		const call = descriptor.forward
@@ -2784,8 +2818,21 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		return endHash === null ? null : { routingHash: endHash };
 	}
 
-	#runLocal(descriptor: RoutedOperation, req: unknown, call: FokosLocalCall): unknown {
-		const out = descriptor.local(req, call);
+	/**
+	 * The level of the body of a request from a sender at `senderLevel`. A relay forwards the body of the
+	 * sender unchanged. A `fan_out` operation converts the body up to the level of this release first, and
+	 * a body from a sender at a higher level keeps the fields of that level, which this release reads.
+	 */
+	#bodyLevel(descriptor: RoutedOperation, senderLevel: number): number {
+		return descriptor.execution.kind === "fan_out" ? Math.max(FOKOS_PROTOCOL_LEVEL, senderLevel) : senderLevel;
+	}
+
+	/**
+	 * Runs the handler on a request from a sender at `level`. `#execute` converts the request of a
+	 * `fan_out` operation up before it splits it, so the local part of a `fan_out` runs no step.
+	 */
+	#runLocal(descriptor: RoutedOperation, req: unknown, call: FokosLocalCall, level: number): unknown {
+		const out = runAtLevel(descriptor.levelSteps ?? [], this.#bodyLevel(descriptor, level), req, (r) => descriptor.local(r, call));
 		if ((descriptor.localMode ?? "sync") === "sync" && isThenable(out)) {
 			throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_local_must_be_sync, {
 				message: 'a synchronous local handler returned a thenable; declare localMode: "async" and close the cutover race in the handler',
@@ -2822,7 +2869,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const { call, signals } = this.#localCall(sliceOf(scope), spans);
 		collector.add(this.#selfNode("executed"));
 		this.#assertEpoch(epoch);
-		const value = await this.#runLocal(descriptor, req, call);
+		const value = await this.#runLocal(descriptor, req, call, collector.level);
 		return { value, signals };
 	}
 
@@ -3123,12 +3170,20 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	// ═══ plumbing ═══════════════════════════════════════════════════════════
 
 	/**
-	 * Runs one entry point: the destroy fence first, then `fn`, and every error that leaves is a
-	 * `FokosError` that carries the routing of this partition. The `status`, `promotions`,
-	 * `prepareDestroy`, and `destroy` actions stay available behind the fence.
+	 * Runs one entry point: the check of the protocol level in `carrier` first, then the destroy fence,
+	 * then `fn` with the level of the sender. Every error that leaves is a `FokosError` that carries the
+	 * routing of this partition. The `status`, `promotions`, `prepareDestroy`, and `destroy` actions stay
+	 * available behind the fence.
 	 */
-	async #guard<T>(name: string, fn: () => Promise<T>, collector?: () => RouteCollector | undefined): Promise<T> {
+	async #guard<T>(
+		name: string,
+		carrier: unknown,
+		fn: (level: number) => Promise<T>,
+		collector?: () => RouteCollector | undefined,
+	): Promise<T> {
 		try {
+			// Before any gate and any read of the request, so a refused request had no effect.
+			const level = checkProtocolLevel(carrier);
 			const descriptor = this.#ops[name];
 			const passesDestroyFence =
 				name === RPC_OPERATION_NAMES.status ||
@@ -3160,14 +3215,14 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					attributes: { operation: name, ...causeAttributes(initError) },
 				});
 			}
-			return await fn();
+			return await fn(level);
 		} catch (e) {
 			const err = FokosError.wrap(e);
 			// Best effort: a failed attachment must never replace the error. A partition without an
 			// identity attaches nothing, because its routing would name nothing.
 			if (!routedError(err) && this.#identity) {
 				try {
-					const routes = collector?.() ?? new RouteCollector();
+					const routes = collector?.() ?? new RouteCollector(FOKOS_PROTOCOL_LEVEL);
 					// Admission, the lifecycle gate, and owner resolution all throw before any handler
 					// runs, so the list can still be empty here. The caller must learn which partition
 					// refused the request either way, and a partition that had already forwarded is the

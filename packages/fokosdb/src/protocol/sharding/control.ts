@@ -5,6 +5,7 @@
 import type { FokosEnvelope } from "./envelope.js";
 import type { FokosCompositeKey, KeyBytes, RoutingHash } from "./keys.js";
 import type { FokosPartitionRef, FokosRouteContext, RangeAncestorInfo } from "./route-context.js";
+import type { FokosProtocolField } from "./level.js";
 
 /**
  * The part of a source partition's keyspace that one repartition target owns.
@@ -107,11 +108,8 @@ export type FokosRequestPromotionResult = { owner: FokosPartitionRef } & (
 	| { queued: false; reason: "split_in_progress" }
 );
 
-/**
- * The control-plane actions of `FokosShardingRpc.fokosRpc`: the request and the result of each one.
- * The runtime calls only these actions on a peer of the host's own class.
- */
-export type FokosShardingActions = {
+/** The request and the result of each control-plane action, without the level of the sender. */
+type FokosShardingActionShapes = {
 	init: { req: FokosInitRequest; res: void };
 	startImport: { req: FokosStartImportRequest; res: void };
 	migrationPull: { req: FokosMigrationPullRequest; res: FokosMigrationPage };
@@ -123,6 +121,18 @@ export type FokosShardingActions = {
 	prepareDestroy: { req: FokosPrepareDestroyRequest; res: void };
 	/** Cancel the schedule, delete all storage, abort. The caller reads the status and every promotions page first. */
 	destroy: { req: FokosDestroyRequest; res: void };
+};
+
+/**
+ * The control-plane actions of `FokosShardingRpc.fokosRpc`: the request and the result of each one.
+ * The runtime calls only these actions on a peer of the host's own class. Each request carries the
+ * level of its sender.
+ */
+export type FokosShardingActions = {
+	[A in keyof FokosShardingActionShapes]: {
+		req: FokosShardingActionShapes[A]["req"] & FokosProtocolField;
+		res: FokosShardingActionShapes[A]["res"];
+	};
 };
 
 export type FokosShardingAction = keyof FokosShardingActions;
@@ -186,4 +196,4 @@ export type FokosPrepareDestroyRequest = {
 	rootContext?: FokosRouteContext<unknown>;
 };
 
-export type FokosDestroyRequest = Record<string, never>;
+export type FokosDestroyRequest = Record<never, never>;
