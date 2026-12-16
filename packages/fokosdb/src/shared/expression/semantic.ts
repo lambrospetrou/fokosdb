@@ -1,4 +1,4 @@
-import type { JsonPrimitive } from "../json-types.js";
+import type { JsonPrimitive } from "../../protocol/fokosdb/json.js";
 import { getActionDefinition } from "./action-registry.js";
 import { decodeByteLiteral } from "./byte-literal.js";
 import { ExpressionError } from "./errors.js";
@@ -28,7 +28,7 @@ import {
 	versionValue,
 } from "./operation-registry.js";
 import { type PathSegment, isParentPath, pathsEqual, validateReadJsonPath, validateWriteJsonPath } from "./path.js";
-import { EXPRESSION_NATIVE_TYPES, type ExpressionNativeType } from "./types.js";
+import { EXPRESSION_NATIVE_TYPES, type ExpressionNativeType } from "../../protocol/fokosdb/expressions.js";
 import { utf8ByteLength, utf8WithinLimit } from "./utf8.js";
 
 export const EXPRESSION_REQUIRED_COLUMNS = ["hk", "sk", "v", "ttl_epoch_utc_seconds", "data_kind", "data"] as const;

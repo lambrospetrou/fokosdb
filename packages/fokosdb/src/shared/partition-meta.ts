@@ -4,7 +4,7 @@
  * that actor is still in the list: the byte cap of the list can drop it. This is where the routing
  * state stops: the internal hints of the routing never reach a caller.
  */
-import type { PartitionMeta, WirePartitionMeta } from "./types.js";
+import type { PartitionMeta, WirePartitionMeta } from "../protocol/fokosdb/meta.js";
 import { isRangePartition } from "../sharding/partition-id.js";
 import type { FokosPublicRoute, FokosPublicRouting } from "../sharding/runtime-types.js";
 

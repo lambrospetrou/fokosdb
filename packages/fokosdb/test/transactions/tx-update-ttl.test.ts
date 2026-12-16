@@ -1,8 +1,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, vi } from "vitest";
 import invariant from "../../src/shared/invariant.js";
-import type { UpdateExpression } from "../../src/shared/types.js";
-import type { ExpressionValue } from "../../src/shared/expression/types.js";
+import type { ExpressionValue, UpdateExpression } from "../../src/protocol/fokosdb/expressions.js";
 import { compileUpdateExpression } from "../../src/shared/expression/compiler.js";
 import { EXPRESSION_LIMITS } from "../../src/shared/expression/limits.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";

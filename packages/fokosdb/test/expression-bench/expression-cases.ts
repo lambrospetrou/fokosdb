@@ -26,7 +26,7 @@ import type {
 	ExpressionValue,
 	ProjectionExpression,
 	UpdateExpression,
-} from "../../src/shared/expression/types.js";
+} from "../../src/protocol/fokosdb/expressions.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { routingHashFor } from "../routing-hash.js";
 

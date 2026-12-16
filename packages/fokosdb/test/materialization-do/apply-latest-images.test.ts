@@ -1,16 +1,14 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type {
-	ApplyLatestImagesRequest,
-	LatestImage,
-	FokosDBMaterializationDO,
-} from "../../src/server/materialization/do-materialization.js";
+import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
+import type { ApplyLatestImagesRequest, LatestImage } from "../../src/protocol/fokosdb/materialization.js";
 import { materializationStubByName } from "../../src/shared/do-stubs.js";
-import { createTableConfig, materializationTableConfig, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import { createTableConfig, materializationTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
-import { DATA_KINDS } from "../../src/shared/types.js";
+import { DATA_KINDS } from "../../src/protocol/fokosdb/items.js";
 import { MaterializationStore } from "../../src/server/materialization/materialization-store.js";
 import type { MaterializationDOConfig, MaterializationDOConfigOverrides } from "../../src/server/host-config.js";
 import { kb } from "../partition-do/helpers.js";

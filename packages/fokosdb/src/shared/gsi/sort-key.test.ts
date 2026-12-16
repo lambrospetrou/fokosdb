@@ -1,7 +1,8 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { propertyRuns } from "../../../test/property-based/harness.js";
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import { decodeGsiSortKey, encodeGsiSortKey, escapeKey, gsiEntryPrefixLength, gsiItemSortKey } from "./sort-key.js";
 
 const k = (key: string | Uint8Array) => KeyCodec.encode(key);

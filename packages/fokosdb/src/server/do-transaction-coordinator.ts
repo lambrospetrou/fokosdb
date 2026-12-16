@@ -2,21 +2,16 @@ import { itemSpan } from "../sharding/storage-position.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { DurableObject } from "cloudflare:workers";
 import { SQLSchemaMigration, SQLSchemaMigrations } from "durable-utils/sql-migrations";
-import {
-	fokosDBRoutingHashSeedResolverOf,
-	partitionShardGroupOfCoordinator,
-	type FokosDBPolicy,
-	type FokosDBRouteContext,
-	type FokosDBTableConfig,
-} from "../shared/partition-context.js";
-import { KeyCodec, type KeyBytes } from "../sharding/key-codec.js";
+import { fokosDBRoutingHashSeedResolverOf, partitionShardGroupOfCoordinator } from "../shared/partition-context.js";
+import type { FokosDBPolicy, FokosDBRouteContext, FokosDBTableConfig } from "../protocol/fokosdb/policy.js";
+import { KeyCodec } from "../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { PartitionIdHelper } from "../sharding/partition-id.js";
-import { asRoutingHash, maxHashDepth, type RoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
+import { asRoutingHash, maxHashDepth, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import { FokosShardingRuntime } from "../sharding/runtime.js";
 import { INIT_RETRY_ALARM_MS } from "../sharding/scheduler.js";
 import type { FokosMigrationPageBudget, FokosRuntimeConfigOverrides } from "../sharding/runtime-config.js";
 import type {
-	FokosEnvelope,
 	FokosLifecycle,
 	FokosOperations,
 	FokosSpan,
@@ -25,11 +20,13 @@ import type {
 	FokosStorageInterval,
 	RouteKey,
 } from "../sharding/runtime-types.js";
-import type { FokosShardingAction, FokosShardingActions, FokosShardingRpc } from "../sharding/repartition-types.js";
+import type { FokosEnvelope } from "../protocol/sharding/envelope.js";
+import type { FokosShardingRpc } from "../sharding/repartition-types.js";
+import type { FokosShardingAction, FokosShardingActions } from "../protocol/sharding/control.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
 import { FokosShardingClient, dropCallCost, type FokosRetryPolicy } from "../sharding/client.js";
 import type { PartitionOps } from "./do-partition.js";
-import { DATA_KINDS, type DataKind } from "../shared/types.js";
+import { DATA_KINDS, type DataKind } from "../protocol/fokosdb/items.js";
 import { answerMeta, PartitionMetaJoin } from "../shared/partition-meta.js";
 import {
 	COORDINATOR_REF_VERSION,
@@ -45,11 +42,11 @@ import {
 	type RecoverTransactionResult,
 	type RejectionReasonEncoded,
 	type TCState,
-	type TransactWriteOperationResultEncoded,
 	type TransactionItem,
 	type TransactionItemKey,
 	type TransactionPartitionsAnswer,
-} from "../shared/transaction-wire-types.js";
+	type TransactWriteOperationResultEncoded,
+} from "../protocol/fokosdb/transactions.js";
 import { partitionStubByName, txCoordinatorStubByName } from "../shared/do-stubs.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../shared/namespaces.js";
 import { hostNamespaceResolver } from "./host-namespaces.js";
@@ -67,8 +64,8 @@ import {
 	TRANSACTION_PENDING_CODES,
 	UNAVAILABLE_CODES,
 	VALIDATION_CODES,
-	type FokosErrorWire,
 } from "../shared/errors.js";
+import type { FokosErrorWire } from "../protocol/sharding/errors.js";
 import invariant from "../shared/invariant.js";
 import { parseWithBytes, stringifyWithBytes } from "../shared/json-bytes.js";
 import { exists, one, tryOne } from "../shared/sql-cursor.js";
@@ -93,9 +90,10 @@ import {
 	type TransactionCoordinatorDOConfig,
 	type TransactionCoordinatorDOConfigOverrides,
 } from "./host-config.js";
-import type { ConditionExpression, UpdateExpression } from "../shared/expression/types.js";
+import type { ConditionExpression, UpdateExpression } from "../protocol/fokosdb/expressions.js";
 import { parseJSONTrusted } from "../shared/tsutils.js";
 import { WORKERS_RPC_MAX_BYTES } from "../sharding/rpc-limits.js";
+import type { CoordinatorMethods, CoordinatorOps } from "../protocol/fokosdb/operations.js";
 
 const encoder = new TextEncoder();
 
@@ -397,22 +395,14 @@ function tokenSpan(token: string): FokosSpan {
 	return { kind: "hash_key", hashKey: encodeHashKey(token, DEFAULT_LIMITS) };
 }
 
-/**
- * The operations of the coordinator. Both are keyed by the idempotency token, and both handlers
- * await partitions, so each durable transition tests ownership itself (see `transition`).
- */
-export type CoordinatorOps = {
-	initiateWrite: { req: InitiateWriteRequest; res: InitiateWriteResponseEncoded };
-	recoverTransaction: { req: RecoverTransactionRequest; res: RecoverTransactionResult };
-};
-
 /** The RPC surface of the class. */
-type CoordinatorRpc = FokosShardingRpc & {
-	[K in keyof CoordinatorOps]: (
-		ctx: FokosDBRouteContext,
-		req: CoordinatorOps[K]["req"],
-	) => Promise<FokosEnvelope<CoordinatorOps[K]["res"]>>;
-};
+type CoordinatorRpc = FokosShardingRpc &
+	CoordinatorMethods & {
+		[K in keyof CoordinatorOps]: (
+			ctx: FokosDBRouteContext,
+			req: CoordinatorOps[K]["req"],
+		) => Promise<FokosEnvelope<CoordinatorOps[K]["res"]>>;
+	};
 
 /**
  * The position of a migration page: the primary key of the last `tc_state` row that the page read. The

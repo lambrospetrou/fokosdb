@@ -9,7 +9,8 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import type { FokosDB } from "../../src/client/db.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
-import { createTableConfig, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import { createTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import {
 	DEFAULT_LIMITS,
@@ -19,11 +20,12 @@ import {
 	MAX_PAYLOAD_BYTES_PER_TX,
 	txOrderTimestampNow,
 } from "../../src/shared/transaction-limits.js";
-import { asRoutingHash, compareRoutingHashes, type RoutingHash } from "../../src/sharding/hash-primitives.js";
+import { asRoutingHash, compareRoutingHashes } from "../../src/sharding/hash-primitives.js";
+import type { RoutingHash } from "../../src/protocol/sharding/keys.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import type { FokosImportRecord } from "../../src/sharding/repartition-types.js";
-import type { FokosPartitionRef } from "../../src/sharding/route-context.js";
+import type { FokosPartitionRef } from "../../src/protocol/sharding/route-context.js";
 import type { FokosStorageInterval, RouteKey } from "../../src/sharding/runtime-types.js";
 import { FOKOS_KV_KEYS } from "../../src/sharding/sharding-store.js";
 import { fokosErrorWith } from "../errors-matchers.js";

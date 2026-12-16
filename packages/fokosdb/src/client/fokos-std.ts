@@ -14,7 +14,9 @@ import type {
 } from "../shared/batch-api-types.js";
 import { PartitionMetaJoin } from "../shared/partition-meta.js";
 import { validateKeyContent } from "../shared/transaction-limits.js";
-import type { FokosMeta, HashKey, QueryItemsOptions, SortKey } from "../shared/types.js";
+import type { QueryItemsOptions } from "../shared/types.js";
+import type { FokosMeta } from "../protocol/fokosdb/meta.js";
+import type { HashKey, SortKey } from "../protocol/fokosdb/items.js";
 import { resolveRetryOptions, type FokosDBRetryOptions } from "./db.js";
 
 type QuerySpec = QueryItemsOptions["queries"][number];

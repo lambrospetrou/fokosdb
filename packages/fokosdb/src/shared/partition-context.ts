@@ -11,19 +11,23 @@ import type { FokosDBPartitionDO } from "../server/do-partition.js";
 import type { FokosDBTransactionCoordinatorDO } from "../server/do-transaction-coordinator.js";
 import type { FokosDBMaterializationDO } from "../server/materialization/do-materialization.js";
 import type { FokosDBAutoAdminDO } from "../server/do-auto-admin.js";
-import type { FokosRangeConfig, FokosRouteContext, FokosTopology } from "../sharding/route-context.js";
-import { GOLDEN_RATIO_BIGINT, hash64, type RoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
+import type { FokosRangeConfig, FokosTopology } from "../protocol/sharding/route-context.js";
+import { GOLDEN_RATIO_BIGINT, hash64, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
 import { validatePolicyVersion, validateRangeConfig, validateTopology } from "../sharding/route-context.js";
 import { FokosValidationError, VALIDATION_CODES } from "./errors.js";
 import { SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
 import invariant from "./invariant.js";
 import { isDurableObjectNamespace, NAMESPACE_FINGERPRINT_LENGTH, namespaceFingerprint, type FokosNamespaceRole } from "./namespaces.js";
-import { resolveLimits, type FokosDBLimitOverrides, type FokosDBLimits } from "./transaction-limits.js";
-
-export type SplitConditions = {
-	/** The size in megabytes that makes the partition split. */
-	maxSizeMb?: number;
-};
+import { resolveLimits } from "./transaction-limits.js";
+import type {
+	FokosDBLimitOverrides,
+	FokosDBLimits,
+	FokosDBPolicy,
+	FokosDBRouteContext,
+	FokosDBTableConfig,
+	SplitConditions,
+} from "../protocol/fokosdb/policy.js";
 
 const NAMESPACE_ROLES = ["partitions", "transactionCoordinators", "materializations", "admin"] as const;
 
@@ -60,44 +64,6 @@ export type FokosDBNamespaces = {
 	 */
 	readonly admin?: DurableObjectNamespace<FokosDBAutoAdminDO>;
 };
-
-/**
- * What FokosDB needs on every partition and coordinator, beside the topology. Only a request with a
- * higher `policyVersion` replaces it. The exception is `nsFp`, `nsTxFp` and `nsMatFp`: a change to those
- * selects another Durable Object namespace, which an object inside the old namespace cannot detect,
- * so a shard group must keep them for life.
- */
-export type FokosDBPolicy = {
-	/** The fingerprint of the `FokosDBPartitionDO` namespace. */
-	nsFp: string;
-	/** The fingerprint of the `FokosDBTransactionCoordinatorDO` namespace. */
-	nsTxFp: string;
-	/** The fingerprint of the `FokosDBMaterializationDO` namespace. Present when the table has one. Never change it. */
-	nsMatFp?: string;
-	/**
-	 * The location hint for the Durable Objects of this table. It is best-effort placement advice for
-	 * the first time each object spawns. It is not part of the identity of an object.
-	 */
-	locationHint?: DurableObjectLocationHint;
-	hashSplitConditions: SplitConditions;
-	rangeSplitConditions: SplitConditions;
-	/**
-	 * The key size limits that the table overrides. Absent when the table uses the defaults, so a table
-	 * with no overrides sends no extra bytes. Only the client reads it, through `resolveLimits`.
-	 */
-	limits?: FokosDBLimitOverrides;
-	/**
-	 * True when each partition records its item changes for export. Absent when false, so a table
-	 * without capture sends no extra bytes.
-	 */
-	captureChanges?: true;
-	/** The fingerprint of the `FokosDBAutoAdminDO` namespace. Absent: no partition or coordinator reports its repartitions. */
-	nsAdminFp?: string;
-	/** The export name of the `FokosDBTopologyCache` entrypoint. Absent: no caller reads the topology. Needs `nsAdminFp`. */
-	topologyEntrypoint?: string;
-};
-
-export type FokosDBRouteContext = FokosRouteContext<FokosDBPolicy>;
 
 /**
  * FokosDB names its own shard groups with this prefix, so a table name must not start with it. The
@@ -363,14 +329,6 @@ function tableNameOf(topology: FokosTopology): string {
 
 /** The part of a route context that selects a namespace and a stub: enough for a Worker with no partition in mind. */
 export type FokosDBStubContext = Pick<FokosDBRouteContext, "topology" | "policy">;
-
-/** One table configuration: what `FokosRouter` is built from. */
-export type FokosDBTableConfig = {
-	topology: FokosTopology;
-	rangeConfig: FokosRangeConfig;
-	policy: FokosDBPolicy;
-	policyVersion: number;
-};
 
 /**
  * The identity of a table. FokosDB derives the Durable Object names of the table from these values,

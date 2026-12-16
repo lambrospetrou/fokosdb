@@ -1,10 +1,16 @@
-import type { JsonPrimitive } from "../json-types.js";
+import type { JsonPrimitive } from "../../protocol/fokosdb/json.js";
 import { decodeByteLiteral } from "./byte-literal.js";
 import { ExpressionError } from "./errors.js";
 import { EXPRESSION_LIMITS } from "./limits.js";
 import { validateScalarLiteral } from "./literal.js";
 import { validateReadJsonPath, validateWriteJsonPath } from "./path.js";
-import type { ConditionExpression, ExpressionReference, ExpressionValue, UpdateAction, UpdateTarget } from "./types.js";
+import type {
+	ConditionExpression,
+	ExpressionReference,
+	ExpressionValue,
+	UpdateAction,
+	UpdateTarget,
+} from "../../protocol/fokosdb/expressions.js";
 import { isArray } from "../tsutils.js";
 import { utf8WithinLimit } from "./utf8.js";
 

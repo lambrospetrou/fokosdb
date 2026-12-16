@@ -4,17 +4,13 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FokosDBStd } from "../../src/client/fokos-std.js";
-import type {
-	BatchWriteItemsRpcRequest,
-	BatchWriteItemsRpcResponse,
-	BatchWriteRpcItem,
-	FokosDBPartitionDO,
-} from "../../src/server/do-partition.js";
+import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
+import type { BatchWriteItemsRpcRequest, BatchWriteItemsRpcResponse, BatchWriteRpcItem } from "../../src/protocol/fokosdb/items.js";
 import type { ItemBatcher } from "../../src/shared/batch-api-types.js";
-import type { ConditionExpression } from "../../src/shared/expression/types.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { ConditionExpression } from "../../src/protocol/fokosdb/expressions.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { MAX_CONDITION_CHECK_IMAGE_BYTES_PER_TX, MAX_ITEM_BYTES, MAX_ITEMS_PER_REQUEST } from "../../src/shared/transaction-limits.js";
-import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { recordedTxCalls } from "../controlled-partition-do.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { betweenPhases, controlledPartition, holdPendingLock, keysAcrossPartitions, makeDB } from "../transactions/tx-helpers.js";

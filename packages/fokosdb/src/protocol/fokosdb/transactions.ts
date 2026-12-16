@@ -1,14 +1,19 @@
 /**
  * The 2PC wire: what `db.ts`, the FokosDBTransactionCoordinatorDO and the FokosDBPartitionDO participants send each
- * other. None of it reaches a caller of FokosDB — the caller-facing shapes are in
- * `transaction-api-types.ts`, which this module builds on and never imports back from.
+ * other. The caller-facing shapes are in `shared/transaction-api-types.ts`, which builds on this module.
  */
-import type { ConditionExpression, ProjectionExpression, UpdateExpression } from "./expression/types.js";
-import type { ProjectedWireRow } from "./expression/projection.js";
-import type { KeyBytes } from "../sharding/key-codec.js";
-import type { FokosDBTableConfig } from "./partition-context.js";
-import type { IdempotencyToken, RejectionReasonOf, TransactionId, TransactWriteExecutionMode } from "./transaction-api-types.js";
-import type { ConditionCheckImageEncoded, DataKind, FokosMeta, ReturnValuesOnConditionCheckFailure, WirePartitionMeta } from "./types.js";
+import type { KeyBytes } from "../sharding/keys.js";
+import type { ConditionExpression, ProjectedWireRow, ProjectionExpression, UpdateExpression } from "./expressions.js";
+import type {
+	ConditionCheckImage,
+	ConditionCheckImageEncoded,
+	DataKind,
+	HashKey,
+	ReturnValuesOnConditionCheckFailure,
+	SortKey,
+} from "./items.js";
+import type { FokosMeta, WirePartitionMeta } from "./meta.js";
+import type { FokosDBTableConfig } from "./policy.js";
 
 // ─── Shared primitives ────────────────────────────────────────────────────────
 
@@ -23,6 +28,53 @@ export type TransactionPartitionsAnswer = { partitions: WirePartitionMeta[] };
 
 /** The `meta` of the participant answers that one request to the coordinator got. The client adds `txCoordinator`. */
 export type ParticipantsMeta = Omit<FokosMeta, "txCoordinator">;
+
+// ─── Transaction identity ─────────────────────────────────────────────────────
+
+/** Internal per-attempt identifier. Always a UUID, never reused across retries. */
+export type TransactionId = string;
+
+/** External idempotency key. = clientRequestToken when provided, else transactionId. */
+export type IdempotencyToken = string;
+
+// ─── Rejection reasons ────────────────────────────────────────────────────────
+
+// Result/OUT type: keys are decoded to the public form (string for UTF-8, Uint8Array for binary) by
+// the producing participant, so rejections are user-readable and JSON-serializable for the TC.
+export type RejectionReasonOf<I = ConditionCheckImage> =
+	| { code: "condition_failed"; hashKey: HashKey; sortKey?: SortKey; item?: I }
+	| { code: "timestamp_conflict"; hashKey: HashKey; sortKey?: SortKey }
+	| {
+			code: "pending_conflict";
+			hashKey: HashKey;
+			sortKey?: SortKey;
+			conflictingTransactionId: TransactionId;
+	  }
+	/** The transaction timestamp is too far ahead of the clock of the partition that owns the operation. */
+	| {
+			code: "clock_skew";
+			hashKey: HashKey;
+			sortKey?: SortKey;
+			/** Both timestamps are in the transaction order unit: the partition wall clock and the transaction timestamp. */
+			serverTimestampMicros: number;
+			transactionTimestampMicros: number;
+	  }
+	| { code: "update_not_applicable"; hashKey: HashKey; sortKey?: SortKey }
+	/**
+	 * A `set` value evaluated to bytes for this item, and a JSON document cannot hold bytes. It is one
+	 * cause of an inapplicable update, reported on its own because the caller can act on it: a key
+	 * reference is a valid update value for a text key and not for a binary one, and a SQLite function
+	 * can return a blob for one item and text for the next.
+	 */
+	| { code: "update_value_is_bytes"; hashKey: HashKey; sortKey?: SortKey }
+	/**
+	 * A `set` value of `ttlAt` evaluated to a value that is not a whole number greater than zero for
+	 * this item. A missing value is `update_not_applicable`.
+	 */
+	| { code: "update_ttl_invalid"; hashKey: HashKey; sortKey?: SortKey }
+	| { code: "item_too_large"; hashKey: HashKey; sortKey?: SortKey };
+
+export type TransactWriteExecutionMode = "standard" | "ordered_per_item";
 
 // ─── FokosDBPartitionDO — Prepare ────────────────────────────────────────────────────
 

@@ -8,16 +8,12 @@ import { expect, vi } from "vitest";
 import { FokosDB, type FokosDBRetryOptions } from "../../src/client/db.js";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
-import {
-	coordinatorShardGroup,
-	type FokosDBPolicy,
-	type FokosDBRouteContext,
-	createTableConfig,
-} from "../../src/shared/partition-context.js";
-import { txOrderTimestampNow, type FokosDBLimitOverrides } from "../../src/shared/transaction-limits.js";
+import { coordinatorShardGroup, createTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBLimitOverrides, FokosDBPolicy, FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
+import { txOrderTimestampNow } from "../../src/shared/transaction-limits.js";
 import { testNamespaces } from "../namespaces.js";
-import type { TransactionItem } from "../../src/shared/transaction-wire-types.js";
-import type { PartitionMeta } from "../../src/shared/types.js";
+import type { TransactionItem } from "../../src/protocol/fokosdb/transactions.js";
+import type { PartitionMeta } from "../../src/protocol/fokosdb/meta.js";
 import { recordedTxCalls, type ControlledPartitionDO, type TxOp, type TxRequest } from "../controlled-partition-do.js";
 import type { ControlledTransactionCoordinatorDO } from "../controlled-transaction-coordinator-do.js";
 import { openedRpc } from "../partition-do/helpers.js";

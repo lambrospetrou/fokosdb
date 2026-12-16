@@ -5,12 +5,14 @@
  */
 import { itemSpan } from "../../sharding/storage-position.js";
 import { classifyBatchFailure } from "../../shared/batch-failure.js";
-import { gsiTableConfig, type FokosDBPolicy, type FokosDBRouteContext, type FokosDBTableConfig } from "../../shared/partition-context.js";
+import { gsiTableConfig } from "../../shared/partition-context.js";
+import type { FokosDBPolicy, FokosDBRouteContext, FokosDBTableConfig } from "../../protocol/fokosdb/policy.js";
 import { FokosShardingClient } from "../../sharding/client.js";
 import type { RoutingHashSeedResolver } from "../../sharding/hash-primitives.js";
 import type { FokosPlatform } from "../../shared/platform.js";
 import type { FokosTopologyCacheOptions } from "../../sharding/topology-cache.js";
-import type { GsiWriteEntriesRequest, PartitionOps } from "../do-partition.js";
+import type { PartitionOps } from "../do-partition.js";
+import type { GsiWriteEntriesRequest } from "../../protocol/fokosdb/materialization.js";
 import type { GsiEntryOutcome } from "./target-runner.js";
 import type { GsiTargetDefinition } from "./targets.js";
 

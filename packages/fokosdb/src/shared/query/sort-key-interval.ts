@@ -1,7 +1,7 @@
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
-import type { SkInterval } from "./sk-interval.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import type { SkInterval } from "../../protocol/fokosdb/items.js";
 import type { SortKeyCondition } from "../types.js";
-import type { RoutingHash } from "../../sharding/hash-primitives.js";
 import { hashKeyInterval } from "../../sharding/storage-position.js";
 import type { FokosStorageInterval } from "../../sharding/runtime-types.js";
 

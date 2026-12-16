@@ -40,7 +40,8 @@ import {
 } from "../sharding/errors.js";
 import type { ExpressionError, ExpressionErrorCode } from "./expression/errors.js";
 import type { ConditionFailedReason, TransactWriteOperationResult } from "./transaction-api-types.js";
-import type { AnsweredPartitionMeta, FokosMeta } from "./types.js";
+import type { AnsweredPartitionMeta } from "./types.js";
+import type { FokosMeta } from "../protocol/fokosdb/meta.js";
 
 export const CONDITION_CHECK_CODES = defineCodes("FokosConditionCheckError", "caller", 409, {
 	condition_failed: "usbs9w",

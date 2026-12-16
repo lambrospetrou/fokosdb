@@ -46,9 +46,47 @@ export default defineConfig({
 					{
 						patterns: [
 							{
-								group: ["**/client/**", "**/server/**", "**/shared/**", ...SHARDING_ALLOWED_SHARED.map((name) => `!**/shared/${name}.js`)],
+								group: [
+									"**/client/**",
+									"**/server/**",
+									"**/protocol/fokosdb/**",
+									"**/shared/**",
+									...SHARDING_ALLOWED_SHARED.map((name) => `!**/shared/${name}.js`),
+								],
 								message: "The sharding library must not import a FokosDB module.",
 							},
+						],
+					},
+				],
+			},
+		},
+		{
+			// Each type that crosses an RPC boundary is in `src/protocol/`, so each change of a wire shape is a
+			// change in that directory. A shape there must not depend on a module outside `src/protocol/`.
+			// `protocol/sharding/` is the part that the sharding library owns, so it does not use
+			// `protocol/fokosdb/`.
+			files: ["src/protocol/sharding/**/*.ts"],
+			rules: {
+				"no-restricted-imports": [
+					"error",
+					{
+						patterns: [
+							{ group: ["../**"], message: "A module of protocol/sharding/ imports only from protocol/sharding/." },
+							{ regex: "^[^.]", message: "A module of protocol/ imports no package." },
+						],
+					},
+				],
+			},
+		},
+		{
+			files: ["src/protocol/fokosdb/**/*.ts"],
+			rules: {
+				"no-restricted-imports": [
+					"error",
+					{
+						patterns: [
+							{ group: ["../**", "!../sharding/**"], message: "A module of protocol/ imports only from protocol/." },
+							{ regex: "^[^.]", message: "A module of protocol/ imports no package." },
 						],
 					},
 				],

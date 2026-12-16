@@ -5,39 +5,32 @@ import { routedError } from "./envelope.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { tryWhile } from "durable-utils/retries";
 import { SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
-import { KeyCodec, type KeyBytes } from "./key-codec.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import {
 	compareRoutingHashes,
 	routingHashInterval,
 	routingHashOf,
 	RoutingHashDigitCursor,
-	type RoutingHash,
 	type RoutingHashSeedResolver,
 } from "./hash-primitives.js";
+import type { FokosShardingRpc, RouteKey } from "./repartition-types.js";
 import type {
 	FokosImportState,
 	FokosPromotionsCursor,
 	FokosPromotionsPage,
 	FokosShardingAction,
 	FokosShardingActions,
-	FokosShardingRpc,
 	FokosStatusEntry,
-	RouteKey,
-} from "./repartition-types.js";
+	RepartitionKind,
+} from "../protocol/sharding/control.js";
 import { isRangePartition, resolveDescendantHashPartitionContext, resolveRangePartitionContext } from "./partition-id.js";
-import { refOf, type FokosPartitionRef, type FokosRangeConfig, type FokosRouteContext, type FokosTopology } from "./route-context.js";
+import { refOf } from "./route-context.js";
+import type { FokosPartitionRef, FokosRangeConfig, FokosRouteContext, FokosTopology } from "../protocol/sharding/route-context.js";
 import { nextRoutingHash, storagePositionOf } from "./storage-position.js";
 import { FokosRouter, publicRouting } from "./router.js";
-import type {
-	FokosEnvelope,
-	FokosOperationSpec,
-	FokosPublicRouting,
-	FokosSpan,
-	FokosStorageInterval,
-	FokosStoragePosition,
-	NormalizedPosition,
-} from "./runtime-types.js";
-import type { RepartitionKind } from "./sharding-store.js";
+import type { FokosOperationSpec, FokosPublicRouting, FokosSpan, FokosStorageInterval, NormalizedPosition } from "./runtime-types.js";
+import type { FokosEnvelope } from "../protocol/sharding/envelope.js";
 import { cachedHashTopology, cachedRangeTopology, cutTopologyHint, type FokosTopologyCacheOptions } from "./topology-cache.js";
 import {
 	findLeaf,

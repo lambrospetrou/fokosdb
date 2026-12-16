@@ -1,5 +1,5 @@
-import type { ProjectedWireRow } from "../src/shared/expression/projection.js";
-import type { QueryWireItem } from "../src/shared/partition/partition-store.js";
+import type { ProjectedWireRow } from "../src/protocol/fokosdb/expressions.js";
+import type { QueryWireItem } from "../src/protocol/fokosdb/items.js";
 
 /** One item of a query or scan answer as a full item. It fails for a projected row or no item. */
 export function fullItem(item: QueryWireItem | ProjectedWireRow | null): QueryWireItem {

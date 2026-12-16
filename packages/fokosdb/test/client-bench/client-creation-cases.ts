@@ -5,7 +5,8 @@
  */
 import { env } from "cloudflare:workers";
 import { FokosDB } from "../../src/client/db.js";
-import { createTableConfig, type FokosDBPolicy } from "../../src/shared/partition-context.js";
+import { createTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBPolicy } from "../../src/protocol/fokosdb/policy.js";
 import { FokosShardingClient } from "../../src/sharding/client.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";

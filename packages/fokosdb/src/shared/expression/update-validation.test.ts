@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { EXPRESSION_LIMITS } from "./limits.js";
 import { isParentPath, pathsEqual, validateReadJsonPath, validateWriteJsonPath } from "./path.js";
 import { validateUpdateExpression } from "./semantic.js";
-import type { UpdateAction } from "./types.js";
+import type { UpdateAction } from "../../protocol/fokosdb/expressions.js";
 
 describe("write JSON path validator", () => {
 	it("parses path segments for members and array indices", () => {

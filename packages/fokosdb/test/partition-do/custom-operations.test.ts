@@ -7,9 +7,10 @@
  */
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { CustomOperationRpcResponse, FokosDBPartitionDO } from "../../src/server/do-partition.js";
+import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
+import type { CustomOperationRpcResponse } from "../../src/protocol/fokosdb/items.js";
 import { checkCustomOperations } from "../../src/server/custom-operations.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { MAX_ITEM_BYTES } from "../../src/shared/transaction-limits.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { testCoordinatorRef } from "../stub-helpers.js";

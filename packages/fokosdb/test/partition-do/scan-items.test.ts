@@ -5,12 +5,13 @@
  */
 import { describe, expect, it } from "vitest";
 import { fokosErrorWith } from "../errors-matchers.js";
-import type { ScanItemsRpcRequest, ScanItemsRpcResponse } from "../../src/server/do-partition.js";
+import type { ScanItemsRpcRequest, ScanItemsRpcResponse } from "../../src/protocol/fokosdb/items.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { compareStorageKeys } from "../../src/sharding/storage-position.js";
-import type { FokosEnvelope, FokosStoragePosition } from "../../src/sharding/runtime-types.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
+import type { FokosStoragePosition } from "../../src/protocol/sharding/keys.js";
 import { kb } from "./helpers.js";
 import { CONTROLLED_NS, makePartition, withMigrationHeld, type TestPartition } from "./partition-harness.js";
 import { fullItems } from "../full-items.js";

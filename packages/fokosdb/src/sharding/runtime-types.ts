@@ -6,16 +6,16 @@
  * signature of the runtime derives from it, so a call that names one operation and passes the request
  * of another does not compile.
  */
-import type { FokosCompositeKey, KeyBytes } from "./key-codec.js";
-import type { RoutingHash, RoutingHashSeedResolver } from "./hash-primitives.js";
-import type { FokosPartitionIdentity, FokosPartitionRef, FokosRouteContext } from "./route-context.js";
-import type { FokosSlice } from "./repartition-slice.js";
-import type { FokosImportState, MigrationHost, RouteKey } from "./repartition-types.js";
-import type { RepartitionKind, RepartitionState } from "./sharding-store.js";
+import type { FokosCompositeKey, FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import type { RoutingHashSeedResolver } from "./hash-primitives.js";
+import type { FokosPartitionIdentity } from "./route-context.js";
+import type { FokosPartitionRef, FokosRouteContext } from "../protocol/sharding/route-context.js";
+import type { FokosImportState, FokosSlice, RepartitionKind } from "../protocol/sharding/control.js";
+import type { MigrationHost, RouteKey } from "./repartition-types.js";
 import type { FokosRuntimeConfigOverrides } from "./runtime-config.js";
-import type { RangeAncestorInfo } from "./types.js";
 import type { FokosTopologyCacheOptions } from "./topology-cache.js";
 import type { FokosPlatform } from "../shared/platform.js";
+import type { FokosEnvelope, FokosRouteNode } from "../protocol/sharding/envelope.js";
 
 export type { RouteKey };
 
@@ -100,14 +100,6 @@ export type FokosOwner =
 export type FokosChild = { ref: FokosPartitionRef; start: FokosCompositeKey | null; end: FokosCompositeKey | null };
 
 /**
- * A position in the storage order `(routingHash, hk, sk)`, in its public form. An absent `hk` or `sk` is the
- * empty key, the minimum. The value comes from a host or over RPC, and an RPC does not keep the brand of a
- * `RoutingHash`, so `routingHash` is plain bytes here. The runtime checks it one time, when it normalizes the
- * position. The host treats it as opaque bytes: the first primary-key column of its rows.
- */
-export type FokosStoragePosition = { routingHash: Uint8Array; hk?: KeyBytes; sk?: KeyBytes };
-
-/**
  * Internal. A `FokosStoragePosition` after normalization: `routingHash` is a checked 8-byte `RoutingHash`,
  * and an absent `hk` or `sk` is the empty key. The range lookups use it as their composite key, so they
  * make no copy of it.
@@ -170,48 +162,6 @@ export type FokosVisit<S extends FokosSpan = FokosSpan> = {
 	spans: readonly S[];
 	speculative: boolean;
 };
-
-// ─── the envelope ────────────────────────────────────────────────────────────
-
-/** What a partition did for the request. A partition that only forwarded is not in the list. */
-export type FokosServedRole =
-	/** Ran the local handler for its scope. */
-	| "executed"
-	/** Ran `merge` or `walk` over parts from other partitions. A router. */
-	| "merged"
-	/** Owns the scope but still imports it: its source ran the handler on its behalf. */
-	| "read_through";
-
-/**
- * One partition that served a scope of the request. Its identity is its scope: a hash `partitionId`
- * decodes to the root index and the child path, and a range `partitionId` to the hash key and the
- * interval it owns, so a router tests the keys of its own request against the node and needs no scope list.
- */
-export type FokosRouteNode = {
-	ref: FokosPartitionRef;
-	actorId: string;
-	/**
-	 * The hash depth of this partition, or, for a range partition, of the hash partition that entered
-	 * its tree. A range partition has no hash depth of its own, so the hash partition that forwards
-	 * into its tree supplies the value, and a hash router above learns the depth of that partition.
-	 */
-	hashDepth: number;
-	rangeDepth: number;
-	role: FokosServedRole;
-	/** Internal. The bounded ancestor boundaries of a range partition. A consumer must drop it. */
-	_rangeAncestors?: RangeAncestorInfo[];
-};
-
-export type FokosRouting = {
-	/** Every partition that served a scope of this request, once each, keyed by `ref.partitionId`. */
-	servedBy: FokosRouteNode[];
-	/** Total outbound partition RPCs in this response tree, forwards and read-throughs alike. */
-	forwardCount: number;
-	/** True when the byte cap dropped one or more nodes from `servedBy`. */
-	servedByTruncated: boolean;
-};
-
-export type FokosEnvelope<T> = { value: T; routing: FokosRouting };
 
 /** The routing without its internal hints, as `FokosRouter.unwrap` hands it to a Worker. */
 export type FokosPublicRoute = Omit<FokosRouteNode, "_rangeAncestors">;
@@ -603,11 +553,3 @@ export interface FokosShardingHooks<TPolicy> {
 	/** Host background jobs. They run after the built-in jobs, in registration order. */
 	jobs?: FokosJob[];
 }
-
-export type FokosRequestPromotionResult = { owner: FokosPartitionRef } & (
-	| { queued: true; state: RepartitionState }
-	/** The owner already tracks the key. `state` is the state of that promotion. */
-	| { queued: false; reason: "already_promoted"; state: RepartitionState }
-	/** A split row exists on the owner, so the key moves soon. */
-	| { queued: false; reason: "split_in_progress" }
-);

@@ -2,8 +2,8 @@
  * `batchGetItems`: the partition operation `apiBatchGetItems` and the client method over it.
  */
 import { describe, expect, it } from "vitest";
-import type { BatchGetItemsRpcRequest, BatchGetItemsRpcResponse } from "../../src/server/do-partition.js";
-import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
+import type { BatchGetItemsRpcRequest, BatchGetItemsRpcResponse } from "../../src/protocol/fokosdb/items.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { MAX_PAYLOAD_BYTES_PER_BATCH, MAX_ITEMS_PER_REQUEST } from "../../src/shared/transaction-limits.js";
 import { FokosDBStd } from "../../src/client/fokos-std.js";
 import { fokosErrorWith } from "../errors-matchers.js";

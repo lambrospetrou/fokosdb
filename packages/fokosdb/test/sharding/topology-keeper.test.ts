@@ -10,8 +10,8 @@ import {
 	fokosTopologyEntrypointFetch,
 	type FokosTopologyKeeperOptions,
 	type FokosTopologyRead,
-	type KeyBytes,
 } from "../../src/sharding/index-server.js";
+import type { FokosCompositeKey, KeyBytes } from "../../src/protocol/sharding/keys.js";
 import {
 	isPromotedRoutingHash,
 	parseHashBody,
@@ -25,13 +25,12 @@ import {
 } from "../../src/sharding/topology-codec.js";
 import { routingHashPromotionReport, hashSplitReport, promotionReport, rangeSplitReport } from "./topology-events.js";
 import { asRoutingHash, compareRoutingHashes, routingHashOf } from "../../src/sharding/hash-primitives.js";
-import type { FokosCompositeKey } from "../../src/sharding/key-codec.js";
 import { INIT_RETRY_ALARM_MS } from "../../src/sharding/scheduler.js";
 import { fokosErrorWith, invariantFailure } from "../errors-matchers.js";
 import { promotedSectionRoutingHashes } from "../../src/sharding/topology-encode.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { hashKeyCompositeInterval } from "../../src/sharding/storage-position.js";
-import type { SkInterval } from "../../src/shared/query/sk-interval.js";
+import type { SkInterval } from "../../src/protocol/fokosdb/items.js";
 
 /** The range lookup of a sort-key interval of one hash key, with the bounds made half-open by `KeyCodec.after`. */
 function rangeIntervalLookup(view: RangeTopologyView, hashKey: KeyBytes, interval: SkInterval, cut: ReadonlySet<number>) {

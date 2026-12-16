@@ -5,9 +5,9 @@ import {
 	compareRoutingHashes,
 	routingHashDigits,
 	routingHashOf,
-	type RoutingHash,
 	defaultRoutingHashSeedResolver,
 } from "./hash-primitives.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
 import { KeyCodec } from "./key-codec.js";
 import { findLeaf, isPromotedRoutingHash, parseHashBody, parseRangeBody, HASH_BODY_MAGIC } from "./topology-codec.js";
 import { PartitionIdHelper } from "./partition-id.js";

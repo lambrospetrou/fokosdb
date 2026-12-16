@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { UpdateItemRpcRequest } from "../../src/server/do-partition.js";
-import type { ExpressionValue, UpdateExpression } from "../../src/shared/expression/types.js";
+import type { UpdateItemRpcRequest } from "../../src/protocol/fokosdb/items.js";
+import type { ExpressionValue, UpdateExpression } from "../../src/protocol/fokosdb/expressions.js";
 import { MAX_ITEM_BYTES, txOrderTimestampNow } from "../../src/shared/transaction-limits.js";
-import type { KeyBytes } from "../../src/sharding/key-codec.js";
+import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { testCoordinatorRef } from "../stub-helpers.js";
 import { conditionTree, kb, latestImage, makeStub, materializationOf, TARGET_WAIT, withOpIndex } from "./helpers.js";

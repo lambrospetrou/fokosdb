@@ -1,6 +1,6 @@
-import { routingHashOf, routingHashSeedOf, type RoutingHash } from "../src/sharding/hash-primitives.js";
+import { routingHashOf, routingHashSeedOf } from "../src/sharding/hash-primitives.js";
+import type { KeyBytes, RoutingHash } from "../src/protocol/sharding/keys.js";
 import { fokosDBRoutingHashSeedResolver, RESERVED_SHARD_GROUP_PREFIX } from "../src/shared/partition-context.js";
-import type { KeyBytes } from "../src/sharding/key-codec.js";
 import type { FokosStorageInterval } from "../src/sharding/runtime-types.js";
 
 /** The `routingHashBaseSeed` of `BaseSeedPartitionDO`. */

@@ -15,7 +15,7 @@ import { FokosDBPartitionDO } from "../src/server/do-partition.js";
 import { testCustomOperations } from "./custom-ops.js";
 import { FokosUnavailableError } from "../src/shared/errors.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../src/sharding/errors.js";
-import type { FokosDBRouteContext } from "../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../src/protocol/fokosdb/policy.js";
 import type { FokosRuntimeConfigOverrides } from "../src/sharding/runtime-config.js";
 import type { PartitionDOConfigOverrides } from "../src/server/host-config.js";
 import type {
@@ -23,7 +23,7 @@ import type {
 	FokosMigrationPullRequest,
 	FokosShardingAction,
 	FokosShardingActions,
-} from "../src/sharding/repartition-types.js";
+} from "../src/protocol/sharding/control.js";
 
 export type MigrationStream = "overrides" | "items" | "pending_tx";
 

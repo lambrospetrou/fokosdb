@@ -4,7 +4,7 @@
  * expression plan, so it holds no storage model code.
  */
 
-import { DATA_KINDS, type DataKind } from "../types.js";
+import { DATA_KINDS, type DataKind } from "../../protocol/fokosdb/items.js";
 
 // The on-disk `data_kind` code for json rows. json is stored as JSONB (a BLOB); a public read must
 // decode it to JSON text in SQL (`json(data)`) so JS never touches raw JSONB, while a migration read

@@ -15,38 +15,26 @@ import type {
 	TransactionItemKey,
 	TransactionOperationType,
 	TransactionTimestamp,
-} from "./transaction-wire-types.js";
+	TransactWriteExecutionMode,
+} from "../protocol/fokosdb/transactions.js";
 import { refuseCompiledPlan } from "./expression/plan.js";
-import type { ConditionExpression, UpdateExpression } from "./expression/types.js";
+import type { ConditionExpression, UpdateExpression } from "../protocol/fokosdb/expressions.js";
 import { validateConditionExpression, validateUpdateExpression } from "./expression/semantic.js";
-import type { DataKind, ReturnValuesOnConditionCheckFailure } from "./types.js";
-import type { TransactWriteExecutionMode } from "./transaction-api-types.js";
-import { KeyCodec, KeyPairMap, type KeyBytes } from "../sharding/key-codec.js";
+import type { DataKind, ReturnValuesOnConditionCheckFailure } from "../protocol/fokosdb/items.js";
+import { KeyCodec, KeyPairMap } from "../sharding/key-codec.js";
+import type { KeyBytes } from "../protocol/sharding/keys.js";
 import { FokosValidationError, VALIDATION_CODES } from "./errors.js";
 import { withExpressionErrors } from "./errors-operations.js";
 import { SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
 import invariant from "./invariant.js";
 import { WORKERS_RPC_MAX_BYTES } from "../sharding/rpc-limits.js";
+import type { FokosDBLimitOverrides, FokosDBLimits } from "../protocol/fokosdb/policy.js";
 
 // DynamoDB-style encoded-byte ceilings. Measured on KeyBytes (after UTF-8 encoding / 0xFF tagging).
 // DynamoDB uses 2KB for hashKey and 1KB for sortKey. These defaults are stricter, and a table can raise
 // them with `FokosDBPolicy.limits`.
 export const MAX_HASH_KEY_BYTES = 1024;
 export const MAX_SORT_KEY_BYTES = 512;
-
-/**
- * The key size limits of a table, measured on the encoded key bytes. Only the client checks them, so
- * every client of a table must use the same values.
- */
-export type FokosDBLimits = Readonly<{
-	/** The largest hash key. Never decrease it after items with larger hash keys exist. */
-	maxHashKeyBytes: number;
-	/** The largest sort key. Never decrease it after items with larger sort keys exist. */
-	maxSortKeyBytes: number;
-}>;
-
-/** The limits that a table overrides. Only the overrides travel in the policy of the table. */
-export type FokosDBLimitOverrides = Partial<FokosDBLimits>;
 
 export const DEFAULT_LIMITS: FokosDBLimits = Object.freeze({ maxHashKeyBytes: MAX_HASH_KEY_BYTES, maxSortKeyBytes: MAX_SORT_KEY_BYTES });
 

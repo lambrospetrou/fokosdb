@@ -29,7 +29,7 @@ import {
 	useSmallBloom,
 } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
-import type { QueryItemsRpcRequest } from "../../src/server/do-partition.js";
+import type { QueryItemsRpcRequest } from "../../src/protocol/fokosdb/items.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fullItems } from "../full-items.js";

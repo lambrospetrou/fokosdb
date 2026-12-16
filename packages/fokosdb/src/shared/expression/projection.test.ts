@@ -17,7 +17,7 @@ import {
 	type CompiledQueryPlan,
 } from "./plan.js";
 import { validateProjectionExpression } from "./semantic.js";
-import type { ConditionExpression, ProjectionExpression } from "./types.js";
+import type { ConditionExpression, ProjectionExpression } from "../../protocol/fokosdb/expressions.js";
 
 function expectExpressionError(fn: () => unknown, code: ExpressionErrorCode, message?: RegExp): void {
 	let caught: unknown;

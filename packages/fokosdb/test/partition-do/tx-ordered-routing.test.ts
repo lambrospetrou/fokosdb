@@ -8,7 +8,7 @@ import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { childDigit } from "../hash-digits.js";
 import { updateTree } from "../../src/shared/expression/test-fixtures.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
-import type { PrepareRequest, TransactionItem, TransactionItemKey } from "../../src/shared/transaction-wire-types.js";
+import type { PrepareRequest, TransactionItem, TransactionItemKey } from "../../src/protocol/fokosdb/transactions.js";
 import { testCoordinatorRef } from "../stub-helpers.js";
 import { kb, lockKeys, withOpIndex } from "./helpers.js";
 import {

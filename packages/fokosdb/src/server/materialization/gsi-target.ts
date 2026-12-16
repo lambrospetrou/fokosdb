@@ -5,17 +5,14 @@
 import { ExpressionError } from "../../shared/expression/errors.js";
 import { compileProjectionExpression } from "../../shared/expression/compiler.js";
 import type { CompiledProjectionPlan } from "../../shared/expression/plan.js";
-import { projectedItemFromWireRow, type ProjectedWireCell } from "../../shared/expression/projection.js";
+import { projectedItemFromWireRow } from "../../shared/expression/projection.js";
+import type { ProjectedWireCell } from "../../protocol/fokosdb/expressions.js";
 import { FokosError } from "../../shared/errors.js";
-import {
-	encodeHashKey,
-	encodeSortKey,
-	validateItemDataSize,
-	validateKeyContent,
-	type FokosDBLimits,
-} from "../../shared/transaction-limits.js";
-import type { DataKind } from "../../shared/types.js";
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { encodeHashKey, encodeSortKey, validateItemDataSize, validateKeyContent } from "../../shared/transaction-limits.js";
+import type { FokosDBLimits } from "../../protocol/fokosdb/policy.js";
+import type { DataKind } from "../../protocol/fokosdb/items.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import { asRoutingHash, ROUTING_HASH_BYTES } from "../../sharding/hash-primitives.js";
 import type { GsiKey, MaterializationStore, TargetImage } from "./materialization-store.js";
 import type { GsiTargetDefinition } from "./targets.js";

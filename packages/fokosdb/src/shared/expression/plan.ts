@@ -1,7 +1,7 @@
 import { FokosValidationError, VALIDATION_CODES } from "../errors.js";
-import type { JsonPrimitive } from "../json-types.js";
+import type { JsonPrimitive } from "../../protocol/fokosdb/json.js";
 import { itemBytesExpr, JSON_KIND_CODE } from "../partition/item-bytes.js";
-import type { QuerySelect } from "../types.js";
+import type { QuerySelect } from "../../protocol/fokosdb/items.js";
 import type { ExpressionRequiredColumn } from "./semantic.js";
 
 export const CONDITION_PLAN_VERSION = 1 as const;

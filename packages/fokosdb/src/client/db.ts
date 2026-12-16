@@ -1,10 +1,7 @@
 import { waitUntil } from "cloudflare:workers";
 import {
 	DeleteItemOptions,
-	HashKey,
-	SortKey,
 	DeleteItemResult,
-	FokosMeta,
 	GetItemOptions,
 	GetItemProjectedOptions,
 	GetItemProjectedResult,
@@ -27,6 +24,8 @@ import {
 	UpdateItemOptions,
 	UpdateItemResult,
 } from "../shared/types.js";
+import { FokosMeta } from "../protocol/fokosdb/meta.js";
+import { HashKey, type ItemRpcPartitions, SortKey } from "../protocol/fokosdb/items.js";
 import {
 	materializationStubByName,
 	partitionStubByName,
@@ -36,16 +35,17 @@ import {
 	type DataNamespaceKey,
 } from "../shared/do-stubs.js";
 import { gsiItemSortKey } from "../shared/gsi/sort-key.js";
-import type { MaterializationOps } from "../server/materialization/do-materialization.js";
+import type { CoordinatorOps, MaterializationOps } from "../protocol/fokosdb/operations.js";
 import { topologyCacheFor } from "../shared/topology-hooks.js";
 import type { FokosTopologyCacheOptions } from "../sharding/topology-cache.js";
-import { FOKOS_HASH_PARTITIONS_MAX, type FokosPartitionRef } from "../sharding/route-context.js";
-import { asRoutingHash, type RoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
+import { FOKOS_HASH_PARTITIONS_MAX } from "../sharding/route-context.js";
+import type { FokosPartitionRef } from "../protocol/sharding/route-context.js";
+import { asRoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
+import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { callFokosRpc, FokosShardingClient, dropCallCost, type FokosCallResult, type FokosRetryPolicy } from "../sharding/client.js";
 import { compareStorageKeys, itemSpan, positionAfter } from "../sharding/storage-position.js";
-import type { ItemRpcPartitions, PartitionOps } from "../server/do-partition.js";
-import type { CoordinatorOps } from "../server/do-transaction-coordinator.js";
+import type { PartitionOps } from "../server/do-partition.js";
 import type {
 	BatchGetItemKey,
 	BatchGetItemsOptions,
@@ -94,7 +94,7 @@ import type {
 	SingleShotResponse,
 	TCWriteOperation,
 	TransactionReadItem,
-} from "../shared/transaction-wire-types.js";
+} from "../protocol/fokosdb/transactions.js";
 import {
 	encodeHashKey,
 	encodeSortKey,
@@ -108,8 +108,8 @@ import {
 	validateTtlAt,
 	decodeItemKeys,
 	resolveLimits,
-	type FokosDBLimits,
 } from "../shared/transaction-limits.js";
+import type { FokosDBLimits, FokosDBPolicy, FokosDBTableConfig } from "../protocol/fokosdb/policy.js";
 import {
 	CONFLICT_CODES,
 	FokosConflictError,
@@ -127,9 +127,9 @@ import { FokosTransactionCancelledError, TRANSACTION_CANCELLED_CODES, withExpres
 import invariant from "../shared/invariant.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceResolver } from "../shared/namespaces.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
-import { KeyCodec, KeyPairMap, type KeyBytes } from "../sharding/key-codec.js";
+import { KeyCodec, KeyPairMap } from "../sharding/key-codec.js";
 import { attachRouting, routedError } from "../sharding/envelope.js";
-import type { FokosPublicRouting, FokosStoragePosition } from "../sharding/runtime-types.js";
+import type { FokosPublicRouting } from "../sharding/runtime-types.js";
 import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
 import { answerMeta, PartitionMetaJoin, routeNodeMeta } from "../shared/partition-meta.js";
 import { estimateReadItemBytes } from "../shared/partition/item-wire-bytes.js";
@@ -144,7 +144,7 @@ import {
 } from "../shared/query/scan-cursor.js";
 import { MAX_PARTITION_VISITS_PER_PAGE } from "../shared/query/page-budget.js";
 import { validateProjectionExpression, validateUpdateExpression } from "../shared/expression/semantic.js";
-import type { ProjectionExpression } from "../shared/expression/types.js";
+import type { ProjectionExpression } from "../protocol/fokosdb/expressions.js";
 import { projectedItemFromWireRow } from "../shared/expression/projection.js";
 import {
 	coordinatorShardGroup,
@@ -157,9 +157,7 @@ import {
 	materializationShardGroup,
 	materializationTableConfig,
 	NAMESPACE_FINGERPRINT_FIELDS,
-	type FokosDBPolicy,
 	type FokosDBStubContext,
-	type FokosDBTableConfig,
 	type FokosTableIdentity,
 	type FokosTableOptions,
 } from "../shared/partition-context.js";

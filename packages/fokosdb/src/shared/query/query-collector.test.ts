@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { KeyCodec } from "../../sharding/key-codec.js";
-import type { ProjectedWireRow } from "../expression/projection.js";
-import type { QueryWireItem } from "../partition/partition-store.js";
+import type { ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
+import type { QueryWireItem } from "../../protocol/fokosdb/items.js";
 import type { QueryPageBudgetState } from "./page-budget.js";
 import { createQueryPageCollector } from "./query-collector.js";
 import { fullItem } from "../../../test/full-items.js";

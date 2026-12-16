@@ -17,7 +17,7 @@ import { kb, makeStub } from "./helpers.js";
 import { CONTROLLED_NS, makePartition, TestPartition } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
-import type { FokosPromotionsPage } from "../../src/sharding/repartition-types.js";
+import type { FokosPromotionsPage } from "../../src/protocol/sharding/control.js";
 
 /** Every entry of every promotions page, so a test reads the whole listing the traversal would walk. */
 async function allPromotionEntries(partition: TestPartition) {

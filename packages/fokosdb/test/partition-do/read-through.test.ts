@@ -13,8 +13,8 @@ import type {
 	GetItemRpcResponse,
 	QueryItemsRpcRequest,
 	QueryItemsRpcResponse,
-} from "../../src/server/do-partition.js";
-import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
+} from "../../src/protocol/fokosdb/items.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { MAX_PAYLOAD_BYTES_PER_BATCH } from "../../src/shared/transaction-limits.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";

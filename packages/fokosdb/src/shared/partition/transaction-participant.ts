@@ -1,27 +1,27 @@
 import {
-	COORDINATOR_REF_VERSION,
-	type CommitRequest,
 	type CommitOutcome,
+	type CommitRequest,
+	COORDINATOR_REF_VERSION,
 	type CoordinatorRef,
 	type ParticipantOperationResultEncoded,
-	type PrepareRequest,
 	type PrepareOutcome,
+	type PrepareRequest,
 	type ReadForTransactionItemResultEncoded,
-	type ReadForTransactionRequest,
 	type ReadForTransactionOutcome,
+	type ReadForTransactionRequest,
 	type RejectionReasonEncoded,
-	type SingleShotRequest,
 	type SingleShotOutcome,
+	type SingleShotRequest,
 	type TransactionItem,
 	type TransactionItemKey,
 	type TransactionOperationType,
 	type TransactionTimestamp,
-} from "../transaction-wire-types.js";
+} from "../../protocol/fokosdb/transactions.js";
 import invariant from "../invariant.js";
 import { FokosInternalError, INTERNAL_CODES } from "../errors.js";
 import { unexpectedTransactionStateError } from "../errors-operations.js";
-import { KeyCodec, KeyPairMap, type KeyBytes } from "../../sharding/key-codec.js";
-import type { RoutingHash } from "../../sharding/hash-primitives.js";
+import { KeyCodec, KeyPairMap } from "../../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import type { OpList, PartitionStore, PendingTxInfo, StalePendingTx, StoredItemData } from "./partition-store.js";
 import { estimateReadItemBytes } from "./item-wire-bytes.js";
 import {

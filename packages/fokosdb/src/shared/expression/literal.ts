@@ -1,4 +1,4 @@
-import type { JsonPrimitive } from "../json-types.js";
+import type { JsonPrimitive } from "../../protocol/fokosdb/json.js";
 import { ExpressionError } from "./errors.js";
 
 /** Returns a JSON scalar unchanged and rejects values that need composite or binary literal support. */

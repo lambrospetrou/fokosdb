@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import invariant from "../../src/shared/invariant.js";
-import type { ConditionExpression, UpdateExpression } from "../../src/shared/types.js";
-import type { ExpressionValue } from "../../src/shared/expression/types.js";
+import type { ConditionExpression, ExpressionValue, UpdateExpression } from "../../src/protocol/fokosdb/expressions.js";
 import { MAX_ITEM_BYTES } from "../../src/shared/transaction-limits.js";
 import { compileUpdateExpression } from "../../src/shared/expression/compiler.js";
 import { EXPRESSION_LIMITS, STATEMENT_LIMITS } from "../../src/shared/expression/limits.js";

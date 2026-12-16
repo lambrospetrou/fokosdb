@@ -37,12 +37,12 @@ export type {
 	FokosRoutedOperation,
 	FokosWalkInput,
 	FokosRepartitionPlan,
-	FokosRequestPromotionResult,
 	FokosRuntimeOptions,
 	FokosShardingHooks,
 	FokosSignals,
-	FokosStoragePosition,
 } from "./runtime-types.js";
+export type { FokosRequestPromotionResult } from "../protocol/sharding/control.js";
+export type { FokosStoragePosition } from "../protocol/sharding/keys.js";
 export { DEFAULT_RUNTIME_CONFIG, resolveRuntimeConfig } from "./runtime-config.js";
 export type { FokosMigrationPageBudget, FokosRuntimeConfig, FokosRuntimeConfigOverrides } from "./runtime-config.js";
 export { ROUTE_EVIDENCE_MAX_BYTES, RouteCollector, attachRouting, routedError, routeNodeBytes } from "./envelope.js";
@@ -70,12 +70,8 @@ export {
 	fokosTopologyEntrypointFetch,
 } from "./topology-keeper.js";
 export { topologyEventFromWire, topologyEventToJson } from "./topology-encode.js";
-export type {
-	FokosTopologyAdminRpc,
-	FokosTopologyEntrypointOptions,
-	FokosTopologyKeeperOptions,
-	FokosTopologyRead,
-} from "./topology-keeper.js";
+export type { FokosTopologyEntrypointOptions, FokosTopologyKeeperOptions } from "./topology-keeper.js";
+export type { FokosTopologyAdminRpc, FokosTopologyRead } from "../protocol/sharding/topology.js";
 
 // ─── Sharding store ───────────────────────────────────────────────────────────
 
@@ -84,15 +80,13 @@ export type {
 	AdminOutboxRow,
 	FokosShardingStoreOptions,
 	LearnedRangeSlice,
-	PromotedKeyCursor,
 	RepartitionRow,
 	RepartitionSlice,
-	RepartitionState,
 	RepartitionStatusRow,
 	RepartitionTargetCounts,
 	RepartitionTargetRow,
-	TargetInitialization,
 } from "./sharding-store.js";
+export type { PromotedKeyCursor, RepartitionState, TargetInitialization } from "../protocol/sharding/control.js";
 
 // ─── Repartition flow ─────────────────────────────────────────────────────────
 
@@ -106,33 +100,35 @@ export type {
 } from "./repartition-flow.js";
 export { sliceIncludesHashKey, sliceIncludesItem } from "./repartition-slice.js";
 export type {
-	FokosExecuteLocalRequest,
 	FokosImportRecord,
+	FokosPartitionControlRpc,
+	FokosRepartitionPeer,
+	FokosShardingRpc,
+	FokosShardingRpcCaller,
+	FokosStoredRepartitionPlan,
+	MigrationHost,
+} from "./repartition-types.js";
+export type { FokosSlice } from "../protocol/sharding/control.js";
+export type {
+	FokosExecuteLocalRequest,
 	FokosInitRequest,
 	FokosMigrationAckRequest,
 	FokosMigrationCursor,
 	FokosMigrationPage,
 	FokosMigrationPullRequest,
-	FokosPartitionControlRpc,
 	FokosDestroyRequest,
 	FokosPrepareDestroyRequest,
-	FokosRepartitionPeer,
 	FokosRequestPromotionRequest,
 	FokosShardingAction,
 	FokosShardingActions,
-	FokosShardingRpc,
-	FokosShardingRpcCaller,
 	FokosShardingRpcRequest,
-	FokosSlice,
 	FokosStartImportRequest,
-	FokosStoredRepartitionPlan,
 	FokosPromotionsCursor,
 	FokosPromotionsPage,
 	FokosPromotionsRequest,
 	FokosStatusEntry,
 	FokosStatusPage,
 	FokosStatusRequest,
-	MigrationHost,
-} from "./repartition-types.js";
+} from "../protocol/sharding/control.js";
 export { collectBatch } from "./batch-scan.js";
 export type { CollectBatchOptions, CollectBatchResult } from "./batch-scan.js";

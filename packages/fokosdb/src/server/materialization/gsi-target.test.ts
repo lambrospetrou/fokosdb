@@ -3,7 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { FokosDBMaterializationDO } from "./do-materialization.js";
 import { KeyCodec } from "../../sharding/key-codec.js";
-import type { ExpressionValue } from "../../shared/expression/types.js";
+import type { ExpressionValue } from "../../protocol/fokosdb/expressions.js";
 import { resolveLimits } from "../../shared/transaction-limits.js";
 import { checkGsiPlans, desiredGsiEntry, GSI_SQLITE_UNRECOVERABLE_ERROR } from "./gsi-target.js";
 import { MaterializationStore } from "./materialization-store.js";

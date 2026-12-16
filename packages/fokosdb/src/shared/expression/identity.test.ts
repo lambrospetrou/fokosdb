@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ConditionExpression, ExpressionValue, UpdateAction } from "./types.js";
+import type { ConditionExpression, ExpressionValue, UpdateAction } from "../../protocol/fokosdb/expressions.js";
 import { EXPRESSION_LIMITS } from "./limits.js";
 import { canonicalConditionIdentity, canonicalUpdateIdentity, canonicalValueIdentity } from "./identity.js";
 

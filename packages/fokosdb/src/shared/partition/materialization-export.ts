@@ -13,9 +13,9 @@
  * claim skips each key of a call in flight.
  */
 import { systemPlatform, type FokosPlatform, type FokosTimer } from "../platform.js";
-import type { LatestImage } from "../../server/materialization/do-materialization.js";
-import { KeyCodec, KeyPairMap, type KeyBytes } from "../../sharding/key-codec.js";
-import type { RoutingHash } from "../../sharding/hash-primitives.js";
+import type { LatestImage } from "../../protocol/fokosdb/materialization.js";
+import { KeyCodec, KeyPairMap } from "../../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import invariant from "../invariant.js";
 import type { DueOutboxRow, ExportFence, PartitionStore } from "./partition-store.js";
 

@@ -1,6 +1,6 @@
 import { bench, describe } from "vitest";
 import { validateConditionExpression } from "./semantic.js";
-import type { ConditionExpression } from "./types.js";
+import type { ConditionExpression } from "../../protocol/fokosdb/expressions.js";
 
 const cases = [
 	{

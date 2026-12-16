@@ -1,15 +1,9 @@
 import type { PartitionNodeId } from "./types.js";
-import type { RangeAncestorInfo } from "./types.js";
-import type { FokosPartitionIdentity, FokosPartitionRef, FokosRouteContext, FokosTopology } from "./route-context.js";
-import {
-	asRoutingHash,
-	ROUTING_HASH_BYTES,
-	routingHashInterval,
-	maxHashDepth,
-	type RoutingHash,
-	type RoutingHashSeedResolver,
-} from "./hash-primitives.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
+import type { FokosPartitionRef, FokosRouteContext, FokosTopology, RangeAncestorInfo } from "../protocol/sharding/route-context.js";
+import type { FokosPartitionIdentity } from "./route-context.js";
+import { asRoutingHash, ROUTING_HASH_BYTES, routingHashInterval, maxHashDepth, type RoutingHashSeedResolver } from "./hash-primitives.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import { KeyCodec } from "./key-codec.js";
 import invariant from "../shared/invariant.js";
 import { FokosValidationError } from "../shared/errors.js";
 import { SHARDING_VALIDATION_CODES } from "./errors.js";

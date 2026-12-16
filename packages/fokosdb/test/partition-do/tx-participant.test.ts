@@ -4,7 +4,7 @@ import { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
 import * as doStubs from "../../src/shared/do-stubs.js";
 import { FokosError, UNAVAILABLE_CODES } from "../../src/shared/errors.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import invariant from "../../src/shared/invariant.js";
 import { testCoordinatorRef } from "../stub-helpers.js";

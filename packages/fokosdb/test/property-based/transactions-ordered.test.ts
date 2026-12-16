@@ -24,7 +24,7 @@ import { conditionTree, updateTree } from "../../src/shared/expression/test-fixt
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { TransactionParticipant } from "../../src/shared/partition/transaction-participant.js";
 import { TX_ORDER_TS_UNITS_PER_MS } from "../../src/shared/transaction-limits.js";
-import type { TransactionItem, TransactionItemKey } from "../../src/shared/transaction-wire-types.js";
+import type { TransactionItem, TransactionItemKey } from "../../src/protocol/fokosdb/transactions.js";
 import { testCoordinatorRef, testPartitionStub } from "../stub-helpers.js";
 import { propertyRuns } from "./harness.js";
 import { routingHashFor } from "../routing-hash.js";

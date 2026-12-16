@@ -8,15 +8,16 @@
  * application defines its own streams.
  */
 import type { FokosMigrationPageBudget } from "./runtime-config.js";
-import type { RoutingHash } from "./hash-primitives.js";
-import type { KeyBytes } from "./key-codec.js";
-import type { FokosPartitionRef, FokosRouteContext } from "./route-context.js";
-import type { RangeAncestorInfo } from "./types.js";
-import type { PromotedKeyCursor, RepartitionKind, RepartitionState, TargetInitialization } from "./sharding-store.js";
-import type { FokosSlice } from "./repartition-slice.js";
-import type { FokosEnvelope, FokosRequestPromotionResult, FokosStorageInterval } from "./runtime-types.js";
-
-export type { FokosPartitionRef, FokosSlice };
+import type { KeyBytes } from "../protocol/sharding/keys.js";
+import type { FokosPartitionRef, RangeAncestorInfo } from "../protocol/sharding/route-context.js";
+import type {
+	FokosImportState,
+	FokosMigrationCursor,
+	FokosShardingAction,
+	FokosShardingActions,
+	FokosSlice,
+} from "../protocol/sharding/control.js";
+import type { FokosStorageInterval } from "./runtime-types.js";
 
 /** A point route key. The sharding layer routes on these two values only. */
 export type RouteKey = { hashKey: KeyBytes; sortKey: KeyBytes };
@@ -76,89 +77,6 @@ export type FokosImportRecord = {
 	nextAttemptAt: number;
 	updatedAt: number;
 };
-
-export type FokosImportState = "awaiting_data" | "importing" | "imported" | "active";
-
-/**
- * Where an import has got to. A null record cursor means the start of the `overrides` phase, and a
- * null page cursor means both phases are complete.
- *
- * The `overrides` phase moves the route overrides the flow owns. The `host` phase moves the
- * application's data behind `inner`, which the flow never reads: it starts the phase with `inner:
- * null` and repeats until the host answers with a null cursor.
- */
-export type FokosMigrationCursor = { phase: "overrides"; inner: PromotedKeyCursor | null } | { phase: "host"; inner: unknown };
-
-// ─── the control RPCs ────────────────────────────────────────────────────────
-
-export type FokosInitRequest = {
-	repartitionId: string;
-	source: FokosPartitionRef;
-	/** The full route context of the target: its identity plus the source's topology, range config and policy. */
-	target: FokosRouteContext<unknown>;
-	slice: FokosSlice;
-	rangeDepth?: number;
-	rangeAncestors?: RangeAncestorInfo[];
-};
-
-export type FokosStartImportRequest = {
-	repartitionId: string;
-	source: FokosPartitionRef;
-};
-
-export type FokosMigrationPullRequest = {
-	repartitionId: string;
-	target: FokosPartitionRef;
-	cursor: FokosMigrationCursor | null;
-};
-
-export type FokosMigrationAckRequest = {
-	repartitionId: string;
-	target: FokosPartitionRef;
-};
-
-/** One bounded page of one phase. A `host` page also holds exactly one of the host's own streams. */
-export type FokosMigrationPage =
-	| { phase: "overrides"; overrides: { routingHash: RoutingHash }[]; nextCursor: FokosMigrationCursor | null }
-	| { phase: "host"; page: unknown; nextCursor: FokosMigrationCursor | null };
-
-/**
- * One read a still-importing target asks its source to serve, for the slice that target owns. The
- * operation name and the request are opaque here: the source finds the operation in its registry and
- * narrows both.
- */
-export type FokosExecuteLocalRequest = { op: string; repartitionId: string; caller: FokosPartitionRef; request: unknown };
-
-/**
- * Queue a key promotion on the partition that owns the key now. `target` is the receiver, validated
- * against its stored identity as a route context is. A router forwards the request to the owner.
- */
-export type FokosRequestPromotionRequest = { target: FokosPartitionRef; hashKey: KeyBytes; data?: unknown };
-
-/**
- * The control-plane actions of `FokosShardingRpc.fokosRpc`: the request and the result of each one.
- * The runtime calls only these actions on a peer of the host's own class.
- */
-export type FokosShardingActions = {
-	init: { req: FokosInitRequest; res: void };
-	startImport: { req: FokosStartImportRequest; res: void };
-	migrationPull: { req: FokosMigrationPullRequest; res: FokosMigrationPage };
-	migrationAck: { req: FokosMigrationAckRequest; res: void };
-	executeLocal: { req: FokosExecuteLocalRequest; res: FokosEnvelope<unknown> };
-	requestPromotion: { req: FokosRequestPromotionRequest; res: FokosRequestPromotionResult };
-	status: { req: FokosStatusRequest; res: FokosStatusPage };
-	promotions: { req: FokosPromotionsRequest; res: FokosPromotionsPage };
-	prepareDestroy: { req: FokosPrepareDestroyRequest; res: void };
-	/** Cancel the schedule, delete all storage, abort. The caller reads the status and every promotions page first. */
-	destroy: { req: FokosDestroyRequest; res: void };
-};
-
-export type FokosShardingAction = keyof FokosShardingActions;
-
-/** One control-plane call, as the runtime receives it. The action selects the type of the request. */
-export type FokosShardingRpcRequest = {
-	[A in FokosShardingAction]: { action: A; req: FokosShardingActions[A]["req"] };
-}[FokosShardingAction];
 
 /**
  * The one control-plane RPC method, restricted to the actions `A`. Workers RPC stub types drop the
@@ -225,59 +143,3 @@ export interface MigrationHost {
 	applyPage(page: unknown, slice: FokosSlice): void;
 	validatePage(cursor: unknown, page: unknown, nextCursor: unknown, inSlice: (key: RouteKey) => boolean): void;
 }
-
-// ─── the administration view ─────────────────────────────────────────────────
-
-/** One repartition, and one of its targets when it has one. */
-export type FokosStatusEntry = {
-	/** `routingHash` is the routingHash a promotion moves, and null for a split. */
-	repartition: { id: string; seq: number; kind: RepartitionKind; state: RepartitionState; routingHash: RoutingHash | null };
-	target: null | {
-		index: number;
-		ref: FokosPartitionRef;
-		initialization: TargetInitialization;
-		acknowledged: boolean;
-	};
-};
-
-export type FokosStatusPage = {
-	initialized: boolean;
-	destroying: boolean;
-	/** The identity of this partition, or null before it has one. */
-	ref: FokosPartitionRef | null;
-	/** The role of this partition, as `FokosLifecycle.role` gives it, or null before it has an identity. */
-	role: "owner" | "router" | null;
-	importState: FokosImportState | null;
-	/**
-	 * The split of this partition, one entry for each target in `target.index` order, or one entry with
-	 * no target before the split has targets. Empty when the partition has no split. A partition splits
-	 * at most one time, so this list is short. The promotions are in the `promotions` action.
-	 */
-	split: FokosStatusEntry[];
-};
-
-export type FokosStatusRequest = {
-	rootContext?: FokosRouteContext<unknown>;
-};
-
-/** Resumes the promotions listing strictly after the repartition with this `seq`. */
-export type FokosPromotionsCursor = { seq: number };
-
-export type FokosPromotionsRequest = {
-	cursor: FokosPromotionsCursor | null;
-};
-
-/**
- * One bounded page of the key promotions of a partition, in `seq` order. A promotion has at most one
- * target. A queued promotion has no target yet, and its entry has `target: null`.
- */
-export type FokosPromotionsPage = {
-	entries: FokosStatusEntry[];
-	nextCursor: FokosPromotionsCursor | null;
-};
-
-export type FokosPrepareDestroyRequest = {
-	rootContext?: FokosRouteContext<unknown>;
-};
-
-export type FokosDestroyRequest = Record<string, never>;

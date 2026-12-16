@@ -17,10 +17,11 @@
 import { runInDurableObject } from "cloudflare:test";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import { testPartitionStub } from "../stub-helpers.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "../../src/sharding/key-codec.js";
-import type { RoutingHash } from "../../src/sharding/hash-primitives.js";
+import { KeyCodec } from "../../src/sharding/key-codec.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../src/protocol/sharding/keys.js";
 import { ALL_ROWS, routingHashFor, testRoutingHashSeedResolver } from "../routing-hash.js";
-import { createTableConfig, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import { createTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import {
 	isRangePartition,
 	partitionIdentityFrom,
@@ -41,15 +42,15 @@ import {
 	type RepartitionSourceDeps,
 	type RepartitionTargetDeps,
 } from "../../src/sharding/repartition-flow.js";
+import type { FokosRepartitionPeer } from "../../src/sharding/repartition-types.js";
+import type { FokosPartitionRef } from "../../src/protocol/sharding/route-context.js";
 import type {
 	FokosInitRequest,
 	FokosMigrationAckRequest,
 	FokosMigrationPage,
 	FokosMigrationPullRequest,
-	FokosPartitionRef,
-	FokosRepartitionPeer,
 	FokosStartImportRequest,
-} from "../../src/sharding/repartition-types.js";
+} from "../../src/protocol/sharding/control.js";
 import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { promotedRoutingHashOf } from "../../src/sharding/repartition-slice.js";
 import { systemPlatform } from "../../src/shared/platform.js";

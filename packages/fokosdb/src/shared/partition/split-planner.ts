@@ -1,9 +1,10 @@
-import { maxHashDepth, type RoutingHash } from "../../sharding/hash-primitives.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "../../sharding/key-codec.js";
+import { maxHashDepth } from "../../sharding/hash-primitives.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
 import type { FokosPartitionIdentity } from "../../sharding/route-context.js";
 import type { FokosShardingHooks } from "../../sharding/runtime-types.js";
 import invariant from "../invariant.js";
-import type { FokosDBPolicy } from "../partition-context.js";
+import type { FokosDBPolicy } from "../../protocol/fokosdb/policy.js";
 import { estimate, itemFacts, type StorageModel } from "./item-size.js";
 import type { Bucket, ItemStats } from "./item-stats.js";
 

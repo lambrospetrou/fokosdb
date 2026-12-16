@@ -7,8 +7,7 @@
 
 import { hash64 } from "../sharding/hash-primitives.js";
 import { canonicalConditionIdentity, canonicalUpdateIdentity } from "./expression/identity.js";
-import type { TCWriteOperation } from "./transaction-wire-types.js";
-import type { TransactWriteExecutionMode } from "./transaction-api-types.js";
+import type { TCWriteOperation, TransactWriteExecutionMode } from "../protocol/fokosdb/transactions.js";
 
 // Domain separation: nothing else in the codebase hashes with this seed, so an operation fingerprint
 // can never be confused with a routing hash.

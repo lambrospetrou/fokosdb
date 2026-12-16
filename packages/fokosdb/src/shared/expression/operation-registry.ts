@@ -1,5 +1,4 @@
-import type { ExpressionNativeType, ExpressionValue } from "./types.js";
-import { EXPRESSION_NATIVE_TYPES } from "./types.js";
+import { EXPRESSION_NATIVE_TYPES, type ExpressionNativeType, type ExpressionValue } from "../../protocol/fokosdb/expressions.js";
 import { ExpressionError } from "./errors.js";
 import { EXPRESSION_LIMITS } from "./limits.js";
 import { joinBalanced } from "./sql-join.js";

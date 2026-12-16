@@ -1,7 +1,7 @@
-import type { JsonValue } from "../json-types.js";
-import type { DataKind } from "../types.js";
+import type { JsonValue } from "../../protocol/fokosdb/json.js";
+import type { DataKind } from "../../protocol/fokosdb/items.js";
 import type { ExpressionLimitName } from "./limits.js";
-import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "./types.js";
+import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "../../protocol/fokosdb/expressions.js";
 
 // Each function below returns its argument. A test writes an expression tree in place, and the
 // parameter type keeps the literal types of the tree.

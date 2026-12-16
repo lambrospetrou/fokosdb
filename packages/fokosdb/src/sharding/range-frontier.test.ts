@@ -1,11 +1,12 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosCompositeKey, KeyBytes } from "../protocol/sharding/keys.js";
 import { planRangeFrontier, segmentIntersects, startCmp, endCmp, type FrontierBase, type PlannedVisit } from "./range-frontier.js";
 import { hashKeyCompositeInterval, projectOnHashKey, type CompositeInterval } from "./storage-position.js";
-import type { FokosPartitionRef } from "./route-context.js";
+import type { FokosPartitionRef } from "../protocol/sharding/route-context.js";
 import type { LearnedRangeSlice } from "./sharding-store.js";
-import type { SkInterval } from "../shared/query/sk-interval.js";
+import type { SkInterval } from "../protocol/fokosdb/items.js";
 
 /** The composite interval of a sort-key interval with inclusive bounds, as a host builds it with `KeyCodec.after`. */
 function hashKeyInterval(hashKey: KeyBytes, interval: SkInterval) {

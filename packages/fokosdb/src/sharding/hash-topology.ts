@@ -1,4 +1,5 @@
-import { RoutingHashDigitCursor, maxHashDepth, type RoutingHash } from "./hash-primitives.js";
+import { RoutingHashDigitCursor, maxHashDepth } from "./hash-primitives.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
 
 export type HashTopologySnapshot = {
 	// Zero-copy Uint8Array view over the used portion of the arena buffer (nextFree * 4 bytes).

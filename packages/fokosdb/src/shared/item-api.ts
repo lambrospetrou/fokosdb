@@ -13,47 +13,48 @@
  */
 import {
 	type AnsweredPartitionMeta,
-	type DataKind,
 	type DecodedItemData,
 	type DeleteItemOptions,
 	type EncodedItemData,
-	type FokosMeta,
 	type GetItemOptions,
-	type HashKey,
 	type ItemKey,
-	type JsonComposite,
-	type JsonValue,
 	type ProjectedReadItem,
 	type PutItemOptions,
 	type QueryItemsOptions,
 	type QueryItemsResult,
-	type QuerySelect,
 	type ReadItem,
-	type SortKey,
 	type UpdateItemOptions,
-	type WirePartitionMeta,
 } from "./types.js";
+import type { JsonComposite, JsonValue } from "../protocol/fokosdb/json.js";
+import type { FokosMeta, WirePartitionMeta } from "../protocol/fokosdb/meta.js";
 import type {
 	BatchFailure,
 	BatchGetItemsRpcRequest,
 	BatchGetItemsRpcResponse,
+	BatchUnprocessedCode,
 	BatchWriteItemsRpcResponse,
 	BatchWriteRpcItem,
+	DataKind,
 	DeleteItemRpcRequest,
 	GetItemRpcItem,
 	GetItemRpcRequest,
 	GetItemRpcResponse,
+	HashKey,
 	PutItemRpcRequest,
 	QueryItemsRpcRequest,
 	QueryItemsRpcResponse,
+	QuerySelect,
+	QueryWireItem,
+	ScanCursor,
+	SkInterval,
+	SortKey,
 	UpdateItemRpcRequest,
 	WriteImageItem,
-} from "../server/do-partition.js";
+} from "../protocol/fokosdb/items.js";
 import type {
 	BatchGetItemKey,
 	BatchGetItemResult,
 	BatchGetItemsResult,
-	BatchUnprocessedCode,
 	BatchWriteItemResult,
 	BatchWriteItemsOptions,
 	BatchWriteItemsResult,
@@ -61,7 +62,7 @@ import type {
 import { classifyBatchFailure, type BatchFailureOutcome } from "./batch-failure.js";
 import { fitBatchResponse } from "./batch-response.js";
 import type { RejectionReason } from "./transaction-api-types.js";
-import type { RejectionReasonEncoded } from "./transaction-wire-types.js";
+import type { RejectionReasonEncoded } from "../protocol/fokosdb/transactions.js";
 import {
 	applyBatchImageCap,
 	encodeHashKey,
@@ -80,17 +81,17 @@ import {
 	validateTtlAt,
 	validateUpdateReturnValues,
 	wireBytes,
-	type FokosDBLimits,
 } from "./transaction-limits.js";
+import type { FokosDBLimits } from "../protocol/fokosdb/policy.js";
 import { CORE_INTERNAL_CODES, FokosError, FokosInternalError, FokosValidationError, INTERNAL_CODES, VALIDATION_CODES } from "./errors.js";
 import { CONDITION_CHECK_CODES, FokosConditionCheckError, withExpressionErrors } from "./errors-operations.js";
 import invariant from "./invariant.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
-import { KeyCodec, type KeyBytes } from "../sharding/key-codec.js";
+import { KeyCodec } from "../sharding/key-codec.js";
+import type { KeyBytes } from "../protocol/sharding/keys.js";
 import { routedError } from "../sharding/envelope.js";
 import type { FokosPublicRouting } from "../sharding/runtime-types.js";
 import { answerMeta, PartitionMetaJoin, routeNodeMeta } from "./partition-meta.js";
-import type { QueryWireItem, ScanCursor } from "./partition/partition-store.js";
 import { CURSOR_VERSION, computeCursorFingerprint, decodeCursor, encodeCursor, type DecodedCursor } from "./query/cursor.js";
 import {
 	DEFAULT_EVALUATED_ITEMS_PER_PAGE,
@@ -102,12 +103,11 @@ import {
 	QueryPageBudget,
 } from "./query/page-budget.js";
 import { normalizeSkInterval } from "./query/sort-key-interval.js";
-import type { SkInterval } from "./query/sk-interval.js";
 import { gsiSkInterval } from "./gsi/query.js";
 import { decodeGsiSortKey } from "./gsi/sort-key.js";
 import { validateConditionExpression, validateProjectionExpression, validateUpdateExpression } from "./expression/semantic.js";
-import type { ConditionExpression, ProjectionExpression } from "./expression/types.js";
-import { projectedItemFromWireRow, type ProjectedWireRow } from "./expression/projection.js";
+import type { ConditionExpression, ProjectedWireRow, ProjectionExpression } from "../protocol/fokosdb/expressions.js";
+import { projectedItemFromWireRow } from "./expression/projection.js";
 
 /**
  * One answer of a batch call: the answer of a partition, or the failure of the call. `footprintIndexes`

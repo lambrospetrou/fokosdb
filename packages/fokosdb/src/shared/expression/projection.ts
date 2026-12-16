@@ -1,8 +1,7 @@
-import type { JsonValue } from "../json-types.js";
+import type { ProjectedWireCell, ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
+import type { JsonValue } from "../../protocol/fokosdb/json.js";
 import invariant from "../invariant.js";
 
-export type ProjectedWireCell = undefined | null | boolean | number | string | Uint8Array | { json: string };
-export type ProjectedWireRow = ProjectedWireCell[];
 export type ProjectedValue = JsonValue | Uint8Array;
 export type ProjectedItem = Record<string, ProjectedValue>;
 

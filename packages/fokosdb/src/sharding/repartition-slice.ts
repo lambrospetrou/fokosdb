@@ -1,32 +1,11 @@
-import {
-	compareRoutingHashes,
-	routingHashOf,
-	RoutingHashDigitCursor,
-	type RoutingHash,
-	type RoutingHashSeedResolver,
-} from "./hash-primitives.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "./key-codec.js";
-import type { FokosTopology } from "./route-context.js";
+import { compareRoutingHashes, routingHashOf, RoutingHashDigitCursor, type RoutingHashSeedResolver } from "./hash-primitives.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import { KeyCodec } from "./key-codec.js";
+import type { FokosTopology } from "../protocol/sharding/route-context.js";
 import type { FokosStorageInterval } from "./runtime-types.js";
 import { nextRoutingHash } from "./storage-position.js";
 import invariant from "../shared/invariant.js";
-
-/**
- * The part of a source partition's keyspace that one repartition target owns.
- *
- * A target reads through its source until its own copy is complete, and the source answers only for
- * the slice it handed that target. Without the slice the source would serve any key the target
- * asked for, including keys a sibling target owns and keys the source has already promoted away.
- *
- * - `hash_child`: the keys whose routingHash has the digit `childIndex` at `depth`.
- * - `range`: the keys of one routingHash in the immutable composite interval `[start, end)`
- *   of `(hk, sk)` (null = unbounded edge).
- * - `promoted_routing_hash`: every key of one routingHash.
- */
-export type FokosSlice =
-	| { kind: "hash_child"; childIndex: number; depth: number }
-	| { kind: "range"; routingHash: RoutingHash; start: FokosCompositeKey | null; end: FokosCompositeKey | null }
-	| { kind: "promoted_routing_hash"; routingHash: RoutingHash };
+import type { FokosSlice } from "../protocol/sharding/control.js";
 
 /** The topology fields that the digits of a routingHash need. */
 export type SliceTopology = Pick<FokosTopology, "shardGroup" | "rootTreesN" | "hashSplitN">;

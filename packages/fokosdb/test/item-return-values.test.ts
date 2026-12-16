@@ -1,6 +1,8 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type { FokosDB } from "../src/client/db.js";
-import type { DataKind, JsonComposite, ReadItem } from "../src/shared/types.js";
+import type { ReadItem } from "../src/shared/types.js";
+import type { JsonComposite } from "../src/protocol/fokosdb/json.js";
+import type { DataKind } from "../src/protocol/fokosdb/items.js";
 import { makeDB } from "./transactions/tx-helpers.js";
 import { fokosErrorWith } from "./errors-matchers.js";
 

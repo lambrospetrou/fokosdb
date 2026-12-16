@@ -1,13 +1,10 @@
 import { runInDurableObject } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import {
-	FokosDBPartitionDO,
-	QueryItemsRpcRequest,
-	QueryItemsRpcResponse,
-	type ProjectedWireRow,
-	type PutItemRpcRequest,
-} from "../../src/server/do-partition.js";
-import { KeyCodec, type KeyBytes } from "../../src/sharding/key-codec.js";
+import { FokosDBPartitionDO } from "../../src/server/do-partition.js";
+import type { ProjectedWireRow, ProjectionExpression } from "../../src/protocol/fokosdb/expressions.js";
+import { type PutItemRpcRequest, QueryItemsRpcRequest, QueryItemsRpcResponse } from "../../src/protocol/fokosdb/items.js";
+import { KeyCodec } from "../../src/sharding/key-codec.js";
+import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 import { clipToChildRange } from "../../src/shared/query/sk-interval.js";
 import invariant from "../../src/shared/invariant.js";
 import { MAX_ITEM_BYTES } from "../../src/shared/transaction-limits.js";
@@ -16,8 +13,7 @@ import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { estimateProjectedRowBytes } from "../../src/shared/partition/item-wire-bytes.js";
 import { queryTree } from "../../src/shared/expression/test-fixtures.js";
 import { EXPRESSION_LIMITS } from "../../src/shared/expression/limits.js";
-import type { ProjectionExpression } from "../../src/shared/expression/types.js";
-import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { kb, makeStub, opened, type Opened } from "./helpers.js";
 import {
 	type TestPartition,

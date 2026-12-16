@@ -11,7 +11,6 @@ import type {
 	GetItemProjectedOptions,
 	GetItemProjectedResult,
 	GetItemResult,
-	HashKey,
 	PutItemOptions,
 	PutItemResult,
 	QueryItemsOptions,
@@ -19,10 +18,10 @@ import type {
 	QueryItemsProjectedResult,
 	QueryItemsResult,
 	ReadItem,
-	SortKey,
 	UpdateItemOptions,
 	UpdateItemResult,
 } from "./types.js";
+import type { HashKey, SortKey } from "../protocol/fokosdb/items.js";
 
 /**
  * The request type and the result type of each custom operation, by operation name. Declare it one

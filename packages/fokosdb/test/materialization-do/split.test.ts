@@ -1,12 +1,13 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { ApplyLatestImagesRequest, FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
-import type { LatestImage } from "../../src/server/materialization/materialization-store.js";
-import { materializationTableConfig, type FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
+import type { ApplyLatestImagesRequest, LatestImage } from "../../src/protocol/fokosdb/materialization.js";
+import { materializationTableConfig } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { materializationStubByName } from "../../src/shared/do-stubs.js";
 import { FokosRouter } from "../../src/sharding/router.js";
-import type { FokosPartitionRef } from "../../src/sharding/route-context.js";
+import type { FokosPartitionRef } from "../../src/protocol/sharding/route-context.js";
 import { kb, makeStub, type PartitionOptions } from "../partition-do/helpers.js";
 import type { ReceivedPush } from "./push-target-host.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";

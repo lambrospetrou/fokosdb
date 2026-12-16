@@ -18,7 +18,8 @@
  * The two never merge into one page: `items` holds committed state only, and a pending lock is a
  * separate row that commit or cancel resolves later.
  */
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import invariant from "../invariant.js";
 import { collectBatch } from "../../sharding/batch-scan.js";
 import { estimateItemBytes } from "./item-wire-bytes.js";
@@ -34,8 +35,8 @@ import {
 	type ProducerFence,
 	type StorageCursor,
 } from "./partition-store.js";
-import type { FokosSlice } from "../../sharding/repartition-slice.js";
-import { compareRoutingHashes, type RoutingHash } from "../../sharding/hash-primitives.js";
+import type { FokosSlice } from "../../protocol/sharding/control.js";
+import { compareRoutingHashes } from "../../sharding/hash-primitives.js";
 import type { MigrationHost, RouteKey } from "../../sharding/repartition-types.js";
 import type { FokosMigrationPageBudget } from "../../sharding/runtime-config.js";
 import type { ItemFacts } from "./item-size.js";

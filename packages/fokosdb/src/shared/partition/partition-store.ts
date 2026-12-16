@@ -1,7 +1,16 @@
 import { SQLSchemaMigration, SQLSchemaMigrations } from "durable-utils/sql-migrations";
-import { DATA_KINDS, type DataKind, type QuerySelect } from "../types.js";
-import { KeyCodec, type FokosCompositeKey, type KeyBytes } from "../../sharding/key-codec.js";
-import { asRoutingHash, type RoutingHash } from "../../sharding/hash-primitives.js";
+import {
+	DATA_KINDS,
+	type DataKind,
+	type ItemImageRead,
+	type QuerySelect,
+	type QueryWireItem,
+	type ScanCursor,
+	type SqlMetrics,
+} from "../../protocol/fokosdb/items.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import { asRoutingHash } from "../../sharding/hash-primitives.js";
 import invariant from "../invariant.js";
 import { exists, one, tryOne } from "../sql-cursor.js";
 import {
@@ -12,10 +21,16 @@ import {
 	type CompiledQueryPlan,
 	type CompiledUpdatePlan,
 } from "../expression/plan.js";
-import type { ConditionExpression, ProjectionExpression, QueryExpressions, UpdateExpression } from "../expression/types.js";
+import type {
+	ConditionExpression,
+	ProjectedWireRow,
+	ProjectionExpression,
+	QueryExpressions,
+	UpdateExpression,
+} from "../../protocol/fokosdb/expressions.js";
 import { conditionPlanOf, projectionPlanOf, queryPlanOf, updatePlanOf } from "../expression/request-plans.js";
 import { materializedPlanBindings } from "../expression/bindings.js";
-import { decodeProjectedRow, type ProjectedWireRow } from "../expression/projection.js";
+import { decodeProjectedRow } from "../expression/projection.js";
 import {
 	evaluateConditionPlan,
 	probeUpdatePlan,
@@ -30,9 +45,8 @@ import { withExpressionErrors } from "../errors-operations.js";
 import { itemBytesExpr, itemDataExpr, JSON_KIND_CODE } from "./item-bytes.js";
 import { factsAggregateSql, factsOfRow, itemFacts, ITEMS_MODEL, type ItemFacts, type ItemFactsRow } from "./item-size.js";
 import { RANGE_BUCKET_MIN_ITEMS, ItemStats, type ItemSource } from "./item-stats.js";
-import type { TransactionOperationType } from "../transaction-wire-types.js";
+import type { TransactionOperationType } from "../../protocol/fokosdb/transactions.js";
 import type { FokosStorageInterval } from "../../sharding/runtime-types.js";
-import type { FokosRangeCursor } from "../query/sk-interval.js";
 
 // Public-read data projection: json rows decode to JSON text; bytes/text pass through untouched.
 const DATA_SELECT_DECODED = `CASE WHEN data_kind = ${JSON_KIND_CODE} THEN json(data) ELSE data END AS data`;
@@ -127,16 +141,6 @@ function throwItemTooLarge(hk: KeyBytes, sk: KeyBytes): never {
 
 // hk/sk are canonical KeyBytes everywhere in the store: they bind to SQLite BLOB columns and compare
 // by memcmp (the same total order as KeyCodec.compare). The ONLY producer of KeyBytes is KeyCodec.
-/** One item of a query or scan answer. It has no timestamps, because the client does not read them. */
-export type QueryWireItem = {
-	hk: KeyBytes;
-	sk: KeyBytes;
-	// Public reads decode json to JSON text; migration reads carry the raw JSONB blob (Uint8Array).
-	data: string | Uint8Array;
-	kind: DataKind;
-	ttl_epoch_utc_seconds: number | null;
-	v: number;
-};
 
 /** One stored item with its timestamps. A migration copies the timestamps to the target. */
 export type StoredItem = QueryWireItem & {
@@ -269,9 +273,6 @@ const TTL_SCAN_ROWS_PER_DELETED_ROW = 10;
 /** One key of a lock row, as the transaction paths hold it, with the routingHash of its hash key. */
 export type PendingTxKey = { routingHash: RoutingHash; hashKey: KeyBytes; sortKey: KeyBytes };
 
-/** A position of a query scan inside one hash key. */
-export type ScanCursor = FokosRangeCursor;
-
 /** A half-open interval of the storage order `(routingHash, hk, sk)`: the rows of one migration read. */
 export type KeyRange = FokosStorageInterval;
 
@@ -328,13 +329,6 @@ export type QueryCandidateConsumer = (
 
 /** The promotion lifecycle as `status()` reports it, derived from a repartition's own state. */
 export type PromotedKeyStatus = "queued" | "promoting" | "promoted";
-
-export type SqlMetrics = { rowsRead: number; rowsWritten: number };
-
-/** The answer of `PartitionStore.getItemImage`. `row` is absent when the item is absent. `imageBytes` is the byte length of `data`. */
-export type ItemImageRead = SqlMetrics & {
-	row?: { data: string | Uint8Array; kind: DataKind; version: number; ttlAt?: number; imageBytes: number };
-};
 
 // ---------------------------------------------------------------------------
 // Pure helpers

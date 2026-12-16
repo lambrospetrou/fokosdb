@@ -4,7 +4,7 @@ import { openedRpc } from "../partition-do/helpers.js";
 import { FokosError } from "../../src/shared/errors.js";
 import { FokosTransactionCancelledError } from "../../src/shared/errors-operations.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
-import type { ConditionExpression } from "../../src/shared/types.js";
+import type { ConditionExpression } from "../../src/protocol/fokosdb/expressions.js";
 import { keysInOnePartition, makeDB, partitionEntryOf, partitionRouter, type Key } from "./tx-helpers.js";
 
 /**

@@ -12,41 +12,16 @@
  * in `topology-encode.ts`, so a caller does not ship it.
  */
 import { layerHas } from "../shared/bloom-filter.js";
-import { ROUTING_HASH_BYTES, RoutingHashDigitCursor, type RoutingHash } from "./hash-primitives.js";
-import { KeyCodec, type FokosCompositeKey } from "./key-codec.js";
-import type { FokosSlice } from "./repartition-slice.js";
-import type { RepartitionKind } from "./sharding-store.js";
+import { ROUTING_HASH_BYTES, RoutingHashDigitCursor } from "./hash-primitives.js";
+import type { FokosCompositeKey, RoutingHash } from "../protocol/sharding/keys.js";
+import { KeyCodec } from "./key-codec.js";
 import type { CompositeInterval } from "./storage-position.js";
+import type { FokosTopologyEvent } from "../protocol/sharding/topology.js";
 
 // ─── the report event ────────────────────────────────────────────────────────
 
 /** The event type of a completed repartition in the admin outbox. */
 export const TOPOLOGY_EVENT_TYPE = "topology.repartition_completed";
-
-export type FokosTopologyEvent = {
-	schema: 1;
-	/**
-	 * `<source partition ID>/<repartition id>`. A repartition id is unique only inside its source
-	 * partition. The keeper is idempotent by (shardGroup, id).
-	 */
-	id: string;
-	kind: RepartitionKind;
-	/**
-	 * The shard group of the sender when it sends. The outbox row does not store it, so the report
-	 * contains no name of the table.
-	 */
-	shardGroup: string;
-	/**
-	 * The immutable topology values of the shard group. The keeper cannot get `rootTreesN` from a
-	 * partition ID, and a target count gives `hashSplitN` only for a hash split.
-	 */
-	rootTreesN: number;
-	hashSplitN: number;
-	sourcePartitionId: string;
-	targets: Array<{ partitionId: string; slice: FokosSlice }>;
-	/** `Date.now()` of the source when it wrote `completed`. */
-	completedAt: number;
-};
 
 /** The report as the admin outbox row stores it. */
 export type FokosStoredTopologyEvent = Omit<FokosTopologyEvent, "shardGroup">;

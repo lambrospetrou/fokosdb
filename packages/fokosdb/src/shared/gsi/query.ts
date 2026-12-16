@@ -3,8 +3,9 @@
  * key. `E(k)` is the start of the entries of the GSI sort key `k`: `0xFF escape(k) 00 00`. `succ(E(k))`
  * is the end: `0xFF escape(k) 00 01`. Every entry of `k` sorts in `[E(k), succ(E(k)))`.
  */
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
-import type { SkInterval } from "../query/sk-interval.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
+import type { SkInterval } from "../../protocol/fokosdb/items.js";
 import type { SortKeyCondition } from "../types.js";
 import { escapeKey } from "./sort-key.js";
 

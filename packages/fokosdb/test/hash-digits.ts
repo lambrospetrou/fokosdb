@@ -1,6 +1,6 @@
 import { routingHashDigits, routingHashOf } from "../src/sharding/hash-primitives.js";
-import type { KeyBytes } from "../src/sharding/key-codec.js";
-import type { FokosTopology } from "../src/sharding/route-context.js";
+import type { KeyBytes } from "../src/protocol/sharding/keys.js";
+import type { FokosTopology } from "../src/protocol/sharding/route-context.js";
 import { testRoutingHashSeedResolver } from "./routing-hash.js";
 
 export type DigitTopology = Pick<FokosTopology, "shardGroup" | "rootTreesN" | "hashSplitN">;

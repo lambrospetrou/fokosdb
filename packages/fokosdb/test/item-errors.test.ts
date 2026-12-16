@@ -4,7 +4,7 @@ import { FokosConditionCheckError, isFokosAnyError, type FokosAnyError, type Fok
 import type { ExpressionErrorCode } from "../src/shared/expression/errors.js";
 import { CURSOR_VERSION, encodeCursor } from "../src/shared/query/cursor.js";
 import { MAX_ITEM_BYTES, MAX_ITEMS_PER_REQUEST } from "../src/shared/transaction-limits.js";
-import type { ConditionExpression } from "../src/shared/types.js";
+import type { ConditionExpression } from "../src/protocol/fokosdb/expressions.js";
 import { makeDB } from "./transactions/tx-helpers.js";
 
 /**

@@ -14,8 +14,8 @@ import {
 	inRoutingHashInterval,
 	MAX_HASH_DEPTH,
 	maxHashDepth,
-	type RoutingHash,
 } from "./hash-primitives.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
 import { KeyCodec } from "./key-codec.js";
 import { invariantFailure } from "../../test/errors-matchers.js";
 

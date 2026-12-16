@@ -3,8 +3,8 @@
  * partition of `ControlledPartitionDO`, so the tests of this file run one after the other.
  */
 import { describe, expect, it } from "vitest";
-import type { BatchWriteItemsRpcResponse } from "../../src/server/do-partition.js";
-import type { FokosEnvelope } from "../../src/sharding/runtime-types.js";
+import type { BatchWriteItemsRpcResponse } from "../../src/protocol/fokosdb/items.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { kb } from "./helpers.js";
 import { CONTROLLED_NS, makePartition, withMigrationHeld } from "./partition-harness.js";
 

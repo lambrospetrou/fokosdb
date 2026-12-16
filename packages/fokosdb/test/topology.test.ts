@@ -21,7 +21,7 @@ import { topologyCacheFor } from "../src/shared/topology-hooks.js";
 import { topologyGetForRangePath, topologyGetPath } from "../src/sharding/topology-cache.js";
 import { isPromotedRoutingHash, parseHashBody, parseRangeBody } from "../src/sharding/topology-codec.js";
 import { TOPOLOGY_BLOOM_MIN_CAPACITY } from "../src/sharding/topology-encode.js";
-import type { FokosTopologyRead } from "../src/sharding/topology-keeper.js";
+import type { FokosTopologyRead } from "../src/protocol/sharding/topology.js";
 import { TARGET_WAIT } from "./partition-do/helpers.js";
 import { makeRangeRoot } from "./partition-do/partition-harness.js";
 import { untilAvailable } from "./property-based/harness.js";

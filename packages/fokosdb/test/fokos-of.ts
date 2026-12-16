@@ -4,9 +4,10 @@
  * the field. A test reads it through this helper, and production code cannot.
  */
 import type { FokosDBPartitionDO, PartitionOps } from "../src/server/do-partition.js";
-import type { CoordinatorOps, FokosDBTransactionCoordinatorDO } from "../src/server/do-transaction-coordinator.js";
-import type { FokosDBMaterializationDO, MaterializationOps } from "../src/server/materialization/do-materialization.js";
-import type { FokosDBPolicy } from "../src/shared/partition-context.js";
+import type { FokosDBTransactionCoordinatorDO } from "../src/server/do-transaction-coordinator.js";
+import type { CoordinatorOps, MaterializationOps } from "../src/protocol/fokosdb/operations.js";
+import type { FokosDBMaterializationDO } from "../src/server/materialization/do-materialization.js";
+import type { FokosDBPolicy } from "../src/protocol/fokosdb/policy.js";
 import type { FokosShardingRuntime } from "../src/sharding/runtime.js";
 
 export function fokosOf(instance: FokosDBPartitionDO): FokosShardingRuntime<FokosDBPolicy, PartitionOps>;

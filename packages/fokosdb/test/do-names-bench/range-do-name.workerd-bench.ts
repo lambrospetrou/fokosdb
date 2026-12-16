@@ -6,7 +6,8 @@
  * Timers in workerd advance in whole milliseconds, so each sample times a batch of at least MIN_BATCH_MS.
  */
 import { expect, it } from "vitest";
-import { KeyCodec, type KeyBytes } from "../../src/sharding/key-codec.js";
+import { KeyCodec } from "../../src/sharding/key-codec.js";
+import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 import { encodeRangeComponent } from "../../src/sharding/partition-id.js";
 
 // The encoder of partition-id.ts: a view only for an incomplete tail, a test, and a scan only on a match.

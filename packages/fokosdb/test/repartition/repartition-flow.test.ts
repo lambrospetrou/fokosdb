@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
-import type { RoutingHash } from "../../src/sharding/hash-primitives.js";
+import type { KeyBytes, RoutingHash } from "../../src/protocol/sharding/keys.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { childDigit, type DigitTopology } from "../hash-digits.js";
 import {
@@ -26,13 +26,13 @@ import {
 	type NodeEnv,
 } from "./repartition-harness.js";
 import { ALL_ROWS } from "../routing-hash.js";
-import type { KeyBytes } from "../../src/sharding/key-codec.js";
 import invariant from "../../src/shared/invariant.js";
 import { compositeInInterval } from "../../src/sharding/repartition-slice.js";
 import { partitionRefOf } from "../../src/sharding/partition-id.js";
 import { TransactionParticipant } from "../../src/shared/partition/transaction-participant.js";
 import { DEFAULT_STALE_TRANSACTION_MS } from "../../src/shared/transaction-limits.js";
-import { FOKOS_KV_KEYS, type FokosShardingStore, type RepartitionKind } from "../../src/sharding/sharding-store.js";
+import { FOKOS_KV_KEYS, type FokosShardingStore } from "../../src/sharding/sharding-store.js";
+import type { RepartitionKind } from "../../src/protocol/sharding/control.js";
 import type { FokosStoredPartitionIdentity } from "../../src/sharding/route-context.js";
 import type { FokosImportRecord } from "../../src/sharding/repartition-types.js";
 

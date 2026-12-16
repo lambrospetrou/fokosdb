@@ -1,5 +1,5 @@
 import { AddResult, BloomFilter, type BloomFilterSnapshot } from "../shared/bloom-filter.js";
-import type { RoutingHash } from "./hash-primitives.js";
+import type { RoutingHash } from "../protocol/sharding/keys.js";
 
 export type PartialRangeTopologySnapshot = {
 	version: 1;

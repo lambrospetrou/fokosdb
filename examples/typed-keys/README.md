@@ -3,7 +3,7 @@
 A type-only regression check for `FokosTypeOverrides`, the module-augmentation hook that lets an
 application narrow `HashKey`/`SortKey` from `string | Uint8Array` to just one of the two across its
 whole codebase (see the doc comment on `FokosTypeOverrides` in
-`packages/fokosdb/src/shared/types.ts`).
+`packages/fokosdb/src/protocol/fokosdb/items.ts`).
 
 There is no runtime code here. `narrow-keys.ts` augments `FokosTypeOverrides` to `string` and then
 uses `@ts-expect-error` to assert that `Uint8Array` is rejected everywhere a key appears — `putItem`

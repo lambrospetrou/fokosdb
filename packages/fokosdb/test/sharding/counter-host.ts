@@ -3,17 +3,17 @@ import {
 	FokosShardingRuntime,
 	KeyCodec,
 	routedError,
-	type FokosEnvelope,
 	type FokosOperations,
-	type FokosRouteContext,
 	type FokosShardingAction,
 	type FokosShardingActions,
 	type FokosShardingHooks,
 	type FokosShardingRpc,
 	type FokosStoragePosition,
-	type KeyBytes,
 	fokosTopologyEntrypointFetch,
 } from "../../src/sharding/index-server.js";
+import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
+import type { FokosRouteContext } from "../../src/protocol/sharding/route-context.js";
+import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 
 /** The admin Durable Object of a counter shard group. The generic library leaves this name to its host. */
 export function counterAdminName(shardGroup: string): string {

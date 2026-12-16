@@ -1,6 +1,6 @@
 import { systemPlatform, type FokosPlatform, type FokosTimer } from "../platform.js";
 import type { PartitionStore, TtlScanPosition } from "./partition-store.js";
-import type { KeyBytes } from "../../sharding/key-codec.js";
+import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import invariant from "../invariant.js";
 
 export type TtlSweepConfig = {

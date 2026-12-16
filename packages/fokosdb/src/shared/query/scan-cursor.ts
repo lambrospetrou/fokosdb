@@ -1,5 +1,6 @@
-import { asRoutingHash, hash64, inRoutingHashInterval, routingHashBytes, type RoutingHash } from "../../sharding/hash-primitives.js";
-import { KeyCodec, type KeyBytes } from "../../sharding/key-codec.js";
+import { asRoutingHash, hash64, inRoutingHashInterval, routingHashBytes } from "../../sharding/hash-primitives.js";
+import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import { KeyCodec } from "../../sharding/key-codec.js";
 import { FokosValidationError, VALIDATION_CODES } from "../errors.js";
 
 const encoder = new TextEncoder();

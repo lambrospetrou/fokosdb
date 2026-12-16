@@ -1,4 +1,5 @@
-import { KeyCodec, type FokosCompositeKey } from "../src/sharding/key-codec.js";
+import { KeyCodec } from "../src/sharding/key-codec.js";
+import type { FokosCompositeKey } from "../src/protocol/sharding/keys.js";
 import invariant from "../src/shared/invariant.js";
 import { estimate, itemFacts, type StorageModel } from "../src/shared/partition/item-size.js";
 import type { ItemSizeFacts } from "../src/shared/partition/split-planner.js";

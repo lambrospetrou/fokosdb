@@ -1,13 +1,7 @@
 import { env } from "cloudflare:workers";
 import { expect } from "vitest";
-import {
-	FokosError,
-	FokosShardingClient,
-	KeyCodec,
-	SHARDING_UNAVAILABLE_CODES,
-	type FokosPartitionRef,
-	type RouteKey,
-} from "../../src/sharding/index-client.js";
+import { FokosError, FokosShardingClient, KeyCodec, SHARDING_UNAVAILABLE_CODES, type RouteKey } from "../../src/sharding/index-client.js";
+import type { FokosPartitionRef } from "../../src/protocol/sharding/route-context.js";
 import type { CounterOps, CounterPartitionDO, CounterPolicy, CounterStats } from "./counter-host.js";
 import { itemSpan } from "../../src/sharding/storage-position.js";
 

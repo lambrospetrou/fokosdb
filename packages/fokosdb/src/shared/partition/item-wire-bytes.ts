@@ -1,7 +1,7 @@
-import type { ProjectedWireRow } from "../expression/projection.js";
+import type { ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
 import { wireBytes } from "../transaction-limits.js";
-import type { ReadForTransactionItemResultEncoded } from "../transaction-wire-types.js";
-import type { QueryWireItem } from "./partition-store.js";
+import type { ReadForTransactionItemResultEncoded } from "../../protocol/fokosdb/transactions.js";
+import type { QueryWireItem } from "../../protocol/fokosdb/items.js";
 
 /**
  * The bytes the RPC serialization adds around one item, complete item or projected row, on top of

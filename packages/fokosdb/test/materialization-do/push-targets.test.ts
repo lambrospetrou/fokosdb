@@ -10,9 +10,9 @@ import {
 	type FokosTargetDefinition,
 	type PushSinkTargetDefinition,
 } from "../../src/server/materialization/targets.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { captureConsoleError, kb, makeStub, materializationOf, TARGET_WAIT } from "../partition-do/helpers.js";
-import type { ExpressionValue } from "../../src/shared/expression/types.js";
+import type { ExpressionValue } from "../../src/protocol/fokosdb/expressions.js";
 import type { ReceivedPush } from "./push-target-host.js";
 
 /** The latest record of each key that the push target received from one producer. */

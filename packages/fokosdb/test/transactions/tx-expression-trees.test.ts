@@ -5,10 +5,10 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { FokosDB } from "../../src/client/db.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
-import type { ConditionExpression } from "../../src/shared/expression/types.js";
+import type { ConditionExpression } from "../../src/protocol/fokosdb/expressions.js";
 import { createTableConfig } from "../../src/shared/partition-context.js";
 import { DEFAULT_LIMITS, encodeHashKey, encodeSortKey } from "../../src/shared/transaction-limits.js";
-import type { InitiateWriteResponseEncoded, TCWriteOperation } from "../../src/shared/transaction-wire-types.js";
+import type { InitiateWriteResponseEncoded, TCWriteOperation } from "../../src/protocol/fokosdb/transactions.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import {
 	controlledCoordinator,

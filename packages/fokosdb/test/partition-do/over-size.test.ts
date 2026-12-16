@@ -12,7 +12,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import { DEFAULT_PARTITION_CONFIG } from "../../src/server/host-config.js";
-import type { FokosDBRouteContext } from "../../src/shared/partition-context.js";
+import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { estimate, ITEMS_MODEL } from "../../src/shared/partition/item-size.js";
 import { childDigit, type DigitTopology } from "../hash-digits.js";
