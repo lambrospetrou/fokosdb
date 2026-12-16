@@ -22,6 +22,7 @@ import {
 } from "./partition-harness.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fokosOf } from "../fokos-of.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 // The tests in this file operate one after the other. Some tests hold a migration open on a
 // partition of `ControlledPartitionDO`. The hold is a field of that one instance, thus a test that
@@ -105,6 +106,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		const childStub = testPartitionStub(childCtx.doName);
 
 		await callFokosRpc(childStub, "init", {
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			repartitionId: "r1",
 			source: refOf(parentCtx),
 			target: childCtx,
@@ -132,6 +134,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 			nonRetryableRetryMs: minute,
 		});
 		await callFokosRpc(child, "init", {
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			repartitionId: "r1",
 			source: refOf(parentCtx),
 			target: childCtx,
@@ -157,8 +160,15 @@ describe("FokosDBPartitionDO - splitting", () => {
 		const childStub = testPartitionStub(childCtx.doName);
 		const slice = { kind: "hash_child" as const, childIndex: 0, depth: 1 };
 
-		await callFokosRpc(childStub, "init", { repartitionId: "r1", source: refOf(parentCtx), target: childCtx, slice });
 		await callFokosRpc(childStub, "init", {
+			protocol: FOKOS_PROTOCOL_LEVEL,
+			repartitionId: "r1",
+			source: refOf(parentCtx),
+			target: childCtx,
+			slice,
+		});
+		await callFokosRpc(childStub, "init", {
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			repartitionId: "r1",
 			source: refOf(parentCtx),
 			target: {

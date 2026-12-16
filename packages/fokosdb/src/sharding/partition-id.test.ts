@@ -680,7 +680,7 @@ describe("the contexts derived from a route context", () => {
 			expect(ctx.rangeConfig).toBe(root.rangeConfig);
 			expect(ctx.policy).toBe(root.policy);
 			expect(ctx.policyVersion).toBe(root.policyVersion);
-			expect(Object.keys(ctx).sort()).toEqual(["doName", "partitionId", "policy", "policyVersion", "rangeConfig", "schema", "topology"]);
+			expect(Object.keys(ctx).sort()).toEqual(["doName", "partitionId", "policy", "policyVersion", "protocol", "rangeConfig", "topology"]);
 		}
 		expect(built.slice(0, HASH_SPLIT_N).map((c) => c.doName)).toEqual(
 			Array.from({ length: HASH_SPLIT_N }, (_, i) => `${root.doName}.${i}`),

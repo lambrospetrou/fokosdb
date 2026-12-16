@@ -20,6 +20,7 @@ import { captureConsoleError, insertLock, kb, makeStub } from "./helpers.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fokosOf } from "../fokos-of.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 const LOCK_AGE_GUARD_LOG = "fokos/partition: lock-age guard: over-age lock with not_found";
 
@@ -155,6 +156,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 		};
 		const childStub = testPartitionStub(childId);
 		await callFokosRpc(childStub, "init", {
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			repartitionId: "r1",
 			source: refOf(parentCtx),
 			target: childCtx,

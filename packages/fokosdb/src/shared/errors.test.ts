@@ -323,6 +323,7 @@ describe("an extension in another package", () => {
 					| "partition_over_size"
 					| "partition_migrating"
 					| "repartition_not_cut_over"
+					| "protocol_version_unsupported"
 					| "coordinator_over_size"
 					| "prepare_unanswered"
 					| "shard_migrating" = e.code;

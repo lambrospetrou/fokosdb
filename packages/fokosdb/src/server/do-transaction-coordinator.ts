@@ -9,6 +9,7 @@ import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { PartitionIdHelper } from "../sharding/partition-id.js";
 import { asRoutingHash, maxHashDepth, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import { FokosShardingRuntime } from "../sharding/runtime.js";
+import { checkProtocolLevel } from "../sharding/protocol-level.js";
 import { INIT_RETRY_ALARM_MS } from "../sharding/scheduler.js";
 import type { FokosMigrationPageBudget, FokosRuntimeConfigOverrides } from "../sharding/runtime-config.js";
 import type {
@@ -94,6 +95,7 @@ import type { ConditionExpression, UpdateExpression } from "../protocol/fokosdb/
 import { parseJSONTrusted } from "../shared/tsutils.js";
 import { WORKERS_RPC_MAX_BYTES } from "../sharding/rpc-limits.js";
 import type { CoordinatorMethods, CoordinatorOps } from "../protocol/fokosdb/operations.js";
+import { FOKOS_PROTOCOL_LEVEL, type FokosProtocolField } from "../protocol/sharding/level.js";
 
 const encoder = new TextEncoder();
 
@@ -626,12 +628,14 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	}
 
 	initiateWrite(ctx: FokosDBRouteContext, req: InitiateWriteRequest): Promise<FokosEnvelope<InitiateWriteResponseEncoded>> {
+		checkProtocolLevel(ctx);
 		this.#checkInit("initiateWrite");
 		return this.fokos.dispatch("initiateWrite", ctx, req);
 	}
 
 	/** The routed operation. A coordinator that has split forwards the call to the child that owns the token. */
 	recoverTransaction(ctx: FokosDBRouteContext, req: RecoverTransactionRequest): Promise<FokosEnvelope<RecoverTransactionResult>> {
+		checkProtocolLevel(ctx);
 		this.#checkInit("recoverTransaction");
 		return this.fokos.dispatch("recoverTransaction", ctx, req);
 	}
@@ -639,14 +643,17 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	/**
 	 * Called by a partition whose lock is stale. The lock stores only the name of this coordinator and
 	 * the token, so this coordinator routes the call with its own stored route context. A coordinator
-	 * with no identity has no ledger, so it has no record of the transaction.
+	 * with no identity has no ledger, so it has no record of the transaction. The routed call relays the
+	 * request of the partition, so its route context carries the level of the partition.
 	 */
-	async recoverTransactionForParticipant(req: RecoverTransactionRequest): Promise<RecoverTransactionResult> {
+	async recoverTransactionForParticipant(req: RecoverTransactionRequest & FokosProtocolField): Promise<RecoverTransactionResult> {
+		const protocol = checkProtocolLevel(req);
 		this.#checkInit("recoverTransactionForParticipant");
 		if (!this.fokos.initialized()) {
 			return { state: "not_found" };
 		}
-		return (await this.recoverTransaction(this.fokos.routeContext(), req)).value;
+		const { protocol: _, ...request } = req;
+		return (await this.recoverTransaction({ ...this.fokos.routeContext(), protocol }, request)).value;
 	}
 
 	/**
@@ -1564,7 +1571,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 		const own = this.fokos.routeContext();
 		const shardGroup = partitionShardGroupOfCoordinator(own.topology.shardGroup);
 		return {
-			schema: own.schema,
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			partitionId: p.partition_id,
 			doName: PartitionIdHelper.doName(shardGroup, PartitionIdHelper.partitionIdToBytes(p.partition_id)),
 			topology: { ...own.topology, shardGroup, rootTreesN: group.rootTreesN, hashSplitN: group.hashSplitN },

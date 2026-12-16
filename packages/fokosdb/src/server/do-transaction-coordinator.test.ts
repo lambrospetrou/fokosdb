@@ -51,6 +51,7 @@ import { hashStorageInterval } from "../sharding/repartition-slice.js";
 import { fokosDBRoutingHashSeedResolver, partitionShardGroupOfCoordinator } from "../shared/partition-context.js";
 import type { FokosDBPolicy, FokosDBRouteContext, FokosDBTableConfig } from "../protocol/fokosdb/policy.js";
 import { fokosOf } from "../../test/fokos-of.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 
 const kb = (s: string) => KeyCodec.encode(s);
 const ABSENT_SK = KeyCodec.encodeOptional(undefined);
@@ -2251,7 +2252,9 @@ describe("FokosDBTransactionCoordinatorDO - recoverTransactionForParticipant", (
 			insertState(tc, state, { token: TOKEN, transactionId: TX_ID, state: "COMMITTED", createdAt: BASE_TIME, completedAt: BASE_TIME });
 
 			const coordinator = tc as unknown as FokosDBTransactionCoordinatorDO;
-			await expect(coordinator.recoverTransactionForParticipant({ transactionId: TX_ID, idempotencyToken: TOKEN })).resolves.toEqual({
+			await expect(
+				coordinator.recoverTransactionForParticipant({ protocol: FOKOS_PROTOCOL_LEVEL, transactionId: TX_ID, idempotencyToken: TOKEN }),
+			).resolves.toEqual({
 				state: "COMMITTED",
 			});
 		});
@@ -2260,7 +2263,9 @@ describe("FokosDBTransactionCoordinatorDO - recoverTransactionForParticipant", (
 	it("answers not_found on a coordinator with no identity, and does not create one", async () => {
 		const stub = testCoordinatorStubByName(testCoordinatorContext().doName);
 
-		await expect(stub.recoverTransactionForParticipant({ transactionId: TX_ID, idempotencyToken: TOKEN })).resolves.toEqual({
+		await expect(
+			stub.recoverTransactionForParticipant({ protocol: FOKOS_PROTOCOL_LEVEL, transactionId: TX_ID, idempotencyToken: TOKEN }),
+		).resolves.toEqual({
 			state: "not_found",
 		});
 		await runInDurableObject(stub, (instance: FokosDBTransactionCoordinatorDO) => {
@@ -2286,7 +2291,7 @@ describe("FokosDBTransactionCoordinatorDO - the destroy action", () => {
 			// the next caller re-run the migrations) without killing the run.
 			const abort = vi.spyOn(state, "abort").mockImplementation(() => {});
 
-			await (tc as unknown as FokosDBTransactionCoordinatorDO).fokosRpc("destroy", {});
+			await (tc as unknown as FokosDBTransactionCoordinatorDO).fokosRpc("destroy", { protocol: FOKOS_PROTOCOL_LEVEL });
 
 			expect(abort).toHaveBeenCalledWith("__special_destroy_sentinel");
 			// deleteAll() drops the tables themselves, migration bookkeeping included — which is exactly

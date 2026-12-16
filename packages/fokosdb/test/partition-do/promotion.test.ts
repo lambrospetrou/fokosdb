@@ -33,6 +33,7 @@ import type { QueryItemsRpcRequest } from "../../src/protocol/fokosdb/items.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fullItems } from "../full-items.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 describe.concurrent("FokosDBPartitionDO — promotion detection and queuing", () => {
 	it("detects a heavy key and cuts it over to 'promoting'", async () => {
@@ -759,7 +760,7 @@ describe.concurrent("FokosDBPartitionDO — the Bloom step of the transaction sh
 
 		// The commit went to the range root first, and the range root stays without an identity.
 		expect(await recordedTxCalls(rangeRoot.controlled, "txCommit")).toHaveLength(1);
-		expect(await callFokosRpc(rangeRoot.stub, "status", {})).toMatchObject({ initialized: false });
+		expect(await callFokosRpc(rangeRoot.stub, "status", { protocol: FOKOS_PROTOCOL_LEVEL })).toMatchObject({ initialized: false });
 	}, 30_000);
 
 	it("prepares and commits at the hash leaf when a Bloom hit names a range root before its cutover", async () => {

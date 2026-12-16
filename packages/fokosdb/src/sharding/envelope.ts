@@ -43,11 +43,20 @@ const ROLE_RANK: Record<FokosServedRole, number> = { merged: 0, read_through: 1,
  * partition's own node and the nodes of every forwarded envelope end in one list.
  */
 export class RouteCollector {
+	/**
+	 * The protocol level of the sender of the request. A router that relays the request forwards it with
+	 * this level, and the partition that runs the handler converts the request up from it.
+	 */
+	readonly level: number;
 	readonly #nodes = new Map<string, FokosRouteNode>();
 	/** The partition ID of the node that `addRaiser` put at the head of the list. */
 	#raiserId: string | undefined;
 	#forwardCount = 0;
 	#truncated = false;
+
+	constructor(level: number) {
+		this.level = level;
+	}
 
 	/**
 	 * Adds one node. A partition is listed once, under the most informative role it took: a partition

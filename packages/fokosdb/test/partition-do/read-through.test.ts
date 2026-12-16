@@ -31,6 +31,7 @@ import {
 } from "./partition-harness.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fullItems } from "../full-items.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 const batchRequest = (keys: Array<[string, string]>): BatchGetItemsRpcRequest => ({
 	items: keys.map(([hashKey, sortKey], opIndex) => ({ opIndex, hashKey: kb(hashKey), sortKey: kb(sortKey) })),
@@ -81,12 +82,19 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 		await runInDurableObject(partition.stub, async (instance: FokosDBPartitionDO) => {
 			for (const caller of impostors) {
 				await expect(
-					instance.fokosRpc("executeLocal", { op: "apiGetItem", repartitionId, caller, request: { hashKey: kb("hk"), sortKey: kb("sk") } }),
+					instance.fokosRpc("executeLocal", {
+						protocol: FOKOS_PROTOCOL_LEVEL,
+						op: "apiGetItem",
+						repartitionId,
+						caller,
+						request: { hashKey: kb("hk"), sortKey: kb("sk") },
+					}),
 				).rejects.toThrow(fokosErrorWith("repartition_target_unknown", { caller: caller.doName }));
 			}
 			// An id that no repartition carries is a different defect, and it says so.
 			await expect(
 				instance.fokosRpc("executeLocal", {
+					protocol: FOKOS_PROTOCOL_LEVEL,
 					op: "apiGetItem",
 					repartitionId: "r999",
 					caller: { partitionId: children[0].ctx.partitionId, doName: children[0].doName },
@@ -104,6 +112,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 
 		const mine = await Promise.resolve(
 			callFokosRpc(partition.stub, "executeLocal", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
 				op: "apiGetItem",
 				repartitionId,
 				caller: { partitionId: owner.ctx.partitionId, doName: owner.doName },
@@ -117,6 +126,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 		await runInDurableObject(partition.stub, async (instance: FokosDBPartitionDO) => {
 			await expect(
 				instance.fokosRpc("executeLocal", {
+					protocol: FOKOS_PROTOCOL_LEVEL,
 					op: "apiGetItem",
 					repartitionId,
 					caller: { partitionId: sibling!.ctx.partitionId, doName: sibling!.doName },
@@ -131,6 +141,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 		const owner = await partition.childOwning("alpha");
 		const sibling = (await partition.children()).find((c) => c.doName !== owner.doName)!;
 		const request = (caller: TestPartition, keys: Array<[string, string]>) => ({
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			op: "apiBatchGetItems",
 			repartitionId,
 			caller: { partitionId: caller.ctx.partitionId, doName: caller.doName },
@@ -200,6 +211,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 			const page = opened(
 				await Promise.resolve(
 					callFokosRpc(partition.stub, "executeLocal", {
+						protocol: FOKOS_PROTOCOL_LEVEL,
 						op: "apiQueryItems",
 						repartitionId: await partition.splitRepartitionId(),
 						caller: { partitionId: child.ctx.partitionId, doName: child.doName },
@@ -216,6 +228,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 			await runInDurableObject(partition.stub, async (instance: FokosDBPartitionDO) => {
 				await expect(
 					instance.fokosRpc("executeLocal", {
+						protocol: FOKOS_PROTOCOL_LEVEL,
 						op: "apiGetItem",
 						repartitionId,
 						caller: { partitionId: sibling!.ctx.partitionId, doName: sibling!.doName },
@@ -241,6 +254,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 		const page = opened(
 			await Promise.resolve(
 				callFokosRpc(root.stub, "executeLocal", {
+					protocol: FOKOS_PROTOCOL_LEVEL,
 					op: "apiQueryItems",
 					repartitionId,
 					caller: { partitionId: caller.ctx.partitionId, doName: caller.doName },
@@ -260,6 +274,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 		await runInDurableObject(root.stub, async (instance: FokosDBPartitionDO) => {
 			await expect(
 				instance.fokosRpc("executeLocal", {
+					protocol: FOKOS_PROTOCOL_LEVEL,
 					op: "apiQueryItems",
 					repartitionId,
 					caller: { partitionId: caller.ctx.partitionId, doName: caller.doName },

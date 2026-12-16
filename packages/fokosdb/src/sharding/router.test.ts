@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createTableConfig } from "../shared/partition-context.js";
 import { FokosRouter } from "./router.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 import { KeyCodec } from "./key-codec.js";
 import { env } from "cloudflare:workers";
 import { withJurisdictions } from "../../test/namespaces.js";
@@ -30,7 +31,7 @@ describe("FokosRouter.rootContext", () => {
 		const ctx = router.rootContext(KeyCodec.encode("hk"));
 
 		expect(router.allRoots()).toContain(ctx);
-		expect(ctx.schema).toBe(2);
+		expect(ctx.protocol).toBe(FOKOS_PROTOCOL_LEVEL);
 		expect(ctx.topology).toBe(router.topology);
 		expect(ctx.rangeConfig).toBe(router.rangeConfig);
 		expect(ctx.policy).toBe(router.policy);

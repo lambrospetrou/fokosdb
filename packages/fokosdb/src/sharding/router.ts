@@ -5,6 +5,7 @@ import { validatePolicyVersion, validateRangeConfig, validateTopology } from "./
 import type { FokosRangeConfig, FokosRouteContext, FokosTopology } from "../protocol/sharding/route-context.js";
 import type { FokosPublicRoute, FokosPublicRouting } from "./runtime-types.js";
 import type { FokosEnvelope, FokosRouteNode, FokosRouting } from "../protocol/sharding/envelope.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 
 /**
  * The Worker-side router of one shard group. It hashes a hash key to a root partition and builds
@@ -49,7 +50,7 @@ export class FokosRouter<TPolicy> {
 		}
 		const { doName, opaque } = PartitionIdHelper.hashId(this.topology.shardGroup, idx);
 		const ctx: FokosRouteContext<TPolicy> = {
-			schema: 2,
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			partitionId: opaque,
 			doName,
 			topology: this.topology,

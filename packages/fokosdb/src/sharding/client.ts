@@ -42,6 +42,7 @@ import {
 	type RangeTarget,
 	type RangeTopologyView,
 } from "./topology-codec.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 
 export type FokosRetryPolicy = {
 	/** Called after each failed attempt. `nextAttempt` is 2 for the first retry. */
@@ -534,7 +535,7 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 		}
 		seen.add(ctx.doName);
 		const stub = this.#rpc(ctx);
-		const status = await stub.fokosRpc("status", {});
+		const status = await stub.fokosRpc("status", { protocol: FOKOS_PROTOCOL_LEVEL });
 		if (!status.initialized) {
 			return;
 		}
@@ -579,8 +580,8 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 			}
 			visited.add(ctx.doName);
 			const stub = this.#rpc(ctx);
-			await stub.fokosRpc("prepareDestroy", { rootContext });
-			const status = await stub.fokosRpc("status", { rootContext });
+			await stub.fokosRpc("prepareDestroy", { protocol: FOKOS_PROTOCOL_LEVEL, rootContext });
+			const status = await stub.fokosRpc("status", { protocol: FOKOS_PROTOCOL_LEVEL, rootContext });
 			const promoted: RoutingHash[] = [];
 			for await (const { repartition, target } of this.#targets(stub, status.split)) {
 				await destroyPartition(this.#targetContext(target.ref));
@@ -590,7 +591,7 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 			}
 			await opts.beforeDestroy?.(refOf(ctx), promoted);
 			try {
-				await stub.fokosRpc("destroy", {});
+				await stub.fokosRpc("destroy", { protocol: FOKOS_PROTOCOL_LEVEL });
 			} catch (e) {
 				if (!isDestroyAbortError(e)) {
 					throw e;
@@ -613,7 +614,7 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 		yield* split.filter(withTarget);
 		let cursor: FokosPromotionsCursor | null = null;
 		do {
-			const page: FokosPromotionsPage = await stub.fokosRpc("promotions", { cursor });
+			const page: FokosPromotionsPage = await stub.fokosRpc("promotions", { protocol: FOKOS_PROTOCOL_LEVEL, cursor });
 			yield* page.entries.filter(withTarget);
 			cursor = page.nextCursor;
 		} while (cursor !== null);

@@ -161,6 +161,7 @@ import {
 	type FokosTableIdentity,
 	type FokosTableOptions,
 } from "../shared/partition-context.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 
 // The default `coordinatorRootsN` comes from this value. Never change it: the coordinators of each
 // table that uses the default would then reject every request.
@@ -1423,8 +1424,11 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		const ids = new Set<string>();
 		for await (const node of materializations.walk()) {
 			const stub = materializationStubByName(this.#namespaces, node.ctx, node.ctx.doName);
-			await callFokosRpc(stub, "prepareDestroy", { rootContext: node.parent === null ? node.ctx : undefined });
-			for (const id of (await stub.fokosGsiTargetIds()) ?? []) {
+			await callFokosRpc(stub, "prepareDestroy", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
+				rootContext: node.parent === null ? node.ctx : undefined,
+			});
+			for (const id of (await stub.fokosGsiTargetIds({ protocol: FOKOS_PROTOCOL_LEVEL })) ?? []) {
 				ids.add(id);
 			}
 		}
@@ -1479,7 +1483,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 			for (const routingHash of promoted) {
 				const admin = adminOf(shardGroup, binding, routingHash);
 				if (admin !== undefined) {
-					await topologyAdminStub(this.#namespaces, admin, shardGroup).resetShardGroup(shardGroup);
+					await topologyAdminStub(this.#namespaces, admin, shardGroup).resetShardGroup({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup);
 				}
 			}
 		};
@@ -1530,7 +1534,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		for (const [shardGroup, binding] of shardGroups) {
 			const admin = adminOf(shardGroup, binding);
 			if (admin !== undefined) {
-				await topologyAdminStub(this.#namespaces, admin, shardGroup).resetShardGroup(shardGroup);
+				await topologyAdminStub(this.#namespaces, admin, shardGroup).resetShardGroup({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup);
 			}
 		}
 

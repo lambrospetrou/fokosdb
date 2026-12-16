@@ -16,6 +16,7 @@ import type { FokosRuntimeConfigOverrides } from "./runtime-config.js";
 import type { FokosTopologyCacheOptions } from "./topology-cache.js";
 import type { FokosPlatform } from "../shared/platform.js";
 import type { FokosEnvelope, FokosRouteNode } from "../protocol/sharding/envelope.js";
+import type { FokosLevelStep } from "../protocol/sharding/level.js";
 
 export type { RouteKey };
 
@@ -231,6 +232,12 @@ export type FokosOperationGates<Req, Res> = {
 	localMode?: "sync" | "async";
 	local(req: Req, call: FokosLocalCall): Res | Promise<Res>;
 	/**
+	 * The level steps of the request, the answer, and the error of this operation. The partition that runs
+	 * the handler converts the request up from the level of its sender, and the answer down to the answer
+	 * level of that sender. A router that relays the request runs no step.
+	 */
+	levelSteps?: readonly FokosLevelStep[];
+	/**
 	 * Runs on every partition the request passes through, owner or router, after admission and before
 	 * the first remote call. For host work that is keyed by something other than a span. It must not
 	 * write partitioned data by key. Its result is discarded.
@@ -396,6 +403,12 @@ export type FokosLocalOperation<Req, Res> = {
 	execution: { kind: "local" };
 	/** Can be async: a `local` operation has no owner resolution to race against. */
 	local(req: Req, call: FokosLocalCall): Res | Promise<Res>;
+	/**
+	 * The level steps of the request, the answer, and the error of this operation. The partition that runs
+	 * the handler converts the request up from the level of its sender, and the answer down to the answer
+	 * level of that sender.
+	 */
+	levelSteps?: readonly FokosLevelStep[];
 	/**
 	 * "throw" (the default): behind the destroy fence, throw `partition_migrating`. "allow": answer
 	 * behind the fence. Only a `local` operation can allow it: it runs no remote work, so it cannot add a

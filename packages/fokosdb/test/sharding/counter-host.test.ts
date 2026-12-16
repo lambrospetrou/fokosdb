@@ -8,6 +8,7 @@ import { counterKey, makeCounterTable, stub } from "./counter-table.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { itemSpan } from "../../src/sharding/storage-position.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 describe.concurrent("Sharding runtime — counter host", () => {
 	it("splits the root on request volume and routes the next write through it", async () => {
@@ -90,6 +91,7 @@ describe.concurrent("Sharding runtime — counter host", () => {
 			(_instance, state) => new FokosShardingStore(state.storage).getSplitRepartition()!.id,
 		);
 		const readThrough = (await callFokosRpc(stub(table.root.doName), "executeLocal", {
+			protocol: FOKOS_PROTOCOL_LEVEL,
 			op: "ownsKeys",
 			repartitionId,
 			caller: child,
@@ -153,7 +155,10 @@ describe.concurrent("Sharding runtime — counter host", () => {
 		}
 
 		expect(nodes).toEqual([]);
-		expect(await callFokosRpc(stub(table.root.doName), "status", {})).toMatchObject({ initialized: false, role: null });
+		expect(await callFokosRpc(stub(table.root.doName), "status", { protocol: FOKOS_PROTOCOL_LEVEL })).toMatchObject({
+			initialized: false,
+			role: null,
+		});
 	});
 
 	it("walks only the owners of a split root with scope owners", async () => {
@@ -181,7 +186,7 @@ describe.concurrent("Sharding runtime — counter host", () => {
 		const table = makeCounterTable();
 		await table.increment("k");
 		// The destroy fence refuses every operation with `partition_migrating`.
-		await callFokosRpc(stub(table.root.doName), "prepareDestroy", {});
+		await callFokosRpc(stub(table.root.doName), "prepareDestroy", { protocol: FOKOS_PROTOCOL_LEVEL });
 		const seen: boolean[] = [];
 
 		const err = await table.client
@@ -287,7 +292,7 @@ describe.concurrent("Sharding runtime — the collect failure policy", () => {
 		await stub(table.root.doName)
 			.debugAbort()
 			.catch(() => {});
-		await callFokosRpc(stub(owner), "prepareDestroy", {});
+		await callFokosRpc(stub(owner), "prepareDestroy", { protocol: FOKOS_PROTOCOL_LEVEL });
 
 		const keys = ["k-0", "k-1", "k-2", "k-3", "k-4", "m-0", "m-1", "m-2"];
 		const result = await table.incrementMany(keys);

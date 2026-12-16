@@ -10,6 +10,7 @@ import { systemPlatform, type FokosPlatform } from "../src/shared/platform.js";
 import { FokosDBTransactionCoordinatorDO } from "../src/server/do-transaction-coordinator.js";
 import type { TransactionCoordinatorDOConfigOverrides } from "../src/server/host-config.js";
 import type { RecoverTransactionRequest, RecoverTransactionResult } from "../src/protocol/fokosdb/transactions.js";
+import type { FokosProtocolField } from "../src/protocol/sharding/level.js";
 
 /**
  * The answer of `recoverTransactionForParticipant` in place of its work. With `hold`, each call waits
@@ -38,7 +39,7 @@ export class ControlledTransactionCoordinatorDO extends FokosDBTransactionCoordi
 		return answer;
 	}
 
-	override async recoverTransactionForParticipant(req: RecoverTransactionRequest): Promise<RecoverTransactionResult> {
+	override async recoverTransactionForParticipant(req: RecoverTransactionRequest & FokosProtocolField): Promise<RecoverTransactionResult> {
 		this.#recoverCalls++;
 		const rule = this.#recoverRule;
 		if (!rule) {

@@ -3,6 +3,8 @@ import type { RoutingHashSeedResolver } from "../../sharding/hash-primitives.js"
 import { baseTableName, fokosDBRoutingHashSeedResolverOf } from "../../shared/partition-context.js";
 import type { FokosDBPolicy, FokosDBRouteContext } from "../../protocol/fokosdb/policy.js";
 import { FokosShardingRuntime } from "../../sharding/runtime.js";
+import { checkProtocolLevel } from "../../sharding/protocol-level.js";
+import type { FokosProtocolField } from "../../protocol/sharding/level.js";
 import { systemPlatform, type FokosPlatform } from "../../shared/platform.js";
 import { INIT_RETRY_ALARM_MS } from "../../sharding/scheduler.js";
 import type { FokosRuntimeConfigOverrides } from "../../sharding/runtime-config.js";
@@ -275,6 +277,7 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	}
 
 	applyLatestImages(ctx: FokosDBRouteContext, req: ApplyLatestImagesRequest): Promise<FokosEnvelope<ApplyLatestImagesResponse>> {
+		checkProtocolLevel(ctx);
 		this.#checkInit("applyLatestImages");
 		return this.fokos.dispatch("applyLatestImages", ctx, req);
 	}
@@ -288,7 +291,8 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 		return result;
 	}
 	/** The `targetId` of each GSI target of the stored target list, or null when this partition has no list. */
-	fokosGsiTargetIds(): string[] | null {
+	fokosGsiTargetIds(args: FokosProtocolField): string[] | null {
+		checkProtocolLevel(args);
 		this.#checkInit("fokosGsiTargetIds");
 		return this.#store.storedTargets()?.flatMap((target) => (target.kind === "gsi" ? [target.targetId] : [])) ?? null;
 	}

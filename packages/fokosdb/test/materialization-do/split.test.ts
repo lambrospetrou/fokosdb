@@ -14,6 +14,7 @@ import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fokosOf } from "../fokos-of.js";
 import { testResolver } from "../namespaces.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 /** The producer of the test exports. */
 const PRODUCER_ID = "dd".repeat(32);
@@ -105,13 +106,13 @@ describe("FokosDBMaterializationDO — splits", () => {
 		}
 
 		const children = async () => {
-			const { split } = await callFokosRpc(root.stub, "status", {});
+			const { split } = await callFokosRpc(root.stub, "status", { protocol: FOKOS_PROTOCOL_LEVEL });
 			return split.flatMap((entry) => (entry.target ? [stubOf(root, entry.target.ref)] : []));
 		};
 		await driveUntil(
 			async () => [root.stub, ...(await children())],
 			async () => {
-				const { split } = await callFokosRpc(root.stub, "status", {});
+				const { split } = await callFokosRpc(root.stub, "status", { protocol: FOKOS_PROTOCOL_LEVEL });
 				return split.length > 0 && split.every((entry) => DONE_STATES.includes(entry.repartition.state));
 			},
 		);
@@ -154,9 +155,10 @@ describe("FokosDBMaterializationDO — splits", () => {
 				ttlAt: null,
 			}) as const;
 		await apply(root, [item("hot", "s0"), item("hot", "s1"), item("hot", "s2"), item("cold", "s0")]);
-		await callFokosRpc(root.stub, "requestPromotion", { target: root.ref, hashKey: kb("hot") });
+		await callFokosRpc(root.stub, "requestPromotion", { protocol: FOKOS_PROTOCOL_LEVEL, target: root.ref, hashKey: kb("hot") });
 
-		const promotion = async () => (await callFokosRpc(root.stub, "promotions", { cursor: null })).entries[0];
+		const promotion = async () =>
+			(await callFokosRpc(root.stub, "promotions", { protocol: FOKOS_PROTOCOL_LEVEL, cursor: null })).entries[0];
 		const child = async () => {
 			const ref = (await promotion())?.target?.ref;
 			return ref ? [stubOf(root, ref)] : [];

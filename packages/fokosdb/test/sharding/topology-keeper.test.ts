@@ -31,6 +31,7 @@ import { promotedSectionRoutingHashes } from "../../src/sharding/topology-encode
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { hashKeyCompositeInterval } from "../../src/sharding/storage-position.js";
 import type { SkInterval } from "../../src/protocol/fokosdb/items.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 /** The range lookup of a sort-key interval of one hash key, with the bounds made half-open by `KeyCodec.after`. */
 function rangeIntervalLookup(view: RangeTopologyView, hashKey: KeyBytes, interval: SkInterval, cut: ReadonlySet<number>) {
@@ -655,7 +656,7 @@ describe("topology entrypoint", () => {
 				...opts,
 				admin: () => ({
 					getTopology: ok,
-					getRangeTopology: async (_sg, routingHash, ifNoneMatch) => {
+					getRangeTopology: async (_args, _sg, routingHash, ifNoneMatch) => {
 						seen = `${routingHash.toHex()} ${ifNoneMatch}`;
 						return { status: 304, etag: '"1.4"' };
 					},
@@ -712,7 +713,9 @@ describe("topology keeper — failed initialization", () => {
 		}).catch(() => {});
 
 		await runInDurableObject(env.TOPOLOGY_ADMIN_DO.getByName(name), async (instance: FokosDBAutoAdminDO, state) => {
-			await expect(instance.getTopology("sg_any")).rejects.toThrow(fokosErrorWith("partition_init_failed"));
+			await expect(instance.getTopology({ protocol: FOKOS_PROTOCOL_LEVEL }, "sg_any")).rejects.toThrow(
+				fokosErrorWith("partition_init_failed"),
+			);
 			await instance.alarm();
 			const alarmAt = await state.storage.getAlarm();
 			expect(alarmAt).toBeGreaterThan(Date.now() + INIT_RETRY_ALARM_MS - 60_000);

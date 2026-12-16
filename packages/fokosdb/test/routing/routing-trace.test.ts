@@ -22,6 +22,7 @@ import { kb } from "../partition-do/helpers.js";
 import { CONTROLLED_NS, makePartition, rangeOf, type TestPartition } from "../partition-do/partition-harness.js";
 import type { ControlledPartitionDO } from "../controlled-partition-do.js";
 import { controlledCoordinator } from "../transactions/tx-helpers.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 /** `FOKOS_ROUTING_TRACE=1` in the shell prints the trace (vitest.config.ts). */
 declare const __FOKOS_ROUTING_TRACE__: string;
@@ -51,7 +52,7 @@ function recordStubs(): { calls: string[]; stop: () => void } {
 /** The number of hash partitions that the admin of the shard group knows. */
 async function servedBitCount(shardGroup: string): Promise<number> {
 	const admin = env.FOKOS_ADMIN_DO.getByName(topologyAdminName(shardGroup, namespaceFingerprint(env.CONTROLLED_PARTITION_DO, undefined)));
-	const read = (await admin.getTopology(shardGroup)) as FokosTopologyRead;
+	const read = (await admin.getTopology({ protocol: FOKOS_PROTOCOL_LEVEL }, shardGroup)) as FokosTopologyRead;
 	return "body" in read ? parseHashBody((read as { body: Uint8Array }).body).bitCount : 0;
 }
 

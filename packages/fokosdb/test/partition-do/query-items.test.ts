@@ -28,6 +28,7 @@ import {
 import { partitionRoutingHashOf } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fullItem, fullItems } from "../full-items.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 // The tests in this file operate one after the other. Some tests hold a migration open on a
 // partition of `ControlledPartitionDO`. The hold is a field of that one instance, thus a test that
@@ -667,6 +668,7 @@ describe("FokosDBPartitionDO — range split", () => {
 					const result = opened(
 						await Promise.resolve(
 							callFokosRpc(root.stub, "executeLocal", {
+								protocol: FOKOS_PROTOCOL_LEVEL,
 								op: "apiQueryItems",
 								repartitionId: await root.splitRepartitionId(),
 								caller: { partitionId: caller.ctx.partitionId, doName: caller.doName },
