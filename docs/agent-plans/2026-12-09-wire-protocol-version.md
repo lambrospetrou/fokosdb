@@ -388,7 +388,7 @@ In a supported deploy the refusal does not occur. It occurs only when a deploy o
 | Sender | Behavior |
 | --- | --- |
 | `FokosDB` client | It retries `protocol_version_unsupported` like `partition_migrating`: with backoff, until `partitionMigratingRetryDeadlineMs` (default 15,000 ms). After the deadline it gives the error to the user. A multi-partition write to a coordinator follows the same rule, because the coordinator refused before it stored the transaction. |
-| Coordinator, `PREPARING` | The refusal is a transient prepare error. `isFatalPrepare` already returns true only for `FokosValidationError` and `FokosUnprocessableError`, so it returns false for the refusal, and also for a refusal that a router wraps in `partition_fanout_failed`. A test must keep this. The transaction stays `PREPARING`, and the `tx_recovery` job drives it again. After the hold deadline the coordinator cancels it. |
+| Coordinator, `PREPARING` | The refusal is a transient prepare error. `isFatalPrepare` already returns true only for `FokosValidationError` and `FokosUnprocessableError`, so it returns false for the refusal, and also for a refusal that a router wraps in `partition_fanout_failed`. A test must keep this. The first drive retries the prepare `prepareMaxAttempts` times, and then the coordinator cancels the transaction. The caller gets `transaction_cancelled`, and the failed participant has the code `protocol_version_unsupported`. The refusal comes only from a deploy of more than one level, which does not clear inside the hold deadline, so a wait in `PREPARING` only holds the locks of the other participants longer. A `tx_recovery` drive of a transaction that is already `PREPARING` keeps it `PREPARING` until the hold deadline, as for each other error that is not fatal. |
 | Coordinator, `COMMITTING` and `CANCELLING` | The coordinator retries the commit or the cancel until every participant accepts it. The coordinator never goes from `COMMITTING` to `CANCELLING`. |
 | Repartition jobs (`init`, `startImport`, `migrationPull`, `migrationAck`) | The job retries, as it does for other errors that the caller can retry. |
 | Admin outbox, materialization export | The job keeps the row and retries it later, as it does for other errors that the caller can retry. |
@@ -481,8 +481,8 @@ A stored message of section 4.2.8 follows the stored-format rule, not this RFC.
   for a time.
   - The client retries, and the call succeeds when the refusal stops. A second test checks that the client gives the
     error after the deadline.
-  - A participant refuses the prepare: the transaction stays `PREPARING`, and then it cancels after the hold
-    deadline. A participant refuses the commit: the coordinator retries, and the transaction commits when the
+  - A participant refuses the prepare: the coordinator retries the prepare, and then it cancels the transaction. The
+    caller gets `transaction_cancelled` with the code of the refusal. A participant refuses the commit: the coordinator retries, and the transaction commits when the
     participant accepts.
 - **Stability of the error.** A test fixes the category, the code, and the attribute names of
   `protocol_version_unsupported`, so that a change fails the test.
@@ -592,8 +592,8 @@ gives the new format to code that cannot read it.
 Yes, when the releases keep the level. A deploy must not go up more than one level.
 
 **What happens to a transaction that runs during a deploy of more than one level?**
-When a participant refuses the prepare, the transaction waits in `PREPARING` and then cancels after the hold
-deadline. When a participant refuses the commit, the coordinator retries until it accepts. Section 4.2.9 has the
+When a participant refuses the prepare, the coordinator retries the prepare and then cancels the transaction. The
+caller gets `transaction_cancelled`, and nothing applied. When a participant refuses the commit, the coordinator retries until it accepts. Section 4.2.9 has the
 detail.
 
 **How does a later release support a `FokosDB` client in a separate Worker script that is many levels older?**
