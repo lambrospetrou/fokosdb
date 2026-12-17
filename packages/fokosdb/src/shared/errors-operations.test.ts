@@ -254,6 +254,7 @@ describe("FOKOS_DB_CODES", () => {
 			SHARDING_VALIDATION_CODES.key_encode_empty,
 			SHARDING_VALIDATION_CODES.partition_context_options_invalid,
 			SHARDING_UNAVAILABLE_CODES.partition_migrating,
+			SHARDING_UNAVAILABLE_CODES.protocol_version_unsupported,
 		]);
 	});
 });

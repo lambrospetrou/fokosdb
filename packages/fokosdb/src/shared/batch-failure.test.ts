@@ -82,6 +82,16 @@ describe("classifyBatchFailure", () => {
 		expect(classifyBatchFailure(routed(internal()), { write: false, local: false }).outcome).toBe("unprocessed");
 	});
 
+	it("gives unprocessed to protocol_version_unsupported of a write, with or without routing, because it applied nothing", () => {
+		const refused = () => new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.protocol_version_unsupported, { message: "x" });
+		for (const error of [refused(), routed(refused())]) {
+			expect(classifyBatchFailure(error, { write: true, local: false })).toMatchObject({
+				outcome: "unprocessed",
+				code: "protocol_version_unsupported",
+			});
+		}
+	});
+
 	it("gives unprocessed to a routed routing defect of a write, because partition code raises it before any handler runs", () => {
 		const misrouted = () => new FokosInternalError(SHARDING_ROUTING_CODES.partition_misrouted, { message: "x" });
 		expect(classifyBatchFailure(routed(misrouted()), { write: true, local: false })).toMatchObject({

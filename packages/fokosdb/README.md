@@ -521,7 +521,8 @@ Rules:
   check, the GSIs, the size checks, and the TTL, and a split does not move a table of your own.
 - A call has no limit on its reads and writes. All its writes are one storage transaction, and a large
   transaction makes the other requests of the partition wait. Keep each call small.
-- The client does not send a custom operation again after an error other than `partition_migrating`.
+- The client does not send a custom operation again after an error other than `partition_migrating` or
+  `protocol_version_unsupported`. The partition answers both before the handler runs.
   A handler that must be safe to repeat stores its own idempotency key in an item.
 - The partition answers `custom_operation_unknown` for a name that its class does not have, for
   example during a deploy. Add a version field to a request when you change its shape.

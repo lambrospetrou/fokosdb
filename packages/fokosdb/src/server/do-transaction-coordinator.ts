@@ -1728,6 +1728,18 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 			return this.loadFinalResponse(routingHash, transactionId, idempotencyToken, seen);
 		}
 
+		// A participant that refused the protocol level of this coordinator applied nothing, and the refusal
+		// stops when the deploy is complete. When each failure is such a refusal, the transaction stays
+		// PREPARING: the `tx_recovery` job drives it again, and cancels it after the hold deadline.
+		const onlyRefused = prepareResults.every((r) =>
+			r.status === "fulfilled"
+				? r.value.result.outcome === "accepted"
+				: FokosError.isCode(r.reason, SHARDING_UNAVAILABLE_CODES.protocol_version_unsupported),
+		);
+		if (onlyRefused) {
+			return this.loadFinalResponse(routingHash, transactionId, idempotencyToken, seen);
+		}
+
 		this.cancelTransactionInStore(routingHash, transactionId, idempotencyToken);
 		await this.runCancel(routingHash, transactionId, idempotencyToken, requestBudgetMs, seen);
 		return this.loadFinalResponse(routingHash, transactionId, idempotencyToken, seen);
