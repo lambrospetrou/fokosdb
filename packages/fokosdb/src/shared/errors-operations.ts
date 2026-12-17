@@ -184,6 +184,7 @@ export const FOKOS_DB_CODES = {
 	key_encode_empty: SHARDING_VALIDATION_CODES.key_encode_empty,
 	partition_context_options_invalid: SHARDING_VALIDATION_CODES.partition_context_options_invalid,
 	partition_migrating: SHARDING_UNAVAILABLE_CODES.partition_migrating,
+	protocol_version_unsupported: SHARDING_UNAVAILABLE_CODES.protocol_version_unsupported,
 } as const;
 
 /**

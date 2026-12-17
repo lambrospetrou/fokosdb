@@ -424,8 +424,9 @@ export type FokosDBOptions = FokosTableOptions & {
 
 	/**
 	 * How long a call is sent again while its partition or coordinator answers `partition_migrating`,
-	 * because it splits. The partition or the coordinator refuses the call before it runs, so a call again
-	 * is safe for a read and for a write. It must stay longer than the `fallbackAlarmMs` of the runtime of
+	 * because it splits, or `protocol_version_unsupported`, because it does not read the protocol level of
+	 * the call, for example during a deploy that skips a level. The partition or the coordinator refuses
+	 * the call before it runs, so a call again is safe for a read and for a write. It must stay longer than the `fallbackAlarmMs` of the runtime of
 	 * the partitions and the coordinators (default 5,000 ms), so that an import that a crash stopped can
 	 * finish inside it. The client cannot read that setting. Default: 15,000 ms.
 	 */
@@ -547,8 +548,9 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	 * The retry policy of one call. Make a new policy for each call, because it holds the deadline and
 	 * the fault count of that call.
 	 *
-	 * A partition and a coordinator refuse a call with `partition_migrating` before a handler runs, so
-	 * the call applied nothing. The policy sends it again until `partitionMigratingRetryDeadlineMs`.
+	 * A partition and a coordinator refuse a call with `partition_migrating` or
+	 * `protocol_version_unsupported` before a handler runs, so the call applied nothing. The policy sends
+	 * it again until `partitionMigratingRetryDeadlineMs`.
 	 *
 	 * With `transientFaults`, the policy also sends the call again after a transient fault of the
 	 * runtime, up to `retry.maxAttempts` faults. A fault can come after the call applied, so only a read,
@@ -560,7 +562,8 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		let faults = 0;
 		return {
 			shouldRetry: (err) =>
-				FokosError.isCode(err, SHARDING_UNAVAILABLE_CODES.partition_migrating)
+				FokosError.isCode(err, SHARDING_UNAVAILABLE_CODES.partition_migrating) ||
+				FokosError.isCode(err, SHARDING_UNAVAILABLE_CODES.protocol_version_unsupported)
 					? this.#platform.now() < deadline
 					: transientFaults && isRuntimeRetryableError(err) && ++faults < maxAttempts,
 			baseDelayMs,
@@ -752,8 +755,9 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	 * const { value } = await db.callPartition({ operation: "incrementCounter", hashKey: "user#1", request: { by: 1 } });
 	 * ```
 	 *
-	 * The client sends the call again only after `partition_migrating`, which the partition answers
-	 * before the handler runs. A custom operation can write, so no other error sends it again.
+	 * The client sends the call again only after `partition_migrating` or `protocol_version_unsupported`,
+	 * which the partition answers before the handler runs. A custom operation can write, so no other error
+	 * sends it again.
 	 */
 	async callPartition<K extends keyof Ops & string>(opts: CallPartitionOptions<Ops, K>): Promise<CallPartitionResult<Ops[K]["res"]>> {
 		return (await withFokosErrors(async () => await this.#callPartition(opts))) as CallPartitionResult<Ops[K]["res"]>;
