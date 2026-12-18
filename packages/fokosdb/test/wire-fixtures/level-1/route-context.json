@@ -1,0 +1,14 @@
+{
+	"protocol": 1,
+	"partitionId": "00000000",
+	"doName": "fokos.p.wire-fixture~h.0",
+	"topology": { "shardGroup": "fokos.p.wire-fixture", "rootTreesN": 1, "hashSplitN": 2 },
+	"rangeConfig": { "rangeSplitN": 2, "rangeAncestors": { "fromRoot": 0, "fromLeaf": 3 } },
+	"policy": {
+		"nsFp": "<string>",
+		"nsTxFp": "<string>",
+		"hashSplitConditions": { "maxSizeMb": 100 },
+		"rangeSplitConditions": { "maxSizeMb": 500 }
+	},
+	"policyVersion": 0
+}

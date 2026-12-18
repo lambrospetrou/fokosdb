@@ -15,6 +15,8 @@ import { FokosDBPartitionDO } from "../src/server/do-partition.js";
 import { testCustomOperations } from "./custom-ops.js";
 import { FokosUnavailableError } from "../src/shared/errors.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../src/sharding/errors.js";
+import { checkProtocolLevel } from "../src/sharding/protocol-level.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../src/protocol/sharding/level.js";
 import type { FokosDBRouteContext } from "../src/protocol/fokosdb/policy.js";
 import type { FokosRuntimeConfigOverrides } from "../src/sharding/runtime-config.js";
 import type { PartitionDOConfigOverrides } from "../src/server/host-config.js";
@@ -24,6 +26,16 @@ import type {
 	FokosShardingAction,
 	FokosShardingActions,
 } from "../src/protocol/sharding/control.js";
+
+/** The refusal of a receiver whose window does not hold the level of this release. */
+function levelRefusal(): unknown {
+	try {
+		checkProtocolLevel({ protocol: FOKOS_PROTOCOL_LEVEL + 2 });
+	} catch (error) {
+		return error;
+	}
+	throw new Error("the level was not refused");
+}
 
 export type MigrationStream = "overrides" | "items" | "pending_tx";
 
@@ -89,11 +101,14 @@ type TxResponse<Op extends TxOp> = Awaited<ReturnType<FokosDBPartitionDO[Op]>>;
  * its work, as when the partition applies a request and its answer is lost. `fault` gives the error
  * its own properties, as the runtime marks a fault, for example `{ retryable: true }`. `migrating`
  * refuses the call with `partition_migrating` before the work, as a partition does during an import.
+ * `refuseLevel` refuses the call with `protocol_version_unsupported` before the work, as a partition of
+ * a release that does not read the level of the sender does.
  */
 export type TxResponseRule<Op extends TxOp> = (
 	| { error: string; afterWork?: boolean; fault?: Record<string, unknown> }
 	| { value: TxResponse<Op> }
 	| { migrating: true }
+	| { refuseLevel: true }
 ) & { times?: number };
 
 export class ControlledPartitionDO extends FokosDBPartitionDO {
@@ -124,6 +139,8 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		apiScanItems: [],
 		gsiWriteEntries: [],
 	};
+	/** The `protocol` of the route context of each call of `#txCalls`, at the same index, or null when it is not a number. */
+	#txLevels: Partial<Record<TxOp, Array<number | null>>> = {};
 	#txRules: { [Op in TxOp]?: TxResponseRule<Op> } = {};
 	#readGate: (Gate & { parked: boolean }) | null = null;
 	#prepareGate: (Gate & { parked: boolean }) | null = null;
@@ -135,8 +152,10 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 	 * Logs the call, and applies the rule of `op` when one exists. Else it returns the promise of
 	 * `FokosDBPartitionDO` itself, so a call with no rule has the same timing as on `FokosDBPartitionDO`.
 	 */
-	#tx<Op extends TxOp>(op: Op, req: TxRequest<Op>, work: () => Promise<TxResponse<Op>>): Promise<TxResponse<Op>> {
+	#tx<Op extends TxOp>(op: Op, ctx: FokosDBRouteContext, req: TxRequest<Op>, work: () => Promise<TxResponse<Op>>): Promise<TxResponse<Op>> {
 		(this.#txCalls[op] as TxRequest<Op>[]).push(req);
+		const level: unknown = (ctx as { protocol?: unknown } | null)?.protocol;
+		(this.#txLevels[op as TxOp] ??= []).push(typeof level === "number" ? level : null);
 		const rule = this.#txRules[op] as TxResponseRule<Op> | undefined;
 		if (!rule) {
 			return work();
@@ -155,15 +174,18 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 				}),
 			);
 		}
+		if ("refuseLevel" in rule) {
+			return Promise.reject(levelRefusal());
+		}
 		return (rule.afterWork ? work() : Promise.resolve()).then(() => Promise.reject(Object.assign(new Error(rule.error), rule.fault)));
 	}
 
 	override txReadSnapshot(ctx: FokosDBRouteContext, req: TxRequest<"txReadSnapshot">) {
-		return this.#tx("txReadSnapshot", req, () => super.txReadSnapshot(ctx, req));
+		return this.#tx("txReadSnapshot", ctx, req, () => super.txReadSnapshot(ctx, req));
 	}
 
 	override txReadForTransaction(ctx: FokosDBRouteContext, req: TxRequest<"txReadForTransaction">) {
-		return this.#tx("txReadForTransaction", req, async () => {
+		return this.#tx("txReadForTransaction", ctx, req, async () => {
 			const response = await super.txReadForTransaction(ctx, req);
 			const readGate = this.#readGate;
 			if (readGate && !readGate.parked) {
@@ -175,11 +197,11 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 	}
 
 	override txExecuteSingleShot(ctx: FokosDBRouteContext, req: TxRequest<"txExecuteSingleShot">) {
-		return this.#tx("txExecuteSingleShot", req, () => super.txExecuteSingleShot(ctx, req));
+		return this.#tx("txExecuteSingleShot", ctx, req, () => super.txExecuteSingleShot(ctx, req));
 	}
 
 	override txPrepare(ctx: FokosDBRouteContext, req: TxRequest<"txPrepare">) {
-		return this.#tx("txPrepare", req, async () => {
+		return this.#tx("txPrepare", ctx, req, async () => {
 			const response = await super.txPrepare(ctx, req);
 			const prepareGate = this.#prepareGate;
 			if (prepareGate && !prepareGate.parked) {
@@ -191,47 +213,47 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 	}
 
 	override txCommit(ctx: FokosDBRouteContext, req: TxRequest<"txCommit">) {
-		return this.#tx("txCommit", req, () => super.txCommit(ctx, req));
+		return this.#tx("txCommit", ctx, req, () => super.txCommit(ctx, req));
 	}
 
 	override txCancel(ctx: FokosDBRouteContext, req: TxRequest<"txCancel">) {
-		return this.#tx("txCancel", req, () => super.txCancel(ctx, req));
+		return this.#tx("txCancel", ctx, req, () => super.txCancel(ctx, req));
 	}
 
 	override apiBatchGetItems(ctx: FokosDBRouteContext, req: TxRequest<"apiBatchGetItems">) {
-		return this.#tx("apiBatchGetItems", req, () => super.apiBatchGetItems(ctx, req));
+		return this.#tx("apiBatchGetItems", ctx, req, () => super.apiBatchGetItems(ctx, req));
 	}
 
 	override apiBatchWriteItems(ctx: FokosDBRouteContext, req: TxRequest<"apiBatchWriteItems">) {
-		return this.#tx("apiBatchWriteItems", req, () => super.apiBatchWriteItems(ctx, req));
+		return this.#tx("apiBatchWriteItems", ctx, req, () => super.apiBatchWriteItems(ctx, req));
 	}
 
 	override apiPutItem(ctx: FokosDBRouteContext, req: TxRequest<"apiPutItem">) {
-		return this.#tx("apiPutItem", req, () => super.apiPutItem(ctx, req));
+		return this.#tx("apiPutItem", ctx, req, () => super.apiPutItem(ctx, req));
 	}
 
 	override apiDeleteItem(ctx: FokosDBRouteContext, req: TxRequest<"apiDeleteItem">) {
-		return this.#tx("apiDeleteItem", req, () => super.apiDeleteItem(ctx, req));
+		return this.#tx("apiDeleteItem", ctx, req, () => super.apiDeleteItem(ctx, req));
 	}
 
 	override apiUpdateItem(ctx: FokosDBRouteContext, req: TxRequest<"apiUpdateItem">) {
-		return this.#tx("apiUpdateItem", req, () => super.apiUpdateItem(ctx, req));
+		return this.#tx("apiUpdateItem", ctx, req, () => super.apiUpdateItem(ctx, req));
 	}
 
 	override apiGetItem(ctx: FokosDBRouteContext, req: TxRequest<"apiGetItem">) {
-		return this.#tx("apiGetItem", req, () => super.apiGetItem(ctx, req));
+		return this.#tx("apiGetItem", ctx, req, () => super.apiGetItem(ctx, req));
 	}
 
 	override apiQueryItems(ctx: FokosDBRouteContext, req: TxRequest<"apiQueryItems">) {
-		return this.#tx("apiQueryItems", req, () => super.apiQueryItems(ctx, req));
+		return this.#tx("apiQueryItems", ctx, req, () => super.apiQueryItems(ctx, req));
 	}
 
 	override apiScanItems(ctx: FokosDBRouteContext, req: TxRequest<"apiScanItems">) {
-		return this.#tx("apiScanItems", req, () => super.apiScanItems(ctx, req));
+		return this.#tx("apiScanItems", ctx, req, () => super.apiScanItems(ctx, req));
 	}
 
 	override gsiWriteEntries(ctx: FokosDBRouteContext, req: TxRequest<"gsiWriteEntries">) {
-		return this.#tx("gsiWriteEntries", req, () => super.gsiWriteEntries(ctx, req));
+		return this.#tx("gsiWriteEntries", ctx, req, () => super.gsiWriteEntries(ctx, req));
 	}
 
 	// The constructor of FokosDBPartitionDO reads both methods below, before the fields of this class exist.
@@ -336,6 +358,11 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 	/** The requests of `op` that this partition received, in order of arrival. */
 	async testTxCalls<Op extends TxOp>(op: Op): Promise<TxRequest<Op>[]> {
 		return this.#txCalls[op];
+	}
+
+	/** The `protocol` of the route context of each request of `op`, in order of arrival, or null when it is not a number. */
+	async testTxLevels(op: TxOp): Promise<Array<number | null>> {
+		return this.#txLevels[op] ?? [];
 	}
 
 	/** Makes `op` answer or fail as `rule` says, until `testClearTxResponse` or until `rule.times` calls. */

@@ -1,0 +1,30 @@
+{
+	"request": {
+		"hashKey": { "$bytes": "616c696365" },
+		"sortKey": { "$bytes": "7331" },
+		"data": "{\"v\":1}",
+		"kind": "json"
+	},
+	"answer": {
+		"value": {
+			"outcome": "ok",
+			"version": 1,
+			"partitions": [
+				{ "actorId": "<string>", "hashDepth": 0, "rowsRead": "<number>", "rowsWritten": "<number>", "databaseSize": "<number>" }
+			]
+		},
+		"routing": {
+			"servedBy": [
+				{
+					"ref": { "partitionId": "00000000", "doName": "fokos.p.wire-fixture~h.0" },
+					"actorId": "<string>",
+					"hashDepth": 0,
+					"rangeDepth": 0,
+					"role": "executed"
+				}
+			],
+			"forwardCount": 0,
+			"servedByTruncated": false
+		}
+	}
+}

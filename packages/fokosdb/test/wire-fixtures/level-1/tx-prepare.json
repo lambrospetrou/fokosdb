@@ -1,0 +1,33 @@
+{
+	"request": {
+		"transactionId": "<string>",
+		"coordinator": { "v": 1, "doName": "<string>", "idempotencyToken": "wire-fixture-token" },
+		"transactionTimestamp": "<number>",
+		"items": [
+			{
+				"hashKey": { "$bytes": "626f62" },
+				"sortKey": { "$bytes": "7331" },
+				"operation": "put",
+				"data": "{\"v\":2}",
+				"kind": "json",
+				"opIndex": 0
+			}
+		]
+	},
+	"answer": {
+		"value": { "outcome": "accepted", "partitions": [{ "actorId": "<string>", "hashDepth": 0 }] },
+		"routing": {
+			"servedBy": [
+				{
+					"ref": { "partitionId": "00000000", "doName": "fokos.p.wire-fixture~h.0" },
+					"actorId": "<string>",
+					"hashDepth": 0,
+					"rangeDepth": 0,
+					"role": "executed"
+				}
+			],
+			"forwardCount": 0,
+			"servedByTruncated": false
+		}
+	}
+}

@@ -1,0 +1,10 @@
+{
+	"name": "FokosUnavailableError",
+	"message": "fokos/protocol_version_unsupported: the protocol level of the request is not supported, please retry later",
+	"code": "protocol_version_unsupported",
+	"error_id": "<string>",
+	"origin": "service",
+	"httpStatusHint": 503,
+	"retryable": true,
+	"attributes": { "senderLevel": 99, "receiverLevel": 1, "min": 0, "max": 2 }
+}
