@@ -153,6 +153,39 @@ const db = new FokosDB({
 > Worker version with a lower `policyVersion`, the partitions that received the higher version keep
 > its options.
 
+### Deploy a new release: the protocol level
+
+Each RPC between the parts of FokosDB carries the protocol level of the release that sends it. The
+version of the package sets the level. You do not set it. A release reads the messages of one level
+below its own level, of its own level, and of one level above its own level. It refuses a message of
+a different level, before the message has an effect, with `protocol_version_unsupported`. This error
+is a `FokosUnavailableError` with `retryable: true`.
+
+| Release | Level |
+| ------- | ----- |
+| 1.0     | 1     |
+
+The release notes give the level of each release. The rules of a deploy and a rollback:
+
+- A deploy must go up one level at most.
+- A rollback must go down one level at most.
+- You can skip a release that keeps the level.
+- When the FokosDB Durable Objects and the Worker that calls them are in different Worker scripts,
+  the rules apply to each pair of scripts that call each other.
+
+If you do not obey these rules:
+
+- Each RPC between two releases with a level difference of more than one gets
+  `protocol_version_unsupported`. The `FokosDB` client retries until `partitionMigratingRetryDeadlineMs`,
+  and then it gives the error. A write transaction that a participant refuses before its commit is
+  cancelled, and the caller gets `transaction_cancelled`. The data stays correct.
+- After a rollback of more than one level, a Durable Object that holds data in the stored format of a
+  newer release can also stop with `stored_record_schema_unknown`, until you deploy a newer release
+  again. The data stays correct.
+- A transaction that started its commit or its cancel stays incomplete. The coordinator retries the
+  commit or the cancel with no deadline, and the keys of the transaction refuse writes. When you deploy
+  releases that read the levels of each other, the transaction completes.
+
 ### Jurisdictions and identity hazard
 
 A table can specify `jurisdiction: "eu" | "fedramp" | "us"` in the `table` option of `FokosDB`.
