@@ -1,6 +1,6 @@
 # RFC — A wire protocol level for safe gradual deploys and rollbacks
 
-**State:** Draft
+**State:** Implemented
 **Date:** 2026-12-09
 **Author:** Lambros
 
