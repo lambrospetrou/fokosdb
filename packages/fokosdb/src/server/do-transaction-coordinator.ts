@@ -693,11 +693,19 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	 *
 	 * The list holds the rows of this coordinator as stored, so a coordinator that split can show copies
 	 * of transactions that a child now owns. The sections of one page are one snapshot: each read after
-	 * the alarm read is synchronous.
+	 * the alarm read is synchronous. `selfCheck` and a lookup by `transactionId` alone read whole tables
+	 * in one synchronous call, so the coordinator serves no other request until it ends.
 	 */
 	async fokosInspect(req: FokosInspectRequest): Promise<FokosInspectResponse> {
 		checkProtocolLevel(req);
-		const parsed = parseInspectRequest(req, COORDINATOR_INSPECT_SECTIONS);
+		const parsed = parseInspectRequest(req, COORDINATOR_INSPECT_SECTIONS, ["transactionId", "idempotencyToken"]);
+		if (parsed.idempotencyToken !== undefined) {
+			try {
+				tokenKey(parsed.idempotencyToken);
+			} catch (e) {
+				throw inspectInvalid("`idempotencyToken` is not a valid token", { reason: String(e) });
+			}
+		}
 		this.fokos.checkInspect();
 		const alarmAt = parsed.what.has("jobs") ? await this.ctx.storage.getAlarm() : null;
 
@@ -790,13 +798,7 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 		}
 		if (idempotencyToken !== undefined) {
 			conds.push("routing_hash = ? AND idempotency_token = ?");
-			let routingHash: RoutingHash;
-			try {
-				routingHash = this.routingHashOfToken(idempotencyToken);
-			} catch (e) {
-				throw inspectInvalid("`idempotencyToken` is not a valid token", { reason: String(e) });
-			}
-			params.push(routingHash, idempotencyToken);
+			params.push(this.routingHashOfToken(idempotencyToken), idempotencyToken);
 		}
 		if (transactionId !== undefined) {
 			conds.push("transaction_id = ?");

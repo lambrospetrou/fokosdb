@@ -131,8 +131,10 @@ export class FokosScheduler {
 	}
 
 	/**
-	 * Each registered job, with the deadline that a pass would read now. Unlike a pass, it writes
-	 * nothing: a `canRun` or a `deadline` that throws goes into `error`, and the job is not marked.
+	 * Each registered job, with its deadline now: the earlier of its scheduled run and its own
+	 * `deadline()`, by the rule of a pass. Unlike a pass, it also reads the deadline of a job that cannot
+	 * run, and it writes nothing: a `canRun` or a `deadline` that throws goes into `error`, and the job
+	 * is not marked.
 	 */
 	view(): FokosJobView[] {
 		const lifecycle = this.#deps.lifecycle();

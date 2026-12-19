@@ -22,6 +22,9 @@ export const INSPECT_PAGE_BYTES = 8 * 1024 * 1024;
 /** The most violations that `selfCheck` returns. A last line then gives the number of the others. */
 export const INSPECT_MAX_VIOLATIONS = 1_000;
 
+/** The filters of a request. Each class accepts the filters of its own lists. */
+export type InspectFilter = "hashKey" | "transactionId" | "idempotencyToken";
+
 /** The last lock of a page, in the order of `pending_transactions`. */
 export type InspectLockPosition = StorageCursor & { transactionId: string };
 
@@ -60,8 +63,12 @@ export function capViolations(violations: string[]): string[] {
 	return [...violations.slice(0, INSPECT_MAX_VIOLATIONS), `selfCheck: ${more} more violations are not shown`];
 }
 
-/** Checks a request against the sections of the class that receives it. */
-export function parseInspectRequest(req: FokosInspectRequest, sections: readonly FokosInspectSection[]): ParsedInspectRequest {
+/** Checks a request against the sections and the filters of the class that receives it. */
+export function parseInspectRequest(
+	req: FokosInspectRequest,
+	sections: readonly FokosInspectSection[],
+	filters: readonly InspectFilter[],
+): ParsedInspectRequest {
 	const what = req?.what;
 	if (!Array.isArray(what) || what.length === 0) {
 		throw invalid("`what` must name at least one section");
@@ -81,6 +88,11 @@ export function parseInspectRequest(req: FokosInspectRequest, sections: readonly
 	for (const field of ["transactionId", "idempotencyToken", "cursor"] as const) {
 		if (req[field] !== undefined && typeof req[field] !== "string") {
 			throw invalid(`\`${field}\` must be a string`);
+		}
+	}
+	for (const filter of ["hashKey", "transactionId", "idempotencyToken"] as const) {
+		if (req[filter] !== undefined && !filters.includes(filter)) {
+			throw invalid("this object has no such filter", { filter, filters });
 		}
 	}
 	return {

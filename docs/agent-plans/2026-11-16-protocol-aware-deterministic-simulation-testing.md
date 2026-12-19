@@ -406,8 +406,10 @@ fokosInspect(req: {
 - A page of items stops after the item that reaches 8 MiB of item bytes, and a page of transactions stops after the
   transaction that reaches about 8 MiB of participant names. Each page then stays below the RPC limit of 32 MiB.
 - `selfCheck` returns at most 1,000 violations. A last line then gives the number of the others.
-- A lookup by `transactionId` on a coordinator reads each row of `tc_state`. A lookup by `idempotencyToken` is one
-  seek. `selfCheck` reads each row of the checked tables, so on a large object it is a slow call.
+- A filter that the object does not have (`hashKey` on a coordinator, `idempotencyToken` on a partition) is refused.
+- A lookup by `idempotencyToken` is one seek. A lookup by `transactionId` alone on a coordinator reads each row of
+  `tc_state`, and `selfCheck` reads each row of the checked tables. Each is one synchronous call, and the object serves
+  no other request until it ends. These reads stream the rows and do not keep them in memory.
 
 #### 4.2.6 Public guarantees
 
