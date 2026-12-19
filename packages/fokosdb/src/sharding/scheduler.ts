@@ -8,6 +8,7 @@
  * it knows, and runs at most one pass at a time: a request or an alarm that arrives during a pass waits
  * for it and then gets one more pass.
  */
+import type { FokosJobView } from "../protocol/sharding/control.js";
 import type { FokosPlatform, FokosTimer } from "../shared/platform.js";
 import type { FokosJob, FokosLifecycle } from "./runtime-types.js";
 import type { FokosJobsRecord, FokosShardingStore } from "./sharding-store.js";
@@ -126,6 +127,37 @@ export class FokosScheduler {
 			record[name] = { nextRunAt: runAt };
 			this.#deps.store.putJobs(record);
 			return true;
+		});
+	}
+
+	/**
+	 * Each registered job, with the deadline that a pass would read now. Unlike a pass, it writes
+	 * nothing: a `canRun` or a `deadline` that throws goes into `error`, and the job is not marked.
+	 */
+	view(): FokosJobView[] {
+		const lifecycle = this.#deps.lifecycle();
+		const record = this.#deps.store.getJobs();
+		return this.#deps.jobs().map((job) => {
+			const entry = record[job.name];
+			const failed = entry?.failed === true;
+			let canRun = false;
+			let own: number | null = null;
+			let error: string | undefined;
+			try {
+				canRun = job.canRun(lifecycle);
+			} catch (e) {
+				error = String(e);
+			}
+			// The same rule as `#deadlines`: while the `failed` flag stands, only the scheduled run counts.
+			if (!failed) {
+				try {
+					own = job.deadline?.() ?? null;
+				} catch (e) {
+					error ??= String(e);
+				}
+			}
+			const at = Math.min(entry?.nextRunAt ?? Infinity, own ?? Infinity);
+			return { name: job.name, dueAt: Number.isFinite(at) ? at : null, canRun, failed, ...(error === undefined ? {} : { error }) };
 		});
 	}
 

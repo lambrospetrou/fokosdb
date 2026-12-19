@@ -96,6 +96,21 @@ import { parseJSONTrusted } from "../shared/tsutils.js";
 import { WORKERS_RPC_MAX_BYTES } from "../sharding/rpc-limits.js";
 import type { CoordinatorMethods, CoordinatorOps } from "../protocol/fokosdb/operations.js";
 import { FOKOS_PROTOCOL_LEVEL, type FokosProtocolField } from "../protocol/sharding/level.js";
+import type {
+	FokosInspectRequest,
+	FokosInspectResponse,
+	FokosInspectSection,
+	FokosInspectTransaction,
+} from "../protocol/fokosdb/inspect.js";
+import {
+	capViolations,
+	encodeInspectCursor,
+	INSPECT_PAGE_BYTES,
+	inspectInvalid,
+	parseInspectRequest,
+	type InspectCursor,
+	type InspectTransactionPosition,
+} from "../shared/inspect.js";
 
 const encoder = new TextEncoder();
 
@@ -376,6 +391,9 @@ function keyFromBlob(value: ArrayBuffer): KeyBytes {
 function routingHashFromBlob(value: ArrayBuffer): RoutingHash {
 	return asRoutingHash(new Uint8Array(value));
 }
+
+/** The sections of `fokosInspect` that a coordinator answers. */
+const COORDINATOR_INSPECT_SECTIONS: readonly FokosInspectSection[] = ["transactions", "repartition", "jobs", "selfCheck"];
 
 /** The host job that drives the non-terminal transactions that no request drives. */
 const JOB_TX_RECOVERY = "tx_recovery";
@@ -667,6 +685,49 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 		return this.fokos.fokosRpc(action, req);
 	}
 
+	/**
+	 * The read-only view of the protocol state of this coordinator: its transactions, its repartition
+	 * status, its jobs and alarm, and the broken rules of its ledger. It is not a `dispatch` call, because
+	 * it takes no route context and creates no identity. A coordinator with no identity has no
+	 * transactions.
+	 *
+	 * The list holds the rows of this coordinator as stored, so a coordinator that split can show copies
+	 * of transactions that a child now owns. The sections of one page are one snapshot: each read after
+	 * the alarm read is synchronous.
+	 */
+	async fokosInspect(req: FokosInspectRequest): Promise<FokosInspectResponse> {
+		checkProtocolLevel(req);
+		const parsed = parseInspectRequest(req, COORDINATOR_INSPECT_SECTIONS);
+		this.fokos.checkInspect();
+		const alarmAt = parsed.what.has("jobs") ? await this.ctx.storage.getAlarm() : null;
+
+		const res: FokosInspectResponse = {};
+		const next: InspectCursor = {};
+		if (parsed.what.has("transactions")) {
+			const after = parsed.cursor.transactions;
+			const page =
+				this.fokos.initialized() && after !== null
+					? this.inspectTransactions(after ?? null, parsed.transactionId, parsed.idempotencyToken, parsed.limit)
+					: { transactions: [], next: null };
+			res.transactions = page.transactions;
+			next.transactions = page.next;
+		}
+		if (parsed.what.has("repartition")) {
+			res.repartition = this.fokos.inspectStatus();
+		}
+		if (parsed.what.has("jobs")) {
+			res.jobs = { alarmAt, entries: this.fokos.inspectJobs() };
+		}
+		if (parsed.what.has("selfCheck")) {
+			res.selfCheck = { violations: capViolations(this.inspectSelfCheck()) };
+		}
+		const cursor = encodeInspectCursor(next);
+		if (cursor !== undefined) {
+			res.cursor = cursor;
+		}
+		return res;
+	}
+
 	/** The runtime owns the alarm. The host work runs as the jobs `tx_recovery` and `idempotency_sweep`. */
 	async alarm(info: AlarmInvocationInfo): Promise<void> {
 		if (this.#initError !== undefined) {
@@ -705,6 +766,150 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 				local: async (req) => await this.recoverTransactionLocal(this.routingHashOfToken(req.idempotencyToken), req.transactionId),
 			},
 		};
+	}
+
+	// ═══ the inspection view ═════════════════════════════════════════════════
+
+	/**
+	 * One page of the transactions, in the order `(routingHash, transactionId)`, after `after`, each with
+	 * its participants. The page stops after `limit` transactions, or after the transaction that reaches
+	 * `INSPECT_PAGE_BYTES` of participant names. A lookup by `transactionId` alone reads each row of
+	 * `tc_state`, because no index starts with it. A lookup by `idempotencyToken` is one seek.
+	 */
+	private inspectTransactions(
+		after: InspectTransactionPosition | null,
+		transactionId: string | undefined,
+		idempotencyToken: string | undefined,
+		limit: number,
+	): { transactions: FokosInspectTransaction[]; next: InspectTransactionPosition | null } {
+		const conds: string[] = [];
+		const params: (Uint8Array | string | number)[] = [];
+		if (after !== null) {
+			conds.push("(routing_hash, transaction_id) > (?, ?)");
+			params.push(after.routingHash, after.transactionId);
+		}
+		if (idempotencyToken !== undefined) {
+			conds.push("routing_hash = ? AND idempotency_token = ?");
+			let routingHash: RoutingHash;
+			try {
+				routingHash = this.routingHashOfToken(idempotencyToken);
+			} catch (e) {
+				throw inspectInvalid("`idempotencyToken` is not a valid token", { reason: String(e) });
+			}
+			params.push(routingHash, idempotencyToken);
+		}
+		if (transactionId !== undefined) {
+			conds.push("transaction_id = ?");
+			params.push(transactionId);
+		}
+		const rows = this.ctx.storage.sql
+			.exec<
+				Pick<TcStateRow, "transaction_id" | "idempotency_token" | "state" | "created_at" | "completed_at" | "next_recovery_at"> & {
+					routing_hash: ArrayBuffer;
+				}
+			>(
+				`SELECT routing_hash, transaction_id, idempotency_token, state, created_at, completed_at, next_recovery_at FROM tc_state
+				  ${conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : ""} ORDER BY routing_hash, transaction_id LIMIT ?`,
+				...params,
+				limit + 1,
+			)
+			.toArray();
+		const shardGroup = partitionShardGroupOfCoordinator(this.fokos.routeContext().topology.shardGroup);
+		const transactions: FokosInspectTransaction[] = [];
+		let bytes = 0;
+		for (const row of rows.slice(0, limit)) {
+			const participants = this.ctx.storage.sql
+				.exec<Pick<TcParticipantRow, "partition_id" | "prepare_outcome" | "commit_outcome" | "cancel_outcome">>(
+					`SELECT partition_id, prepare_outcome, commit_outcome, cancel_outcome FROM tc_participants
+					  WHERE routing_hash = ? AND transaction_id = ? ORDER BY participant_idx`,
+					row.routing_hash,
+					row.transaction_id,
+				)
+				.toArray()
+				.map((p) => ({
+					doName: PartitionIdHelper.doName(shardGroup, PartitionIdHelper.partitionIdToBytes(p.partition_id)),
+					prepare: p.prepare_outcome,
+					commit: p.commit_outcome,
+					cancel: p.cancel_outcome,
+				}));
+			transactions.push({
+				transactionId: row.transaction_id,
+				idempotencyToken: row.idempotency_token,
+				state: row.state,
+				createdAt: row.created_at,
+				completedAt: row.completed_at,
+				nextRecoveryAt: row.next_recovery_at,
+				participants,
+			});
+			// An estimate of the size: the names, and a fixed size for each other field.
+			bytes += row.idempotency_token.length + 128;
+			for (const p of participants) {
+				bytes += p.doName.length + 64;
+			}
+			if (bytes >= INSPECT_PAGE_BYTES) {
+				break;
+			}
+		}
+		const last = rows.length > transactions.length ? rows[transactions.length - 1] : undefined;
+		return {
+			transactions,
+			next: last ? { routingHash: routingHashFromBlob(last.routing_hash), transactionId: last.transaction_id } : null,
+		};
+	}
+
+	/**
+	 * The broken rules of the ledger, for `fokosInspect`. Each rule holds after each commit:
+	 *
+	 * - A transaction is terminal exactly when it has `completed_at`, and exactly when it has no
+	 *   `next_recovery_at`. The jobs find a transaction through these columns.
+	 * - The completion deletes the item, participant and answer rows of a terminal transaction.
+	 * - A `COMMITTING` transaction has an accepted prepare and no cancel outcome for each participant.
+	 * - Only a `COMMITTING` transaction has commit outcomes, and only a `CANCELLING` one has cancel outcomes.
+	 *
+	 * It reads each row of `tc_state` and of `tc_participants` one time.
+	 */
+	private inspectSelfCheck(): string[] {
+		const sql = this.ctx.storage.sql;
+		const violations: string[] = [];
+		for (const row of sql.exec<{ transaction_id: string; state: string; completed_at: number | null; next_recovery_at: number | null }>(
+			`SELECT transaction_id, state, completed_at, next_recovery_at FROM tc_state
+			  WHERE (state IN ('COMMITTED', 'CANCELLED')) != (completed_at IS NOT NULL)
+			     OR (state IN ('COMMITTED', 'CANCELLED')) != (next_recovery_at IS NULL)`,
+		)) {
+			violations.push(
+				`tc_state: transaction ${row.transaction_id} in state ${row.state} has completed_at ${row.completed_at} and next_recovery_at ${row.next_recovery_at}`,
+			);
+		}
+		for (const row of sql.exec<{ transaction_id: string; state: string }>(
+			`SELECT s.transaction_id, s.state FROM tc_state s
+			  WHERE s.state IN ('COMMITTED', 'CANCELLED')
+			    AND (EXISTS (SELECT 1 FROM tc_participants p WHERE p.routing_hash = s.routing_hash AND p.transaction_id = s.transaction_id)
+			      OR EXISTS (SELECT 1 FROM tc_items i WHERE i.routing_hash = s.routing_hash AND i.transaction_id = s.transaction_id)
+			      OR EXISTS (SELECT 1 FROM tc_answer_chunks a WHERE a.routing_hash = s.routing_hash AND a.transaction_id = s.transaction_id))`,
+		)) {
+			violations.push(
+				`tc_state: the terminal transaction ${row.transaction_id} in state ${row.state} still has item, participant or answer rows`,
+			);
+		}
+		for (const row of sql.exec<{
+			transaction_id: string;
+			state: string;
+			participant_idx: number;
+			prepare_outcome: string | null;
+			commit_outcome: string | null;
+			cancel_outcome: string | null;
+		}>(
+			`SELECT s.transaction_id, s.state, p.participant_idx, p.prepare_outcome, p.commit_outcome, p.cancel_outcome
+			   FROM tc_participants p JOIN tc_state s ON s.routing_hash = p.routing_hash AND s.transaction_id = p.transaction_id
+			  WHERE (s.state = 'COMMITTING' AND (p.prepare_outcome IS NOT 'accepted' OR p.cancel_outcome IS NOT NULL))
+			     OR (s.state != 'COMMITTING' AND p.commit_outcome IS NOT NULL)
+			     OR (s.state != 'CANCELLING' AND p.cancel_outcome IS NOT NULL)`,
+		)) {
+			violations.push(
+				`tc_participants: participant ${row.participant_idx} of transaction ${row.transaction_id} in state ${row.state} has prepare ${row.prepare_outcome}, commit ${row.commit_outcome} and cancel ${row.cancel_outcome}`,
+			);
+		}
+		return violations;
 	}
 
 	// ═══ hooks ═══════════════════════════════════════════════════════════════

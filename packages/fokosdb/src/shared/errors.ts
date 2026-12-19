@@ -495,6 +495,8 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	batch_payload_too_large: "v3pw8k",
 	gsi_index_name_invalid: "dnzhwt",
 	test_rpc_disabled: "d49sed",
+	/** A `fokosInspect` request that is not valid. */
+	inspect_request_invalid: "q7k2wm",
 	/** The partition has no custom operation with the name. */
 	custom_operation_unknown: "ruhetn",
 	/** A read-only custom operation called a write method of its local API. */

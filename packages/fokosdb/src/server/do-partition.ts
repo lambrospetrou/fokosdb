@@ -104,7 +104,7 @@ import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceRe
 import { hostNamespaceResolver } from "./host-namespaces.js";
 import { FokosShardingClient } from "../sharding/client.js";
 import { MaterializationExporter, type ExportCall, type ExportItemOutcome } from "../shared/partition/materialization-export.js";
-import type { MaterializationOps, PartitionWireOps } from "../protocol/fokosdb/operations.js";
+import type { MaterializationOps, PartitionMethods, PartitionWireOps } from "../protocol/fokosdb/operations.js";
 import { TopologyCacheMemo } from "./topology-cache-memo.js";
 import { topologyCacheFor } from "../shared/topology-hooks.js";
 import { adminOutboxFor } from "./admin-outbox.js";
@@ -152,6 +152,8 @@ import { mergeBatchParts, withOffset } from "../shared/batch-merge.js";
 import { fitBatchResponse } from "../shared/batch-response.js";
 import type { GsiWriteEntriesRequest, GsiWriteEntriesResponse } from "../protocol/fokosdb/materialization.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
+import type { FokosInspectRequest, FokosInspectResponse, FokosInspectSection } from "../protocol/fokosdb/inspect.js";
+import { encodeInspectCursor, capViolations, INSPECT_PAGE_BYTES, parseInspectRequest, type InspectCursor } from "../shared/inspect.js";
 
 /**
  * The answer of `conditionalWrite`. `image` is present only when the caller asked for it and the item
@@ -222,9 +224,10 @@ export type PartitionRegistryOps = Omit<PartitionOps, "apiCustom"> & {
 };
 
 /** The RPC surface of the class. `db.ts` and the coordinator type their stubs with it. */
-export type PartitionRpc = FokosShardingRpc & {
-	[K in keyof PartitionOps]: (ctx: FokosDBRouteContext, req: PartitionOps[K]["req"]) => Promise<FokosEnvelope<PartitionOps[K]["res"]>>;
-};
+export type PartitionRpc = FokosShardingRpc &
+	PartitionMethods & {
+		[K in keyof PartitionOps]: (ctx: FokosDBRouteContext, req: PartitionOps[K]["req"]) => Promise<FokosEnvelope<PartitionOps[K]["res"]>>;
+	};
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -505,6 +508,64 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			await this.#exporter.settled();
 		}
 		return result;
+	}
+
+	/**
+	 * The read-only view of the protocol state of this partition: its committed items, its locks, its
+	 * repartition status, its jobs and alarm, and the broken rules of its derived state. It is not a
+	 * `dispatch` call, because it takes no route context and creates no identity. A partition with no
+	 * identity has no items and no locks.
+	 *
+	 * The lists hold the rows of this partition as stored, so a router or a source after a cutover can
+	 * show copies of keys that a child now owns. The sections of one page are one snapshot: each read
+	 * after the alarm read is synchronous.
+	 */
+	async fokosInspect(req: FokosInspectRequest): Promise<FokosInspectResponse> {
+		checkProtocolLevel(req);
+		const parsed = parseInspectRequest(req, PARTITION_INSPECT_SECTIONS);
+		this.fokos.checkInspect();
+		const alarmAt = parsed.what.has("jobs") ? await this.ctx.storage.getAlarm() : null;
+
+		const res: FokosInspectResponse = {};
+		const next: InspectCursor = {};
+		// A partition with no identity has no rows, and a hash key filter needs the seed of its identity.
+		const initialized = this.fokos.initialized();
+		const key =
+			parsed.hashKey !== undefined && initialized
+				? { routingHash: this.fokos.routingHashForKey(parsed.hashKey), hk: parsed.hashKey }
+				: undefined;
+		if (parsed.what.has("items")) {
+			const after = parsed.cursor.items;
+			const page =
+				initialized && after !== null
+					? this.#store.inspectItems(after ?? null, key, parsed.limit, INSPECT_PAGE_BYTES)
+					: { items: [], next: null };
+			res.items = page.items;
+			next.items = page.next;
+		}
+		if (parsed.what.has("locks")) {
+			const after = parsed.cursor.locks;
+			const page =
+				initialized && after !== null
+					? this.#store.inspectLocks(after ?? null, key, parsed.transactionId, parsed.limit)
+					: { locks: [], next: null };
+			res.locks = page.locks;
+			next.locks = page.next;
+		}
+		if (parsed.what.has("repartition")) {
+			res.repartition = this.fokos.inspectStatus();
+		}
+		if (parsed.what.has("jobs")) {
+			res.jobs = { alarmAt, entries: this.fokos.inspectJobs() };
+		}
+		if (parsed.what.has("selfCheck")) {
+			res.selfCheck = { violations: capViolations([...this.#store.statsSelfCheck(), ...this.#store.lockSelfCheck()]) };
+		}
+		const cursor = encodeInspectCursor(next);
+		if (cursor !== undefined) {
+			res.cursor = cursor;
+		}
+		return res;
 	}
 
 	/**
@@ -2314,6 +2375,9 @@ function mergePrepare(parts: Array<FokosPart<PrepareRequest, PrepareResponse>>):
 	applyImageCap(merged);
 	return { outcome: "rejected", results: merged, partitions };
 }
+
+/** The sections of `fokosInspect` that a partition answers. */
+const PARTITION_INSPECT_SECTIONS: readonly FokosInspectSection[] = ["items", "locks", "repartition", "jobs", "selfCheck"];
 
 /** The migration status the partition suites read, taken from the import state. */
 function derivedMigrationStatus(state: FokosImportState | undefined): PartitionStatusView["migrationStatus"] {
