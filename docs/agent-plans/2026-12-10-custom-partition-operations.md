@@ -1,8 +1,9 @@
 # RFC — Custom partition operations
 
-**State:** Draft
+**State:** Implemented on 2026-12-10
 **Date:** 2026-12-10
 **Author:** Lambros
+**Status:** All milestones are built.
 
 ## Table of contents
 
