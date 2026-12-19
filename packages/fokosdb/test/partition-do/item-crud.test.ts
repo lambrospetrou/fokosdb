@@ -3,6 +3,7 @@ import { describe, it } from "vitest";
 import { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import { projectionTree } from "../../src/shared/expression/test-fixtures.js";
 import { kb, makeStub } from "./helpers.js";
+import { itemCount } from "../inspect.js";
 
 describe.concurrent("FokosDBPartitionDO - putItem / getItem", () => {
 	it("returns found:false for a missing key", async ({ expect }) => {
@@ -246,15 +247,11 @@ describe.concurrent("FokosDBPartitionDO - putItem / getItem", () => {
 				state.storage.sql.exec(`UPDATE items SET ttl_epoch_utc_seconds = 1`);
 			});
 			await scheduler.wait(600);
-			await runInDurableObject(stub, async (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
-				expect(state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items`).toArray()[0].n).toBe(1);
-			});
+			expect(await itemCount(stub)).toBe(1);
 
 			await rpc.status(ctx);
 			await scheduler.wait(600);
-			await runInDurableObject(stub, async (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
-				expect(state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items`).toArray()[0].n).toBe(0);
-			});
+			expect(await itemCount(stub)).toBe(0);
 		});
 	});
 

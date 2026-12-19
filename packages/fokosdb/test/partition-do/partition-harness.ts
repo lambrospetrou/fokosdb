@@ -40,6 +40,7 @@ import {
 } from "./helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
+import { itemCount } from "../inspect.js";
 
 type PartitionWriter = {
 	apiPutItem(ctx: FokosDBRouteContext, req: PutItemRpcRequest): Promise<{ meta: { partitions: [{ databaseSize: number }] } }>;
@@ -184,17 +185,14 @@ export class TestPartition {
 	}
 
 	/**
-	 * Counts this partition's OWN item rows for `hashKey`, straight from its SQLite storage.
+	 * Counts this partition's OWN item rows for `hashKey`, as stored.
 	 *
 	 * Reads through the public API answer for whoever owns the key now — a split child, or a range
 	 * tree after a promotion. A test that asks whether the rows are still on THIS partition (promotion
 	 * GC, or hash-child migration excluding a promoted key) has to look at the storage instead.
 	 */
 	async localItemCount(hashKey: string): Promise<number> {
-		return await runInDurableObject(this.stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
-			const rows = state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items WHERE hk = ?`, kb(hashKey)).toArray();
-			return rows[0].n;
-		});
+		return await itemCount(this.stub, kb(hashKey));
 	}
 
 	/** The routingHash of `hashKey` in the shard group of this partition. */

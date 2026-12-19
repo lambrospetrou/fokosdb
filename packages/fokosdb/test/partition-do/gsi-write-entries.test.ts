@@ -11,6 +11,7 @@ import { gsiItemSortKey } from "../../src/shared/gsi/sort-key.js";
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { kb, makeStub } from "./helpers.js";
 import { ALL_ROWS, partitionRoutingHashOf, routingHashFor } from "../routing-hash.js";
+import { itemCount } from "../inspect.js";
 
 const PRODUCER = "a".repeat(64);
 const OTHER = "b".repeat(64);
@@ -56,11 +57,7 @@ function gsiTable() {
 			);
 		},
 		async count(): Promise<number> {
-			return await runInDurableObject(
-				t.stub,
-				(_i: FokosDBPartitionDO, state: DurableObjectState) =>
-					state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items`).one().n,
-			);
+			return await itemCount(t.stub);
 		},
 	};
 }
