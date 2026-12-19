@@ -208,6 +208,7 @@ describe("FokosDBPartitionDO — fokosInspect", () => {
 			["a limit of 0", { what: ["items"], limit: 0 }],
 			["a limit above the maximum", { what: ["items"], limit: 1_001 }],
 			["a cursor that is not a cursor", { what: ["items"], cursor: "nope" }],
+			["a filter of the coordinator", { what: ["locks"], idempotencyToken: "t" }],
 			["a locks cursor without the lock fields", { what: ["locks"], cursor: JSON.stringify({ locks: ["00".repeat(8)] }) }],
 		] as const)("%s", async (_name, req) => {
 			const { stub } = makeStub();

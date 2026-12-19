@@ -518,11 +518,12 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 *
 	 * The lists hold the rows of this partition as stored, so a router or a source after a cutover can
 	 * show copies of keys that a child now owns. The sections of one page are one snapshot: each read
-	 * after the alarm read is synchronous.
+	 * after the alarm read is synchronous. `selfCheck` reads whole tables in one synchronous call, so the
+	 * partition serves no other request until it ends.
 	 */
 	async fokosInspect(req: FokosInspectRequest): Promise<FokosInspectResponse> {
 		checkProtocolLevel(req);
-		const parsed = parseInspectRequest(req, PARTITION_INSPECT_SECTIONS);
+		const parsed = parseInspectRequest(req, PARTITION_INSPECT_SECTIONS, ["hashKey", "transactionId"]);
 		this.fokos.checkInspect();
 		const alarmAt = parsed.what.has("jobs") ? await this.ctx.storage.getAlarm() : null;
 

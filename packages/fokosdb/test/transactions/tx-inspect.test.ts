@@ -155,8 +155,14 @@ describe("FokosDBTransactionCoordinatorDO — fokosInspect", () => {
 		expect(await selfCheckViolations(unreachable.stub)).toEqual([]);
 	});
 
-	it("refuses a section of the partition", async () => {
+	it("refuses a section or a filter of the partition, and a token that is not valid, also with no identity", async () => {
 		const stub = testCoordinatorStubByName(`inspect-refuse.${crypto.randomUUID()}`);
-		await expect(inspect(stub, { what: ["items"] })).rejects.toThrow(fokosErrorWith("inspect_request_invalid"));
+		for (const req of [
+			{ what: ["items" as const] },
+			{ what: ["transactions" as const], hashKey: KeyCodec.encode("k") },
+			{ what: ["transactions" as const], idempotencyToken: "" },
+		]) {
+			await expect(inspect(stub, req)).rejects.toThrow(fokosErrorWith("inspect_request_invalid"));
+		}
 	});
 });
