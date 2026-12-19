@@ -1027,16 +1027,19 @@ dispatch becomes an executor, the operation gets a new name (rule 3 of section 4
 up a sort key, and its admission hook reads `spans[0].hashKey`. Inside a range tree the runtime refuses a `hash_key`
 span with `sharding_operation_invalid` (finding 18).
 
-**An execution kind: the local continuation of `graphGetItems`** (`2026-11-27-graph-get-items.md`, section 4.2.12).
-The handler reads its spans, and returns derived reads as new spans. The executor `continue` runs:
+**An execution kind: a `continue` executor (hypothetical).** This example only shows how an executor is added. No
+spec plans it. The local continuation of `graphGetItems` (`2026-11-27-graph-get-items.md`, section 4.2.12) does not
+use it: one synchronous handler of `apiGraphGetStep` calls `ownerCheck` for each derived key, and needs no new
+execution kind (section 4.2.5). In the example, the handler reads its spans, and returns derived reads as new spans.
+The executor `continue` runs:
 
 1. `plan` the spans, and run the local visit with `runLocal`.
 2. Take the new spans from the answer, and `plan` them. Run the local visits in the same synchronous block, until no
    local span is ready or the answer is full.
 3. Return the remaining spans as the frontier, or forward them with `forwardVisit`.
 
-The executor uses only the context primitives. The epoch check replaces the rule "no checker is kept across an
-`await`" of that RFC. No other part of the runtime changes, and the wire gets no new field.
+The executor uses only the context primitives. In this design, the epoch check replaces the rule "no checker is kept
+across an `await`" of `ownerCheck`. No other part of the runtime changes, and the wire gets no new field.
 
 ### 4.4 Planned extension: the client walks into the range trees
 
