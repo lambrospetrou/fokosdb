@@ -1025,7 +1025,8 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 		// Durable before the first prepare, so a coordinator that stops after this point still resumes the
 		// transaction. The handler can end with a thrown answer, which drops the signals of a local call,
 		// so these calls do not go through `call.signal`.
-		await this.fokos.scheduleJob(JOB_TX_RECOVERY, this.#platform.now() + this.config().staleTransactionMs);
+		// The deadline that the insert stored. A second read of the clock can be later than it.
+		await this.fokos.scheduleJob(JOB_TX_RECOVERY, createdAt + this.config().staleTransactionMs);
 		this.fokos.requestSplitEvaluation();
 
 		return await this.drivePrepare(

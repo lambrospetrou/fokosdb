@@ -981,10 +981,12 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 					if (req.items.length === 0) {
 						return this.ownAnswer({ outcome: "accepted" });
 					}
+					// Read before the prepare, so the job does not run later than the deadline that the prepare stores.
+					const now = this.#platform.now();
 					const response = this.#participant.prepareLocal(req);
 					// The lock is durable, so its recovery deadline must be too, even when the coordinator never returns.
 					if (response.outcome === "accepted") {
-						call.signal({ jobs: [{ name: JOB_STALE_TX_RECOVERY, runAt: this.#platform.now() + this.config().staleTransactionMs }] });
+						call.signal({ jobs: [{ name: JOB_STALE_TX_RECOVERY, runAt: now + this.config().staleTransactionMs }] });
 						return this.ownAnswer(response);
 					}
 					// This partition rejected each rejected operation, and it is the first entry of its own list.
