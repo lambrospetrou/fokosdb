@@ -22,6 +22,7 @@ import type { MigrationStream } from "../controlled-partition-do.js";
 import { kb } from "./helpers.js";
 import { CONTROLLED_NS, makePartition, TestPartition } from "./partition-harness.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
+import { inspectAll, selfCheckViolations } from "../inspect.js";
 
 const IMPORT_KEY = FOKOS_KV_KEYS.IMPORT;
 const HELD_KEY = "alice";
@@ -140,13 +141,8 @@ describe("FokosDBPartitionDO — a migration page that outlives its import recor
 		});
 
 		await parent.awaitSplitCompleted();
-		const locks = await runInDurableObject(
-			child.stub,
-			(_i: FokosDBPartitionDO, state: DurableObjectState) =>
-				state.storage.sql
-					.exec<{ n: number }>(`SELECT (SELECT COUNT(*) FROM pending_transactions) + (SELECT COUNT(*) FROM pending_tx_info) AS n`)
-					.toArray()[0].n,
-		);
-		expect(locks).toBe(0);
+		// The self-check finds a pending_tx_info row with no lock row.
+		expect(await inspectAll(child.stub, "locks")).toEqual([]);
+		expect(await selfCheckViolations(child.stub)).toEqual([]);
 	});
 });

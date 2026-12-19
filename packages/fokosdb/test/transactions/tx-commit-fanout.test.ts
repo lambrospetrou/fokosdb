@@ -7,6 +7,7 @@ import { FokosError, TRANSACTION_PENDING_CODES } from "../../src/shared/errors.j
 import { fokosErrorWith } from "../errors-matchers.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
+import { oneTransaction } from "../inspect.js";
 
 /**
  * The commit fan-out carries keys only, and the `committed` answer waits for every participant: a
@@ -250,19 +251,9 @@ describe("transactions - commit fan-out: keys only, and the gated committed answ
 				(e: unknown) => e,
 			);
 			expect(FokosError.isCode(err, TRANSACTION_PENDING_CODES.transaction_commit_pending)).toBe(true);
-			const transactionId = await runInDurableObject(
-				coordinator,
-				(_instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) =>
-					state.storage.sql.exec<{ transaction_id: string }>(`SELECT transaction_id FROM tc_state WHERE idempotency_token = ?`, token).one()
-						.transaction_id,
-			);
+			const { transactionId } = await oneTransaction(coordinator, { idempotencyToken: token });
 			const commits = async () => (await txCalls(db, [keys[1]], "txCommit")).length;
-			const state = async () =>
-				await runInDurableObject(
-					coordinator,
-					(_instance: FokosDBTransactionCoordinatorDO, s: DurableObjectState) =>
-						s.storage.sql.exec<{ state: string }>(`SELECT state FROM tc_state WHERE transaction_id = ?`, transactionId).one().state,
-				);
+			const state = async () => (await oneTransaction(coordinator, { transactionId })).state;
 			return { coordinator, token, transactionId, commits, state };
 		}
 

@@ -1,4 +1,3 @@
-import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { FokosDBTransactionCoordinatorDO } from "../../src/server/do-transaction-coordinator.js";
@@ -10,6 +9,7 @@ import invariant from "../../src/shared/invariant.js";
 import { testCoordinatorRef } from "../stub-helpers.js";
 import { conditionTree, kb, makeStub, openedRpc, withOpIndex } from "./helpers.js";
 import { PROMOTION_BIG_DATA, PROMOTION_TEST_MAX_SIZE_MB, makePartition } from "./partition-harness.js";
+import { inspectAll } from "../inspect.js";
 
 /** Matches the `results` of a rejected answer that hold a rejected entry whose reason matches `reason`. */
 function aRejection(reason: Record<string, unknown>) {
@@ -163,9 +163,7 @@ describe("FokosDBPartitionDO — transaction routing separates backpressure from
 describe("FokosDBPartitionDO — single-shot transaction", () => {
 	/** Counts the lock rows this partition holds, whatever transaction owns them. */
 	async function pendingLockCount(stub: DurableObjectStub<FokosDBPartitionDO>): Promise<number> {
-		return await runInDurableObject(stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
-			return state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM pending_transactions`).one().n;
-		});
+		return (await inspectAll(stub, "locks")).length;
 	}
 
 	it("applies puts, deletes and checks in one shot, and takes no lock", async () => {

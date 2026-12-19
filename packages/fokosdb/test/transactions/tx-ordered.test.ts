@@ -21,6 +21,7 @@ import {
 	writeOutcome,
 	writeOutcomeWithClockRetry,
 } from "./tx-helpers.js";
+import { oneTransaction } from "../inspect.js";
 
 const TTL_AT = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
 const readsV = { op: "eq", args: [{ ref: "version" }, { val: 1 }] } as const;
@@ -263,10 +264,8 @@ describe("transactWriteItems - ordered_per_item recovery", () => {
 		await runInDurableObject(coordinator, async (instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) => {
 			state.storage.sql.exec(`UPDATE tc_state SET next_recovery_at = 0 WHERE completed_at IS NULL`);
 			await (instance as unknown as { recoverStaleTransactions(): Promise<void> }).recoverStaleTransactions();
-			expect(state.storage.sql.exec<{ state: string }>(`SELECT state FROM tc_state WHERE idempotency_token = ?`, token).one().state).toBe(
-				"COMMITTED",
-			);
 		});
+		expect((await oneTransaction(coordinator, { idempotencyToken: token })).state).toBe("COMMITTED");
 
 		const after = await readAll(db, [a, b]);
 		expect(after).toEqual({
