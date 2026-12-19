@@ -563,11 +563,11 @@ describe("Repartition — the migration protocol", () => {
 			partitionRefOf(c.base.topology.shardGroup, sharding.listRepartitionTargets("r1", "hash_split")[0].partitionId),
 		);
 
-		await root.enter(({ source }) => {
+		await root.enter(async ({ source }) => {
 			expect(() => source.servePage({ repartitionId: "nope", target: targetRow, cursor: null })).toThrow(
 				fokosErrorWith("repartition_unknown"),
 			);
-			expect(() => source.acceptAck({ repartitionId: "nope", target: targetRow })).toThrow(fokosErrorWith("repartition_unknown"));
+			await expect(source.acceptAck({ repartitionId: "nope", target: targetRow })).rejects.toThrow(fokosErrorWith("repartition_unknown"));
 
 			// Both halves of the identity must match: a name alone is a value the caller chose.
 			const wrongId = { partitionId: "00ff", doName: targetRow.doName };
@@ -575,7 +575,9 @@ describe("Repartition — the migration protocol", () => {
 			expect(() => source.servePage({ repartitionId: "r1", target: wrongId, cursor: null })).toThrow(
 				fokosErrorWith("repartition_target_unknown"),
 			);
-			expect(() => source.acceptAck({ repartitionId: "r1", target: wrongName })).toThrow(fokosErrorWith("repartition_target_unknown"));
+			await expect(source.acceptAck({ repartitionId: "r1", target: wrongName })).rejects.toThrow(
+				fokosErrorWith("repartition_target_unknown"),
+			);
 		});
 	});
 
@@ -855,20 +857,27 @@ describe("Repartition — promotions", () => {
 		await root.enter(({ store }) => expect(lockCount(store, "alice")).toBe(WIDE_TX_KEYS + 1));
 
 		const ack = { repartitionId: "r1", target: rangeRoot.ref };
+		const alarmsBefore = c.alarms(root.doName).length;
 		await sendAck(rangeRoot);
-		await root.enter(({ store, sharding }) => {
+		const cleanupAt = await root.enter(({ store, sharding }) => {
 			expect(sharding.getRepartition("r1")!.state).toBe("completed");
 			// The completion deletes no lock row, so the acknowledgement stays small.
 			expect(lockCount(store, "alice")).toBe(WIDE_TX_KEYS + 1);
 			expect(lockCount(store, "bob")).toBe(1);
+			return sharding.getRepartition("r1")!.nextAttemptAt;
 		});
+		// The completion arms the alarm at the deadline of the cleanup, so the cleanup does not depend on
+		// the fast path of this instance.
+		expect(c.alarms(root.doName).slice(alarmsBefore)).toEqual([cleanupAt]);
 
-		// A repeat of the last acknowledgement deletes nothing and changes no state.
+		// A repeat of the last acknowledgement deletes nothing and changes no state. It arms the alarm
+		// again, because the alarm write of the first acknowledgement can have failed.
 		await root.peer.fokosRpc("migrationAck", { protocol: FOKOS_PROTOCOL_LEVEL, ...ack });
 		await root.enter(({ store, sharding }) => {
 			expect(sharding.getRepartition("r1")!.state).toBe("completed");
 			expect(lockCount(store, "alice")).toBe(WIDE_TX_KEYS + 1);
 		});
+		expect(c.alarms(root.doName).slice(alarmsBefore)).toEqual([cleanupAt, cleanupAt]);
 
 		// The cleanup deletes the lock copies first, then the items. Each step has a budget of
 		// CLEANUP_BATCH rows, but it deletes all copies of a transaction that it starts, so no call can

@@ -105,6 +105,8 @@ export type RepartitionCommonDeps = {
 	/** The routingHash seed resolver of the shard group. See `FokosRuntimeOptions.routingHashSeedResolver`. */
 	routingHashSeedResolver: RoutingHashSeedResolver;
 	platform: FokosPlatform;
+	/** Sets the alarm to `targetMs` when no alarm exists or the existing one is later. */
+	ensureAlarmSet: (targetMs: number) => Promise<void>;
 	/** Runs inside the completion transaction, after `beforeComplete`. Synchronous. */
 	onCompleted?: (plan: FokosRepartitionPlan, completedAt: number) => void;
 	/**
@@ -127,7 +129,6 @@ export type RepartitionTargetDeps = RepartitionCommonDeps & {
 	 * after that transaction commits.
 	 */
 	applyTargetIdentity: (req: FokosInitRequest) => () => void;
-	ensureAlarmSet: (targetMs: number) => Promise<void>;
 };
 
 /** What one source or target step did, so the caller can decide whether to keep going. */
@@ -772,23 +773,31 @@ export class RepartitionSource {
 	 * Records one target's acknowledgement, and completes the repartition once every target has sent
 	 * one. Membership is checked before the mark, so an unknown name cannot consume an entry and fail
 	 * the count later.
+	 *
+	 * While the cleanup of the completed repartition is pending, each acknowledgement arms the alarm at
+	 * its deadline. A source in cutover can have no armed alarm, and the fast path is lost with this
+	 * instance. When the alarm write fails, the target sends its acknowledgement again, and that call
+	 * arms the alarm.
 	 */
-	acceptAck(req: FokosMigrationAckRequest, now = this.deps.platform.now()): void {
-		this.store.transactionSync(() => {
+	async acceptAck(req: FokosMigrationAckRequest, now = this.deps.platform.now()): Promise<void> {
+		const cleanupAt = this.store.transactionSync((): number | null => {
 			const { row } = this.#requireTarget(req.repartitionId, req.target);
 			if (row.state === "queued" || row.state === "planned") {
 				throw notCutOver(row.id);
 			}
 			// A repeated acknowledgement in cutover, completed or cleaned is a success: the target retries
 			// until the source answers, and it cannot know which attempt landed.
+			if (row.state === "completed") {
+				return row.nextAttemptAt;
+			}
 			if (row.state !== "cutover") {
-				return;
+				return null;
 			}
 
 			this.store.setTargetAcknowledged(row.id, req.target.partitionId);
 			const counts = this.store.countRepartitionTargets(row.id);
 			if (counts.acknowledged < counts.total) {
-				return;
+				return null;
 			}
 			// The cutover needs every target initialized. The completion lets the source drop the state it
 			// kept for its targets, so a target that was never initialized loses its slice.
@@ -803,8 +812,15 @@ export class RepartitionSource {
 			this.deps.hooks.beforeComplete?.(plan);
 			this.deps.onCompleted?.(plan, now);
 			this.store.setRepartitionAttempt(row.id, 0, now);
+			return now;
 		});
-		this.deps.scheduleWork();
+		try {
+			if (cleanupAt !== null) {
+				await this.deps.ensureAlarmSet(cleanupAt);
+			}
+		} finally {
+			this.deps.scheduleWork();
+		}
 	}
 
 	/**

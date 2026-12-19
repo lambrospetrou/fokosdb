@@ -357,9 +357,9 @@ request path joins them at the Durable Object: the request gate reads the source
 target's `isImporting()`, and the alarm reads `sourceDeadline()` and `importDeadline()`. The receiver is what
 names the role at a call site, so no method carries a role prefix.
 
-The deps split the same way. `RepartitionCommonDeps` holds `getPeer`, `host`, `identity`, `scheduleWork`, and
-`logParams`. `RepartitionSourceDeps` adds `computeRangeBoundaries`, `lockCountForKey`, `cleanupStep`, and
-`onSplitCompleted`. `RepartitionTargetDeps` adds `hasIdentity`, `applyTargetIdentity`, and `ensureAlarmSet`.
+The deps split the same way. `RepartitionCommonDeps` holds `getPeer`, `host`, `identity`, `scheduleWork`,
+`logParams`, and `ensureAlarmSet`. `RepartitionSourceDeps` adds `computeRangeBoundaries`, `lockCountForKey`,
+`cleanupStep`, and `onSplitCompleted`. `RepartitionTargetDeps` adds `hasIdentity` and `applyTargetIdentity`.
 The DO builds one object that satisfies both.
 
 The file has these sections, in this order:
@@ -486,7 +486,8 @@ While the target is in `awaiting_data` or `importing`, a read that reaches it go
 **7. Acknowledge.** The target persists `imported` before it calls, so a lost reply costs nothing. `sendAck`
 calls `fokosMigrationAck` and retries until the source accepts it. `acceptAck` marks the target and, when every
 target has acknowledged, sets `completed` and calls `onSplitCompleted()`, which deletes the source lock rows
-that every target now owns its own copy of. The target then sets itself `active`.
+that every target now owns its own copy of. While the cleanup is pending, each acknowledgement arms the alarm at
+the cleanup deadline, because a source in `cutover` can have no armed alarm. The target then sets itself `active`.
 
 **8. Clean.** `sourceCleanupStep` runs for a `completed` row. A split keeps its item rows for life, so its step
 reclaims nothing and moves the row straight to `cleaned`. Only a promotion has rows to give back.
