@@ -29,6 +29,7 @@ import {
 } from "./partition-harness.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
+import { itemCount } from "../inspect.js";
 
 const LOCK_AGE_GUARD_LOG = "fokos/partition: lock-age guard: over-age lock with not_found";
 const REPAIR_FAILED_LOG = "fokos/partition: forced resolution failed";
@@ -122,9 +123,7 @@ describe("FokosDBPartitionDO — a promotion source and the locks of the key it 
 		expect(await lockKeys(stub, transactionId)).toEqual(["alice/sk"]);
 		// The payload of the copy belongs to the target, which applies it. A read of the key goes
 		// to the range root, so the source storage answers this.
-		await runInDurableObject(stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
-			expect(state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items WHERE hk = ?`, kb("alice")).one().n).toBe(0);
-		});
+		expect(await itemCount(stub, kb("alice"))).toBe(0);
 	});
 
 	it("still reports a commit request that does not match its owned rows", async () => {

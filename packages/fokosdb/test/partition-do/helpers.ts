@@ -35,6 +35,7 @@ import type { TransactionItem } from "../../src/protocol/fokosdb/transactions.js
 import type { QueryItemsResult, SinglePartitionMeta } from "../../src/shared/types.js";
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { answerMeta } from "../../src/shared/partition-meta.js";
+import { inspectAll } from "../inspect.js";
 
 export const kb = (s?: string) => KeyCodec.encodeOptional(s);
 
@@ -109,12 +110,9 @@ export function withOpIndex(items: Omit<TransactionItem, "opIndex">[]): Transact
 
 /** The keys of the lock rows of one transaction on one partition, as `"<hash>/<sort>"`, sorted. */
 export async function lockKeys(stub: DurableObjectStub<FokosDBPartitionDO>, transactionId: string): Promise<string[]> {
-	return await runInDurableObject(stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) =>
-		new PartitionStore(state.storage)
-			.listPendingTxItems(transactionId)
-			.map((row) => `${new TextDecoder().decode(row.hk)}/${new TextDecoder().decode(row.sk)}`)
-			.sort(),
-	);
+	return (await inspectAll(stub, "locks", { transactionId }))
+		.map((lock) => `${new TextDecoder().decode(lock.hashKey)}/${new TextDecoder().decode(lock.sortKey)}`)
+		.sort();
 }
 
 export type SplitStartedOrCompleted = Extract<SplitStatusView, { status: "split_started" | "split_completed" }>;

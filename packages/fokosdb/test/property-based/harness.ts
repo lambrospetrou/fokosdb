@@ -49,7 +49,8 @@ import type { TransactGetItemResult, TransactWriteItem, TransactWriteOperationRe
 import type { DeleteItemResult, PutItemResult, ReadItem } from "../../src/shared/types.js";
 import { testControlledPartitionStub } from "../stub-helpers.js";
 import { testNamespaces } from "../namespaces.js";
-import { controlledCoordinator, partitionRouter } from "../transactions/tx-helpers.js";
+import { inspect } from "../inspect.js";
+import { controlledCoordinator, coordinatorRouter, partitionRouter } from "../transactions/tx-helpers.js";
 
 // ─── The size of a run ────────────────────────────────────────────────────────
 
@@ -774,11 +775,59 @@ async function expectKeyUnlocked(m: Model, db: FokosDB, key: ItemKey, stats: Tra
 
 // `check` says whether a command can run in the state the model holds. Every command here runs in
 // every state, so a command over an absent key is a real test case and not a skipped one.
+//
+// `run` runs the step of the command, and then the self-check of the Durable Objects of the table.
 abstract class ModelCommand implements fc.AsyncCommand<Model, FokosDB> {
 	check(): boolean {
 		return true;
 	}
-	abstract run(m: Model, db: FokosDB): Promise<void>;
+	abstract step(m: Model, db: FokosDB): Promise<void>;
+	abstract toString(): string;
+	async run(m: Model, db: FokosDB): Promise<void> {
+		await this.step(m, db);
+		await expectSelfCheck(db, this.toString());
+	}
+}
+
+/**
+ * Runs `selfCheck` of `fokosInspect` on each root partition and root coordinator of `db`, and on each
+ * target of their splits, and fails with the violations of each object. Each rule of `selfCheck`
+ * holds after each commit, so the check can run while background work of the table continues. The
+ * range trees of promotions are not checked, because the status of a partition does not list them.
+ */
+export async function expectSelfCheck(db: FokosDB, after: string): Promise<void> {
+	const { partitions, transactionCoordinators } = db.options().namespaces;
+	type Target = { stubOf: (doName: string) => DurableObjectStub; doName: string };
+	const partitionOf = (doName: string): DurableObjectStub => partitions.getByName(doName);
+	const coordinatorOf = (doName: string): DurableObjectStub => transactionCoordinators.getByName(doName);
+	const roots: Target[] = [
+		...partitionRouter(db)
+			.allRoots()
+			.map((root) => ({ stubOf: partitionOf, doName: root.doName })),
+		...coordinatorRouter(db)
+			.allRoots()
+			.map((root) => ({ stubOf: coordinatorOf, doName: root.doName })),
+	];
+	const seen = new Set<string>();
+	const violations: string[] = [];
+	// Each round inspects the objects that the round before it found, all at one time.
+	for (let round = roots; round.length > 0; ) {
+		const fresh = round.filter(({ doName }) => {
+			if (seen.has(doName)) {
+				return false;
+			}
+			seen.add(doName);
+			return true;
+		});
+		const pages = await Promise.all(fresh.map((t) => inspect(t.stubOf(t.doName), { what: ["repartition", "selfCheck"] })));
+		round = fresh.flatMap((t, i) => {
+			violations.push(...pages[i].selfCheck!.violations.map((violation) => `${t.doName}: ${violation}`));
+			return pages[i].repartition!.split.flatMap((entry) =>
+				entry.target === null ? [] : [{ stubOf: t.stubOf, doName: entry.target.ref.doName }],
+			);
+		});
+	}
+	expect(violations, `the self-check after ${after}`).toEqual([]);
 }
 
 export class PutItem extends ModelCommand {
@@ -788,7 +837,7 @@ export class PutItem extends ModelCommand {
 	) {
 		super();
 	}
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		const res = await untilAvailable(() => db.putItem({ ...this.key, data: this.data }));
 		applyPut(m, this.key, this.data);
 		expectVersion(m, this.key, res.version);
@@ -802,7 +851,7 @@ export class GetItem extends ModelCommand {
 	constructor(readonly key: ItemKey) {
 		super();
 	}
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		const res = await untilAvailable(() => db.getItem(this.key));
 		expectRead(m, this.key, res.item);
 	}
@@ -815,7 +864,7 @@ export class DeleteItem extends ModelCommand {
 	constructor(readonly key: ItemKey) {
 		super();
 	}
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		const id = keyId(this.key);
 		const res = await untilAvailable(() => db.deleteItem(this.key));
 		expect(res).toMatchObject({ deleted: m.items.has(id) });
@@ -830,7 +879,7 @@ export class TransactGet extends ModelCommand {
 	constructor(readonly keys: ItemKey[]) {
 		super();
 	}
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		const res = await untilAvailable(() => db.transactGetItems({ items: this.keys }));
 		expect(res.items).toHaveLength(this.keys.length);
 		this.keys.forEach((key, i) => expectRead(m, key, res.items[i].item));
@@ -853,7 +902,7 @@ export class TransactWrite extends ModelCommand {
 	) {
 		super();
 	}
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		// A transaction orders itself with a millisecond timestamp against the last write of every
 		// item it touches. The run therefore lets the clock move first, which keeps commits common.
 		await sleep(2);
@@ -929,7 +978,7 @@ export class BatchGet extends ModelCommand {
 	constructor(readonly keys: ItemKey[]) {
 		super();
 	}
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		const res = await db.batchGetItems({ items: this.keys });
 		expect(res.items).toHaveLength(this.keys.length);
 		this.keys.forEach((key, i) => {
@@ -958,7 +1007,7 @@ export class BatchWrite extends ModelCommand {
 	constructor(readonly ops: BatchOp[]) {
 		super();
 	}
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		// A write orders itself with a millisecond timestamp, as a transaction does.
 		await sleep(2);
 		const items = this.ops.map((op): BatchWriteItem => {
@@ -1215,10 +1264,10 @@ class ConcurrentTransactWrites extends ModelCommand {
 		super();
 	}
 
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		// The run awaits every transaction before it raises the first failure, so a failing batch
 		// never leaves the next command with a request of this one still in flight.
-		const settled = await Promise.allSettled(this.transactions.map((tx) => tx.run(m, db)));
+		const settled = await Promise.allSettled(this.transactions.map((tx) => tx.step(m, db)));
 		for (const outcome of settled) {
 			if (outcome.status === "rejected") {
 				throw outcome.reason;
@@ -1441,19 +1490,17 @@ class ContendingTransaction {
  * and every key the batch touched takes a write that no transaction drives, which proves that the
  * batch left no lock behind.
  */
-class ContendingTransactWrites implements fc.AsyncCommand<Model, FokosDB> {
+class ContendingTransactWrites extends ModelCommand {
 	constructor(
 		readonly transactions: ContendingTransaction[],
 		readonly keys: readonly ItemKey[],
 		readonly replayIndex: number,
 		readonly stats: TransactionStats,
-	) {}
-
-	check(): boolean {
-		return true;
+	) {
+		super();
 	}
 
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		const before = cloneModel(m);
 		// A transaction orders itself with a millisecond timestamp against the last write of every
 		// item it touches, so the batch lets the clock move past the command before it.
@@ -1707,7 +1754,7 @@ export class FaultyTransactWrite extends ModelCommand {
 		super();
 	}
 
-	async run(m: Model, db: FokosDB): Promise<void> {
+	async step(m: Model, db: FokosDB): Promise<void> {
 		// The clock moves first, as in `TransactWrite`.
 		await sleep(2);
 

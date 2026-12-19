@@ -34,6 +34,7 @@ import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../.
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fullItems } from "../full-items.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
+import { inspectAll } from "../inspect.js";
 
 describe.concurrent("FokosDBPartitionDO — promotion detection and queuing", () => {
 	it("detects a heavy key and cuts it over to 'promoting'", async () => {
@@ -79,13 +80,8 @@ describe.concurrent("FokosDBPartitionDO — promotion detection and queuing", ()
 
 describe("FokosDBPartitionDO — TTL sweep during a promotion", () => {
 	async function expiredRows(partition: TestPartition, hashKey: string): Promise<number> {
-		return await runInDurableObject(
-			partition.stub,
-			(_instance: FokosDBPartitionDO, state: DurableObjectState) =>
-				state.storage.sql
-					.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items WHERE hk = ? AND ttl_epoch_utc_seconds IS NOT NULL`, kb(hashKey))
-					.one().n,
-		);
+		const items = await inspectAll(partition.stub, "items", { hashKey: kb(hashKey) });
+		return items.filter((item) => item.expiresAt !== undefined).length;
 	}
 
 	it("keeps the expired copy of the promoted key on the source, and the range root deletes it after its import", async () => {

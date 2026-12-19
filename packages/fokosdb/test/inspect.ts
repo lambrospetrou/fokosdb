@@ -2,7 +2,8 @@
  * The test calls of `fokosInspect`: one page, every page of one list, and the self-check. A test reads
  * the protocol state of a partition or a coordinator through these, and never through a table.
  */
-import type { FokosInspectRequest, FokosInspectResponse } from "../src/protocol/fokosdb/inspect.js";
+import type { FokosInspectRequest, FokosInspectResponse, FokosInspectTransaction } from "../src/protocol/fokosdb/inspect.js";
+import type { KeyBytes } from "../src/protocol/sharding/keys.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../src/protocol/sharding/level.js";
 import invariant from "../src/shared/invariant.js";
 
@@ -42,4 +43,19 @@ export async function inspectAll<S extends ListSection>(
 /** The broken rules of the derived state of the object. */
 export async function selfCheckViolations(stub: InspectableStub): Promise<string[]> {
 	return (await inspect(stub, { what: ["selfCheck"] })).selfCheck!.violations;
+}
+
+/** The number of item rows of the object, as stored. With `hashKey`, only the rows of that hash key. */
+export async function itemCount(stub: InspectableStub, hashKey?: KeyBytes): Promise<number> {
+	return (await inspectAll(stub, "items", hashKey === undefined ? {} : { hashKey })).length;
+}
+
+/** The one transaction of a coordinator that matches the filters. It fails when no transaction or more than one matches. */
+export async function oneTransaction(
+	stub: InspectableStub,
+	filters: Pick<InspectQuery, "transactionId" | "idempotencyToken">,
+): Promise<FokosInspectTransaction> {
+	const transactions = await inspectAll(stub, "transactions", filters);
+	invariant(transactions.length === 1, `fokosInspect found ${transactions.length} transactions, not one`);
+	return transactions[0];
 }

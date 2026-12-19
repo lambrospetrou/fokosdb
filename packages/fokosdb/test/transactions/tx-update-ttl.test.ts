@@ -1,4 +1,3 @@
-import { runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, vi } from "vitest";
 import invariant from "../../src/shared/invariant.js";
 import type { ExpressionValue, UpdateExpression } from "../../src/protocol/fokosdb/expressions.js";
@@ -7,6 +6,7 @@ import { EXPRESSION_LIMITS } from "../../src/shared/expression/limits.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { makeDB, owningPartition, writeOutcomeWithClockRetry } from "./tx-helpers.js";
+import { itemCount } from "../inspect.js";
 
 const TTL: { ref: "ttlAt" } = { ref: "ttlAt" };
 const add = (left: ExpressionValue, right: number): ExpressionValue => ({ fn: "+", args: [left, { val: right }] });
@@ -170,10 +170,7 @@ describe.each([true, false])("transactions - an update action on ttlAt (singlePa
 				// A request arms the sweep timer of the partition, and the sweep runs after its delay.
 				await db.getItem(key);
 				// Other tests of this table write to the same partition, so the count reads this key only.
-				const count = await runInDurableObject(stub, (_instance, state: DurableObjectState) => {
-					return state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM items WHERE hk = ?`, KeyCodec.encode(key.hashKey)).one()
-						.n;
-				});
+				const count = await itemCount(stub, KeyCodec.encode(key.hashKey));
 				expect(count, pCtx.doName).toBe(0);
 			},
 			{ timeout: 10_000, interval: 300 },

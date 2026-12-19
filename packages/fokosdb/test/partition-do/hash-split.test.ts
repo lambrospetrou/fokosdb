@@ -23,6 +23,7 @@ import {
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fokosOf } from "../fokos-of.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
+import { inspectAll } from "../inspect.js";
 
 // The tests in this file operate one after the other. Some tests hold a migration open on a
 // partition of `ControlledPartitionDO`. The hold is a field of that one instance, thus a test that
@@ -583,11 +584,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 			const countExpired = async () => {
 				let count = 0;
 				for (const child of children) {
-					count += await runInDurableObject(
-						child.stub,
-						(_instance: FokosDBPartitionDO, state: DurableObjectState) =>
-							state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE ttl_epoch_utc_seconds IS NOT NULL").one().n,
-					);
+					count += (await inspectAll(child.stub, "items")).filter((item) => item.expiresAt !== undefined).length;
 				}
 				return count;
 			};

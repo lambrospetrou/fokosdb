@@ -41,12 +41,19 @@ import {
 	writeOutcome,
 } from "./tx-helpers.js";
 import { fokosOf } from "../fokos-of.js";
+import { inspectAll } from "../inspect.js";
 
 const SPLIT_TIMEOUT_MS = 15_000;
 const FLOOR_MESSAGE = "fokos/tc: over the split threshold, but a split cannot make this coordinator smaller";
 
 function coordinatorStub(doName: string) {
 	return env.CONTROLLED_TRANSACTION_COORDINATOR_DO.getByName(doName);
+}
+
+/** The transactions of a coordinator under `token`, with their IDs and states. */
+async function transactionStates(doName: string, token: string) {
+	const transactions = await inspectAll(coordinatorStub(doName), "transactions", { idempotencyToken: token });
+	return transactions.map(({ transactionId, state }) => ({ transactionId, state }));
 }
 
 function tokenKey(token: string) {
@@ -156,10 +163,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 		await queueCoordinatorSplit(db, root);
 		const owner = await awaitSplitSettled(root, token);
 
-		await runInDurableObject(coordinatorStub(owner.doName), (_instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) => {
-			const rows = state.storage.sql.exec(`SELECT transaction_id, state FROM tc_state WHERE idempotency_token = ?`, token).toArray();
-			expect(rows).toEqual([{ transaction_id: first.transactionId, state: "COMMITTED" }]);
-		});
+		expect(await transactionStates(owner.doName, token)).toEqual([{ transactionId: first.transactionId, state: "COMMITTED" }]);
 
 		const replay = await writeOutcome(db.transactWriteItems({ items, clientRequestToken: token }));
 		expect(replay).toEqual(first);
@@ -264,10 +268,7 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 			const commits = await txCalls(db, keys, "txCommit");
 			expect(commits.map((commit) => commit.transactionId)).toEqual([result.transactionId, result.transactionId]);
 			const owner = await awaitSplitSettled(root, token);
-			await runInDurableObject(coordinatorStub(owner.doName), (_instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) => {
-				const rows = state.storage.sql.exec(`SELECT transaction_id, state FROM tc_state WHERE idempotency_token = ?`, token).toArray();
-				expect(rows).toEqual([{ transaction_id: result.transactionId, state: "COMMITTED" }]);
-			});
+			expect(await transactionStates(owner.doName, token)).toEqual([{ transactionId: result.transactionId, state: "COMMITTED" }]);
 		} finally {
 			await held.testReleasePrepare();
 		}
@@ -301,12 +302,8 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 
 		await vi.waitFor(
 			async () => {
-				const rows = await runInDurableObject(
-					coordinatorStub(owner.doName),
-					(_instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) =>
-						state.storage.sql.exec(`SELECT state FROM tc_state WHERE transaction_id = ?`, transactionId).toArray(),
-				);
-				expect(rows).toEqual([{ state: "CANCELLED" }]);
+				const rows = await inspectAll(coordinatorStub(owner.doName), "transactions", { transactionId });
+				expect(rows.map(({ state }) => ({ state }))).toEqual([{ state: "CANCELLED" }]);
 			},
 			{ timeout: 10_000, interval: 50 },
 		);
