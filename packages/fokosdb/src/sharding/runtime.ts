@@ -407,6 +407,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			config: () => this.#config(),
 			routingHashSeedResolver: this.#routingHashSeedResolver,
 			platform: this.#platform,
+			ensureAlarmSet: async (targetMs) => await this.#scheduler.ensureAlarmAtMost(targetMs),
 			onCompleted: (plan, completedAt) => this.#recordCompletion(plan, completedAt),
 			runtimeInternalOnCutover: () => {
 				this.#ownershipEpoch++;
@@ -417,7 +418,6 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			...deps,
 			hasIdentity: () => this.#identity !== undefined,
 			applyTargetIdentity: (req) => this.#applyTargetIdentity(req),
-			ensureAlarmSet: async (targetMs) => await this.#scheduler.ensureAlarmAtMost(targetMs),
 		});
 		this.#scheduler = new FokosScheduler({
 			storage: opts.ctx.storage,
@@ -1835,7 +1835,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 							case "migrationPull":
 								return this.#source.servePage(call.req);
 							case "migrationAck":
-								return this.#source.acceptAck(call.req);
+								return await this.#source.acceptAck(call.req);
 							case "executeLocal":
 								collector = new RouteCollector(level);
 								return await this.#executeLocal(call.req, collector);
