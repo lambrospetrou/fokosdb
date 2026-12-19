@@ -957,7 +957,7 @@ A "new kind of dispatch" is a change on one of three axes. Each axis has one ext
 | Axis                             | Examples                                                                      | Extension point                              | What else changes   |
 | -------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------- | ------------------- |
 | What the request reads or writes | `hash_key` (in this RFC), a key prefix, a routingHash range                   | a span kind: one normalization to intervals  | nothing             |
-| How the owners run               | a local continuation for `graphGetItems`, a paged fan-out, a walk that writes | an executor, with its rules (section 4.2.5)  | nothing             |
+| How the owners run               | a `continue` executor (section 4.3.7), a paged fan-out, a walk that writes    | an executor, with its rules (section 4.2.5)  | nothing             |
 | What happens around the handler  | a new `whileMigrating` value                                                  | an optional gate with a default              | the gates code only |
 
 The planner, the read-through gate, the admission, the learning, and the envelope work on normalized spans and on
