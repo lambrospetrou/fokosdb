@@ -257,6 +257,36 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 		});
 	});
 
+	it("schedules the stale-transaction job no later than the next_recovery_at that the prepare stores, also when the clock moves", async () => {
+		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await rpc.status(ctx);
+		const transactionId = crypto.randomUUID();
+
+		await runInDurableObject(stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
+			state.storage.kv.delete(FOKOS_KV_KEYS.JOBS);
+			let now = Date.now();
+			const transactionTimestamp = now * 1000;
+			vi.spyOn(instance as ControlledPartitionDO, "testNow").mockImplementation(() => now++);
+
+			expect(
+				await instance.txPrepare(ctx, {
+					transactionId,
+					transactionTimestamp,
+					coordinator: testCoordinatorRef(`token-${transactionId}`),
+					items: [{ hashKey: kb("moving-clock"), sortKey: kb("sk"), opIndex: 0, operation: "put", data: "v", kind: "text" }],
+				}),
+			).toMatchObject({ value: { outcome: "accepted" } });
+
+			const [lock] = new PartitionStore(state.storage).listPendingTxItems(transactionId);
+			const nextRunAt = new FokosShardingStore(state.storage).getJobs().stale_tx_recovery?.nextRunAt;
+			expect(nextRunAt).toBeDefined();
+			expect(nextRunAt).toBeLessThanOrEqual(lock.next_recovery_at);
+
+			releasePendingLock(new PartitionStore(state.storage), transactionId);
+			await state.storage.deleteAlarm();
+		});
+	});
+
 	// The answer of the first prepare gets lost, the second prepare commits, and the first prepare then
 	// arrives. A check compares its timestamp only with last_write_ts, which its commit does not raise,
 	// so the late prepare locks the key again. When the coordinator has swept the transaction, the

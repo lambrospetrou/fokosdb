@@ -538,6 +538,32 @@ describe("FokosDBTransactionCoordinatorDO - participant resolution", () => {
 		});
 	});
 
+	it("schedules the tx_recovery job at the next_recovery_at that it stores, also when the clock moves", async () => {
+		await withCoordinator(async (tc, state, _ctx, table) => {
+			state.storage.kv.delete(FOKOS_KV_KEYS.JOBS);
+			let now = Date.now();
+			vi.spyOn(tc, "testNow").mockImplementation(() => now++);
+			vi.spyOn(tc, "drivePrepare").mockResolvedValue({
+				outcome: "committed",
+				transactionId: TX_ID,
+				idempotencyToken: TOKEN,
+				meta: NO_PARTITIONS,
+			});
+
+			await tc.initiateWriteLocal({
+				clientRequestToken: TOKEN,
+				table,
+				items: [{ opIndex: 0, hashKey: kb("hk"), sortKey: ABSENT_SK, operation: "put", data: "v", kind: "text" }],
+				executionMode: "standard",
+			});
+
+			const { next_recovery_at } = state.storage.sql.exec<{ next_recovery_at: number }>(`SELECT next_recovery_at FROM tc_state`).one();
+			expect(state.storage.kv.get<Record<string, { nextRunAt: number }>>(FOKOS_KV_KEYS.JOBS)?.tx_recovery?.nextRunAt).toBe(
+				next_recovery_at,
+			);
+		});
+	});
+
 	it("refuses an invalid table topology before it writes anything", async () => {
 		await withCoordinator(async (tc, state, ctx, table) => {
 			await expect(
