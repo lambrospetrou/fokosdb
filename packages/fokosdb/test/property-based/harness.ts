@@ -776,7 +776,9 @@ async function expectKeyUnlocked(m: Model, db: FokosDB, key: ItemKey, stats: Tra
 // `check` says whether a command can run in the state the model holds. Every command here runs in
 // every state, so a command over an absent key is a real test case and not a skipped one.
 //
-// `run` runs the step of the command, and then the self-check of the Durable Objects of the table.
+// `run` runs the step of the command, and then the self-check of the root partitions of the table.
+// A check costs one call for each object, and a table that splits has many partitions. Thus a run
+// checks the targets of the splits and the coordinators one time, at its end (`runCommands`).
 abstract class ModelCommand implements fc.AsyncCommand<Model, FokosDB> {
 	check(): boolean {
 		return true;
@@ -785,17 +787,23 @@ abstract class ModelCommand implements fc.AsyncCommand<Model, FokosDB> {
 	abstract toString(): string;
 	async run(m: Model, db: FokosDB): Promise<void> {
 		await this.step(m, db);
-		await expectSelfCheck(db, this.toString());
+		await expectSelfCheck(db, this.toString(), { coordinators: false, splits: false });
 	}
 }
 
 /**
- * Runs `selfCheck` of `fokosInspect` on each root partition and root coordinator of `db`, and on each
- * target of their splits, and fails with the violations of each object. Each rule of `selfCheck`
- * holds after each commit, so the check can run while background work of the table continues. The
- * range trees of promotions are not checked, because the status of a partition does not list them.
+ * Runs `selfCheck` of `fokosInspect` on each root partition of `db`. With `coordinators`, it also
+ * checks each root coordinator. With `splits`, it also checks each target of the splits of the checked
+ * objects, and the targets of those targets. It fails with the violations of each object.
+ * Each rule of `selfCheck` holds after each commit, so the check can run while background work of the
+ * table continues. The range trees of promotions are not checked, because the status of a partition
+ * does not list them.
  */
-export async function expectSelfCheck(db: FokosDB, after: string): Promise<void> {
+export async function expectSelfCheck(
+	db: FokosDB,
+	after: string,
+	{ coordinators, splits }: { coordinators: boolean; splits: boolean },
+): Promise<void> {
 	const { partitions, transactionCoordinators } = db.options().namespaces;
 	type Target = { stubOf: (doName: string) => DurableObjectStub; doName: string };
 	const partitionOf = (doName: string): DurableObjectStub => partitions.getByName(doName);
@@ -804,14 +812,13 @@ export async function expectSelfCheck(db: FokosDB, after: string): Promise<void>
 		...partitionRouter(db)
 			.allRoots()
 			.map((root) => ({ stubOf: partitionOf, doName: root.doName })),
-		...coordinatorRouter(db)
-			.allRoots()
-			.map((root) => ({ stubOf: coordinatorOf, doName: root.doName })),
+		...(coordinators ? coordinatorRouter(db).allRoots() : []).map((root) => ({ stubOf: coordinatorOf, doName: root.doName })),
 	];
 	const seen = new Set<string>();
 	const violations: string[] = [];
-	// Each round inspects the objects that the round before it found, all at one time.
-	for (let round = roots; round.length > 0; ) {
+	// Each round inspects the objects that the round before it found, all at one time. Without
+	// `splits`, only the first round runs.
+	for (let round = roots; round.length > 0 && (splits || round === roots); ) {
 		const fresh = round.filter(({ doName }) => {
 			if (seen.has(doName)) {
 				return false;
@@ -1233,6 +1240,7 @@ export async function runCommands(db: FokosDB, run: Run, seedData?: readonly Ite
 	try {
 		await fc.asyncModelRun(() => ({ model, real: db }), run.cmds);
 		await expectModelMatches(db, model, run.keys);
+		await expectSelfCheck(db, "the last command of the run", { coordinators: true, splits: true });
 	} catch (e) {
 		if (!firstRunFailures.has(db)) {
 			firstRunFailures.set(db, e);

@@ -16,6 +16,7 @@ import {
 	arbRun,
 	DeleteItem,
 	emptyModel,
+	expectSelfCheck,
 	expectedDataKind,
 	GetItem,
 	makeTestDB,
@@ -78,6 +79,7 @@ describe("FokosDB item CRUD — model-based property", () => {
 				}
 				const setup = () => ({ model: emptyModel(), real: db });
 				await fc.asyncModelRun(setup, run.cmds);
+				await expectSelfCheck(db, "the last command of the run", { coordinators: true, splits: true });
 			}),
 			{ numRuns: PROPERTY_RUNS },
 		);
