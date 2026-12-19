@@ -256,6 +256,26 @@ export type StoredItemData = { data: string | Uint8Array; kind: DataKind; ttl_ep
 /** One stale transaction, with what the recovery job needs to reach its coordinator and to set its next attempt. */
 export type StalePendingTx = Pick<PendingTxInfo, "transaction_id" | "coordinator_json" | "created_at">;
 
+/** One committed item, as `inspectItems` reads it. A `json` item is its JSON text. */
+export type InspectedItem = {
+	hk: KeyBytes;
+	sk: KeyBytes;
+	v: number;
+	kind: DataKind;
+	data: string | Uint8Array;
+	ttl_epoch_utc_seconds: number | null;
+};
+
+/** One lock row, as `inspectLocks` reads it, with the row of its transaction or null. */
+export type InspectedLock = {
+	routingHash: RoutingHash;
+	hk: KeyBytes;
+	sk: KeyBytes;
+	transaction_id: string;
+	operation: string;
+	info: Pick<PendingTxInfo, "coordinator_json" | "created_at" | "guarded_at" | "next_recovery_at"> | null;
+};
+
 /** A position of a migration read in the storage order `(routingHash, hk, sk)`. */
 export type StorageCursor = { routingHash: RoutingHash; hk: KeyBytes; sk: KeyBytes };
 
@@ -911,13 +931,16 @@ export class PartitionStore implements ItemSource {
 	#nextId = 0;
 	#idLimit = 0;
 
+	#isRangeLeaf: () => boolean;
+
 	constructor(storage: DurableObjectStorage, opts: PartitionStoreOptions = {}) {
 		this.#storage = storage;
+		this.#isRangeLeaf = opts.isRangeLeaf ?? (() => false);
 		this.itemStats = new ItemStats(storage, {
 			items: this,
 			model: ITEMS_MODEL,
 			promotionFloor: opts.promotionFloor ?? (() => null),
-			isRangeLeaf: opts.isRangeLeaf ?? (() => false),
+			isRangeLeaf: this.#isRangeLeaf,
 			rangeBucketMinItems: opts.rangeBucketMinItems ?? RANGE_BUCKET_MIN_ITEMS,
 			logName: "fokos/partition",
 			logParams: opts.logParams ?? (() => ({})),
@@ -2229,6 +2252,185 @@ export class PartitionStore implements ItemSource {
 				kind: kindFromNullableCode(data_kind),
 			};
 		}
+	}
+
+	// ─── the inspection view ────────────────────────────────────────────────
+
+	/**
+	 * One page of the committed items, in storage order, after `after`. `key` keeps the items of one
+	 * hash key. The page holds at most `limit` items, and it stops after the item that reaches
+	 * `maxBytes` of item bytes. `next` is the position of the last item when more items can follow.
+	 */
+	inspectItems(
+		after: StorageCursor | null,
+		key: { routingHash: RoutingHash; hk: KeyBytes } | undefined,
+		limit: number,
+		maxBytes: number,
+	): { items: InspectedItem[]; next: StorageCursor | null } {
+		const conds: string[] = [];
+		const params: (ArrayBuffer | Uint8Array | number)[] = [];
+		if (after !== null) {
+			conds.push("(routing_hash, hk, sk) > (?, ?, ?)");
+			params.push(after.routingHash, after.hk, after.sk);
+		}
+		if (key !== undefined) {
+			conds.push("routing_hash = ? AND hk = ?");
+			params.push(key.routingHash, key.hk);
+		}
+		const rows = this.#storage.sql.exec<{
+			routing_hash: ArrayBuffer;
+			hk: ArrayBuffer;
+			sk: ArrayBuffer;
+			v: number;
+			data_kind: number;
+			ttl_epoch_utc_seconds: number | null;
+			item_bytes: number;
+			data: string | ArrayBuffer;
+		}>(
+			`SELECT routing_hash, hk, sk, v, data_kind, ttl_epoch_utc_seconds, item_bytes, ${DATA_SELECT_DECODED} FROM items
+			  ${conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : ""} ORDER BY routing_hash, hk, sk LIMIT ?`,
+			...params,
+			limit + 1,
+		);
+		const items: InspectedItem[] = [];
+		let last: StorageCursor | null = null;
+		let bytes = 0;
+		for (const row of rows) {
+			if (items.length === limit || bytes >= maxBytes) {
+				return { items, next: last };
+			}
+			last = { routingHash: asRoutingHash(new Uint8Array(row.routing_hash)), hk: fromSqlKey(row.hk), sk: fromSqlKey(row.sk) };
+			bytes += row.item_bytes;
+			items.push({
+				hk: last.hk,
+				sk: last.sk,
+				v: row.v,
+				kind: kindFromCode(row.data_kind),
+				data: fromSqlData(row.data),
+				ttl_epoch_utc_seconds: row.ttl_epoch_utc_seconds,
+			});
+		}
+		return { items, next: null };
+	}
+
+	/**
+	 * One page of the lock rows, in the order `(routingHash, hk, sk, transactionId)`, after `after`, each
+	 * with the `pending_tx_info` row of its transaction or null. `key` keeps the locks of one hash key, and
+	 * `transactionId` the locks of one transaction. `next` is the position of the last lock when more
+	 * locks can follow.
+	 */
+	inspectLocks(
+		after: (StorageCursor & { transactionId: string }) | null,
+		key: { routingHash: RoutingHash; hk: KeyBytes } | undefined,
+		transactionId: string | undefined,
+		limit: number,
+	): { locks: InspectedLock[]; next: (StorageCursor & { transactionId: string }) | null } {
+		const conds: string[] = [];
+		const params: (ArrayBuffer | Uint8Array | number | string)[] = [];
+		if (after !== null) {
+			conds.push("(p.routing_hash, p.hk, p.sk, p.transaction_id) > (?, ?, ?, ?)");
+			params.push(after.routingHash, after.hk, after.sk, after.transactionId);
+		}
+		if (key !== undefined) {
+			conds.push("p.routing_hash = ? AND p.hk = ?");
+			params.push(key.routingHash, key.hk);
+		}
+		if (transactionId !== undefined) {
+			conds.push("p.transaction_id = ?");
+			params.push(transactionId);
+		}
+		const rows = this.#storage.sql
+			.exec<{
+				routing_hash: ArrayBuffer;
+				hk: ArrayBuffer;
+				sk: ArrayBuffer;
+				transaction_id: string;
+				operation: string;
+				coordinator_json: string | null;
+				created_at: number | null;
+				guarded_at: number | null;
+				next_recovery_at: number | null;
+			}>(
+				`SELECT p.routing_hash, p.hk, p.sk, p.transaction_id, p.operation,
+				        t.coordinator_json, t.created_at, t.guarded_at, t.next_recovery_at
+				   FROM pending_transactions p LEFT JOIN pending_tx_info t ON t.transaction_id = p.transaction_id
+				  ${conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : ""}
+				  ORDER BY p.routing_hash, p.hk, p.sk, p.transaction_id LIMIT ?`,
+				...params,
+				limit + 1,
+			)
+			.toArray();
+		const more = rows.length > limit;
+		const locks = rows.slice(0, limit).map(
+			(row): InspectedLock => ({
+				routingHash: asRoutingHash(new Uint8Array(row.routing_hash)),
+				hk: fromSqlKey(row.hk),
+				sk: fromSqlKey(row.sk),
+				transaction_id: row.transaction_id,
+				operation: row.operation,
+				info:
+					row.coordinator_json === null
+						? null
+						: {
+								coordinator_json: row.coordinator_json,
+								created_at: row.created_at!,
+								guarded_at: row.guarded_at,
+								next_recovery_at: row.next_recovery_at!,
+							},
+			}),
+		);
+		const last = locks.at(-1);
+		return {
+			locks,
+			next: more && last ? { routingHash: last.routingHash, hk: last.hk, sk: last.sk, transactionId: last.transaction_id } : null,
+		};
+	}
+
+	/**
+	 * The broken rules of the item facts, for `fokosInspect`: the rules of `ItemStats.selfCheck`, and on a
+	 * range leaf, each routingHash with items has a bucket. It reads each item at most two times, and it
+	 * writes nothing.
+	 */
+	statsSelfCheck(): string[] {
+		const violations = this.itemStats.selfCheck();
+		const unbucketed: RoutingHash[] = [];
+		for (const { routing_hash } of this.#storage.sql.exec<{ routing_hash: ArrayBuffer }>(
+			`SELECT DISTINCT routing_hash FROM items ORDER BY routing_hash`,
+		)) {
+			const routingHash = asRoutingHash(new Uint8Array(routing_hash));
+			if (!this.itemStats.hasBucket(routingHash)) {
+				unbucketed.push(routingHash);
+			}
+		}
+		// A partition with items has an identity, so the leaf kind can be read here.
+		if (unbucketed.length > 0 && this.#isRangeLeaf()) {
+			for (const routingHash of unbucketed) {
+				violations.push(`item_stats: routingHash ${routingHash.toHex()} has items and no bucket on a range leaf`);
+			}
+		}
+		return violations;
+	}
+
+	/**
+	 * The broken rules of the lock tables, for `fokosInspect`: each lock row has the `pending_tx_info` row
+	 * of its transaction, and each `pending_tx_info` row has at least one lock row. It reads each row of
+	 * both tables one time.
+	 */
+	lockSelfCheck(): string[] {
+		const violations: string[] = [];
+		for (const { transaction_id } of this.#storage.sql.exec<{ transaction_id: string }>(
+			`SELECT DISTINCT p.transaction_id FROM pending_transactions p
+			  WHERE NOT EXISTS (SELECT 1 FROM pending_tx_info t WHERE t.transaction_id = p.transaction_id)`,
+		)) {
+			violations.push(`pending_transactions: the locks of transaction ${transaction_id} have no pending_tx_info row`);
+		}
+		for (const { transaction_id } of this.#storage.sql.exec<{ transaction_id: string }>(
+			`SELECT t.transaction_id FROM pending_tx_info t
+			  WHERE NOT EXISTS (SELECT 1 FROM pending_transactions p WHERE p.transaction_id = t.transaction_id)`,
+		)) {
+			violations.push(`pending_tx_info: transaction ${transaction_id} has no lock row`);
+		}
+		return violations;
 	}
 
 	// ─── materialization_outbox migration ───────────────────────────────────

@@ -4,6 +4,7 @@
  * its answer are part of the wire format.
  */
 import type { FokosProtocolField } from "../sharding/level.js";
+import type { FokosInspectRequest, FokosInspectResponse } from "./inspect.js";
 import type {
 	BatchGetItemsRpcRequest,
 	BatchGetItemsRpcResponse,
@@ -78,6 +79,12 @@ export type PartitionWireOps = {
 	adminForceResolveTransaction: { req: AdminForceResolveTransactionRequest; res: AdminForceResolveTransactionResponse };
 };
 
+/** The RPC methods of `FokosDBPartitionDO` that do not go through `dispatch`. */
+export type PartitionMethods = {
+	/** The read-only view of the protocol state of the partition. It takes no route context and creates no identity. */
+	fokosInspect(req: FokosInspectRequest): Promise<FokosInspectResponse>;
+};
+
 // ─── FokosDBTransactionCoordinatorDO ─────────────────────────────────────────
 
 /**
@@ -93,6 +100,8 @@ export type CoordinatorOps = {
 export type CoordinatorMethods = {
 	/** Called by a partition whose lock is stale. `protocol` is the level of the partition. */
 	recoverTransactionForParticipant(req: RecoverTransactionRequest & FokosProtocolField): Promise<RecoverTransactionResult>;
+	/** The read-only view of the protocol state of the coordinator. It takes no route context and creates no identity. */
+	fokosInspect(req: FokosInspectRequest): Promise<FokosInspectResponse>;
 };
 
 // ─── FokosDBMaterializationDO ────────────────────────────────────────────────

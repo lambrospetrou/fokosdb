@@ -4,7 +4,7 @@
 **Date:** 2026-11-16
 **Author:** Lambros Petrou
 
-**Status:** M1 and the fix are built. M2–M6 are not built. Scratch tests outside the repository verified the workerd facts of section 4.2.2.
+**Status:** M1, M2 and the fix are built. M3–M6 are not built. Scratch tests outside the repository verified the workerd facts of section 4.2.2.
 
 ## Table of contents
 
@@ -107,7 +107,7 @@ non-determinism, it reads the protocol state of every node, and it checks invari
 | Milestone | Delivers | Where |
 | --- | --- | --- |
 | M1 (DONE) | `FokosPlatform`, with the production default, wired into every call site of section 4.2.1. No behavior change. | `src/` |
-| M2 | `fokosInspect` on the partition and the coordinator, with `selfCheck`. | `src/` |
+| M2 (DONE) | `fokosInspect` on the partition and the coordinator, with `selfCheck`. | `src/` |
 | M3 | `withDst`, the simulator, the faults, the checkers and the seeded defects for 2PC with no split: partitions and the coordinator. | `test/` |
 | M4 | The topology admin: `fokosInspect` on the admin Durable Object, its checkers and its quiescence. | `src/`, `test/` |
 | M5 | Materialization, GSIs and push targets: `fokosInspect` on the materialization Durable Object, the checkers of guarantee 1f. | `src/`, `test/` |
@@ -349,35 +349,69 @@ M3 must check each shape against a real workerd error.
 
 Each Durable Object class gets a read-only RPC that returns its protocol state. The class that owns the schema writes
 it, so a schema change and its `fokosInspect` change are in one file, and the typecheck finds a mismatch. The test code
-reads only these shapes.
+reads only these shapes. `src/protocol/fokosdb/inspect.ts` has the shapes, and `test/inspect.ts` has the test calls.
 
 ```ts
 fokosInspect(req: {
+  protocol: number;
   what: ("items" | "locks" | "transactions" | "repartition" | "jobs" | "selfCheck")[];
-  hashKey?: KeyBytes;
-  range?: { start?: FokosCompositeKey; end?: FokosCompositeKey };
-  transactionId?: string;
+  hashKey?: KeyBytes;          // items, locks
+  transactionId?: string;      // locks, transactions
+  idempotencyToken?: string;   // transactions
   cursor?: string;
-  limit?: number;
+  limit?: number;              // each list; default 100, at most 1,000
 }): Promise<{
-  items?: { hashKey: KeyBytes; sortKey: KeyBytes; version: number; data: Uint8Array | string; expiresAt?: number }[];
-  locks?: { transactionId: string; hashKey: KeyBytes; sortKey: KeyBytes; op: string }[];
-  transactions?: { transactionId: string; state: string; participants: string[] }[];
-  repartition?: { role: "leaf" | "router" | "importing"; phase?: string; children?: string[] };
-  jobs?: { kind: string; dueAt: number }[];
+  items?: { hashKey: KeyBytes; sortKey: KeyBytes; version: number; kind: DataKind; data: Uint8Array | string; expiresAt?: number }[];
+  locks?: {
+    transactionId: string; hashKey: KeyBytes; sortKey: KeyBytes; operation: string;
+    transaction: { coordinator: string | null; idempotencyToken: string | null; createdAt: number; nextRecoveryAt: number; guardedAt: number | null } | null;
+  }[];
+  transactions?: {
+    transactionId: string; idempotencyToken: string; state: TCState; createdAt: number; completedAt: number | null; nextRecoveryAt: number | null;
+    participants: { doName: string; prepare: string | null; commit: string | null; cancel: string | null }[];
+  }[];
+  repartition?: FokosStatusPage;
+  jobs?: { alarmAt: number | null; entries: { name: string; dueAt: number | null; canRun: boolean; failed: boolean; error?: string }[] };
   selfCheck?: { violations: string[] };
   cursor?: string;
 }>;
 ```
 
-- `items` holds committed state only.
-- `transactions` is for the coordinator. `locks` is for the partition.
+- The partition answers `items`, `locks`, `repartition`, `jobs` and `selfCheck`. The coordinator answers
+  `transactions`, `repartition`, `jobs` and `selfCheck`. A section that the class does not have gets
+  `inspect_request_invalid`.
+- `items` holds committed state only. The lists hold the rows of the object as stored, so a router or a source after a
+  cutover can show copies of keys that a child now owns.
+- A complete transaction has no participant rows, so its `participants` is empty.
+- `repartition` is the `FokosStatusPage` of `fokosRpc("status")`.
+- `jobs` gives each registered job of the scheduler with the deadline that a pass would read, and the armed alarm. The
+  read writes nothing.
 - `selfCheck` runs the invariants that need the schema inside the Durable Object, and returns only the violations.
-  The first checks: the facts of each `item_stats` bucket agree with its items, each lock row has its
-  `pending_tx_info` row, and an alarm is armed at or before the earliest due job.
-- `fokosInspect` answers on an object with no identity, and it does not create one, as `fokosStatus` does.
+  Each check holds after each commit, so a check at any step gives no false violation:
+  - Partition: the facts of each `item_stats` bucket agree with its items, no item is below the lowest bucket of its
+    routingHash, a hash leaf has at most one bucket for each routingHash, each lock row has its `pending_tx_info` row,
+    and each `pending_tx_info` row has a lock row.
+  - Coordinator: a transaction is terminal exactly when it has `completed_at` and no `next_recovery_at`, a terminal
+    transaction has no item, participant or answer rows, a `COMMITTING` transaction has an accepted prepare and no
+    cancel outcome for each participant, only a `COMMITTING` transaction has commit outcomes, and only a `CANCELLING`
+    transaction has cancel outcomes.
+- The rule "an alarm is armed at or before the earliest due job" is not in `selfCheck`. It does not hold while a
+  request or a pass runs: a pass arms its fallback alarm before it runs a due step, and a prepare stores the deadline of
+  its lock before the signal arms the alarm, with an `await` between them. M3 tests it at quiescence, from `jobs`
+  (section 4.2.8).
+- `fokosInspect` is not a `dispatch` call. It takes no route context, answers on an object with no identity, and does
+  not create one. A failed initialization answers `partition_init_failed`.
+- The sections of one page are one snapshot: each read after the read of the alarm is synchronous.
+- `cursor` holds a position for each list of the request. The next page continues each list that is not done, and gives
+  an empty list for a list that is done. Send the same `what` and the same filters with a cursor.
 - A filter can be added later. A field can be added later. A field is not removed while a test reads it.
-- Each page must stay below the RPC limit of 32 MiB.
+- A page of items stops after the item that reaches 8 MiB of item bytes, and a page of transactions stops after the
+  transaction that reaches about 8 MiB of participant names. Each page then stays below the RPC limit of 32 MiB.
+- `selfCheck` returns at most 1,000 violations. A last line then gives the number of the others.
+- On a range leaf, `selfCheck` also finds a routingHash that has items and no bucket. A hash leaf can keep no bucket
+  for a routingHash with few items, so this rule is only for a range leaf.
+- A lookup by `transactionId` on a coordinator reads each row of `tc_state`. A lookup by `idempotencyToken` is one
+  seek. `selfCheck` reads each row of the checked tables, so on a large object it is a slow call.
 
 #### 4.2.6 Public guarantees
 
@@ -433,6 +467,11 @@ timers and alarms until each Durable Object is quiescent.
 | Coordinator | Each transaction is `COMMITTED` or `CANCELLED`, no due job, no virtual alarm before the next due job. |
 | Topology admin | TODO: M4 defines it. |
 | Materialization | TODO: M5 defines it. |
+
+At quiescence, the checker also tests the rule that section 4.2.5 keeps out of `selfCheck`: when a job that can run
+has a due time, an alarm is armed at or before it. It reads both from the `jobs` section of `fokosInspect`. The
+checker does not test this rule on an object whose `repartition.destroying` is true, because a fenced object deletes
+its alarm and its jobs can still show `canRun`.
 
 The heal phase has a step budget. When a Durable Object is not quiescent at the end of the budget, the run fails with
 the `fokosInspect` state of that Durable Object. The budget is TODO: M3 measures it.

@@ -65,6 +65,7 @@ import type {
 	FokosShardingRpcRequest,
 	FokosSlice,
 	FokosStatusPage,
+	FokosJobView,
 	FokosStatusRequest,
 	RepartitionState,
 } from "../protocol/sharding/control.js";
@@ -1770,6 +1771,37 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	/** Moves the next run of a host job earlier and arms the alarm for it when necessary. */
 	async scheduleJob(name: string, runAt: number): Promise<void> {
 		await this.#scheduler.scheduleJob(name, runAt);
+	}
+
+	// ═══ the read-only view ═════════════════════════════════════════════════
+
+	/**
+	 * The status of this partition, as `fokosRpc("status")` gives it without a root context. It writes
+	 * nothing, and it creates no identity.
+	 */
+	inspectStatus(): FokosStatusPage {
+		this.checkInspect();
+		return this.#status({});
+	}
+
+	/** Each registered job of the scheduler, with its deadline. It writes nothing. */
+	inspectJobs(): FokosJobView[] {
+		this.checkInspect();
+		return this.#scheduler.view();
+	}
+
+	/**
+	 * Throws `partition_init_failed` when the initialization of the runtime or of the host failed,
+	 * because a table can then be missing. The host calls it before it reads its own tables for the view.
+	 */
+	checkInspect(): void {
+		const initError = this.#initError ?? this.#hostInitError?.();
+		if (initError !== undefined) {
+			throw new FokosInternalError(SHARDING_INTERNAL_CODES.partition_init_failed, {
+				message: "the initialization of the partition failed",
+				attributes: { operation: "fokosInspect", ...causeAttributes(initError) },
+			});
+		}
 	}
 
 	/** One background pass. `alarm(info)` calls this and nothing else. */

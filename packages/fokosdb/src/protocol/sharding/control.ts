@@ -197,3 +197,19 @@ export type FokosPrepareDestroyRequest = {
 };
 
 export type FokosDestroyRequest = Record<never, never>;
+
+/**
+ * One registered job of the scheduler of a partition, as `FokosShardingRuntime.inspectJobs` reads it.
+ * The read writes nothing, so a deadline that throws stays in `error` and does not mark the job.
+ */
+export type FokosJobView = {
+	name: string;
+	/** The earliest run that the scheduler knows: its scheduled run, or its own durable work. Null when it has none. */
+	dueAt: number | null;
+	/** True when the job can run now. A job that cannot run does not run when it is due. */
+	canRun: boolean;
+	/** True when the last step failed. The scheduled run is then the retry, and the own work of the job does not count. */
+	failed: boolean;
+	/** The error of a `canRun` or a `deadline` read that threw. */
+	error?: string;
+};

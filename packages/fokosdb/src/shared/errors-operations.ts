@@ -160,9 +160,14 @@ export const isFokosDBError = defineCategoryGuard<FokosDBError>(
 	FokosInternalError,
 );
 
-// Only a test RPC raises `test_rpc_disabled`, and only partitions and materialization objects exchange
-// `producer_epoch_fenced`. No FokosDB method raises them to its caller.
-const { test_rpc_disabled: _testRpcDisabled, ...CALLER_VALIDATION_CODES } = VALIDATION_CODES;
+// Only a test RPC raises `test_rpc_disabled`, only `fokosInspect` raises `inspect_request_invalid`, and
+// only partitions and materialization objects exchange `producer_epoch_fenced`. No FokosDB method raises
+// them to its caller.
+const {
+	test_rpc_disabled: _testRpcDisabled,
+	inspect_request_invalid: _inspectRequestInvalid,
+	...CALLER_VALIDATION_CODES
+} = VALIDATION_CODES;
 const { producer_epoch_fenced: _producerEpochFenced, ...CALLER_CONFLICT_CODES } = CONFLICT_CODES;
 
 /**

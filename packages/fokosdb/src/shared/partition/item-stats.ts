@@ -398,6 +398,51 @@ export class ItemStats {
 		}
 	}
 
+	/**
+	 * The broken rules of the buckets, for `fokosInspect`. The facts of each bucket must equal the facts
+	 * of the items in its key range, no item can be below the lowest bucket of its routingHash, and a
+	 * hash leaf keeps at most one bucket for each routingHash. A routingHash with no bucket is not
+	 * checked here, because a hash leaf can keep no bucket for it. It reads each item of a routingHash with
+	 * buckets one time, and it writes nothing.
+	 */
+	selfCheck(): string[] {
+		const rows = this.#storage.sql
+			.exec<
+				BucketRow & { routing_hash: ArrayBuffer }
+			>(`SELECT routing_hash, lower_hk, lower_sk, ${COLUMNS} FROM item_stats ORDER BY routing_hash, lower_hk, lower_sk`)
+			.toArray();
+		// A partition with no identity has no bucket, and the leaf kind of such a partition cannot be read.
+		const rangeLeaf = rows.length > 0 && this.#opts.isRangeLeaf();
+		const violations: string[] = [];
+		for (let i = 0; i < rows.length; i++) {
+			const row = rows[i];
+			const routingHash = asRoutingHash(new Uint8Array(row.routing_hash));
+			const bound = boundOf(row);
+			const where = `item_stats: routingHash ${routingHash.toHex()} bucket (${bound.hk.toHex()}, ${bound.sk.toHex()})`;
+			const previous = rows[i - 1];
+			const first = previous === undefined || !sameKey(asRoutingHash(new Uint8Array(previous.routing_hash)), routingHash);
+			if (first && this.#opts.items.countItems(routingHash, null, bound, 1) > 0) {
+				violations.push(`${where}: an item is below the lowest bucket of its routingHash`);
+			}
+			if (!first && !rangeLeaf) {
+				violations.push(`${where}: a hash leaf has more than one bucket for the routingHash`);
+			}
+			const next = rows[i + 1];
+			const end = next !== undefined && sameKey(asRoutingHash(new Uint8Array(next.routing_hash)), routingHash) ? boundOf(next) : null;
+			const stored = factsOfRow(row);
+			const counted = this.#opts.items.countFacts(routingHash, bound, end);
+			if (FACT_NAMES.some((name) => stored[name] !== counted[name])) {
+				violations.push(`${where}: the facts ${JSON.stringify(stored)} disagree with the items ${JSON.stringify(counted)}`);
+			}
+		}
+		return violations;
+	}
+
+	/** True when `routingHash` has at least one bucket. */
+	hasBucket(routingHash: RoutingHash): boolean {
+		return this.#storage.sql.exec(`SELECT 1 FROM item_stats WHERE routing_hash = ?1 LIMIT 1`, routingHash).toArray().length > 0;
+	}
+
 	/** Deletes the buckets of `routingHash`, one key range of the primary key. */
 	remove(routingHash: RoutingHash): void {
 		this.#storage.sql.exec(`DELETE FROM item_stats WHERE routing_hash = ?1`, routingHash);
