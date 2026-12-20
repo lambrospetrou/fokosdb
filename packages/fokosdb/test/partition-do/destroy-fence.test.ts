@@ -74,9 +74,8 @@ describe.concurrent("FokosDBPartitionDO — the status action", () => {
 	});
 
 	it("reports every target of a split, with its initialization state and its import state", async ({ expect }) => {
-		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
-		await partition.triggerHashSplit();
-		await partition.awaitSplitCompleted();
+		const partition = makePartition({ hashSplitN: 2 });
+		await partition.splitHash();
 
 		const entries = (await callFokosRpc(partition.stub, "status", { protocol: FOKOS_PROTOCOL_LEVEL })).split;
 		expect(entries).toHaveLength(2);
@@ -124,8 +123,8 @@ describe.concurrent("FokosDBPartitionDO — the status action", () => {
 
 describe("FokosDBPartitionDO — the prepareDestroy action", () => {
 	it("sets the fence, cancels the alarm, and adds no target when the DO wakes", async ({ expect }) => {
-		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
-		await partition.triggerHashSplit();
+		const partition = makePartition({ hashSplitN: 2 });
+		await partition.requestSplit();
 
 		await callFokosRpc(partition.stub, "prepareDestroy", { protocol: FOKOS_PROTOCOL_LEVEL });
 
@@ -200,7 +199,7 @@ describe("FokosDBPartitionDO — the prepareDestroy action", () => {
 	});
 
 	it("waits for the target RPC a source step is parked in, and lets no transition follow it", async ({ expect }) => {
-		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 		const children = partition.hashChildren().map((c) => c.controlled);
 		for (const child of children) {
 			await child.testHoldInit();
@@ -213,7 +212,7 @@ describe("FokosDBPartitionDO — the prepareDestroy action", () => {
 		const initCalls = async () => (await Promise.all(children.map((c) => c.testInitCalls()))).reduce((a, b) => a + b, 0);
 
 		try {
-			await partition.triggerHashSplit();
+			await partition.requestSplit();
 			// The background pass of the parent is now inside the child call and cannot take its next step.
 			await vi.waitFor(async () => expect(await initCalls()).toBeGreaterThan(0), { timeout: 5000, interval: 10 });
 

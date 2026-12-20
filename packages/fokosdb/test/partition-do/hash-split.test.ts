@@ -203,7 +203,9 @@ describe("FokosDBPartitionDO - splitting", () => {
 
 	it("runs PRAGMA optimize on each child after its import", async ({ expect }) => {
 		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
-		await partition.splitHash();
+		// The children must import rows, so the split comes from filler writes.
+		await partition.triggerHashSplit();
+		await partition.awaitSplitCompleted();
 
 		for (const child of await partition.children()) {
 			const analyzed = await runInDurableObject(child.stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) =>
@@ -240,8 +242,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		// One completed two-child split serves all three tests; each writes or reads a key of its own.
 		let partition: TestPartition;
 		beforeAll(async () => {
-			partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
-			// Trigger the split condition and drain the tree so all migrations complete.
+			partition = makePartition({ hashSplitN: 2 });
 			await partition.splitHash();
 		});
 
@@ -380,7 +381,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		const HASH_SPLIT_N = 4;
 		let partition: TestPartition;
 		beforeAll(async () => {
-			partition = makePartition({ hashSplitN: HASH_SPLIT_N, hashSplitConditions: { maxSizeMb: 1 } });
+			partition = makePartition({ hashSplitN: HASH_SPLIT_N });
 			await partition.splitHash();
 		});
 
@@ -475,7 +476,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 
 	describe("migration", () => {
 		it("migrates each item to exactly one child and preserves reads through the parent", async ({ expect }) => {
-			const partition = makePartition({ hashSplitN: 10, hashSplitConditions: { maxSizeMb: 1 } });
+			const partition = makePartition({ hashSplitN: 10 });
 			const { ctx, rpc } = partition;
 
 			// Seed items with varied hash keys so they spread across children.
@@ -491,8 +492,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 				await rpc.apiPutItem(ctx, item);
 			}
 
-			// Trigger the split condition.
-			await partition.triggerHashSplit();
+			await partition.requestSplit();
 			await partition.runAlarm();
 			await partition.awaitSplitStarted();
 
@@ -575,7 +575,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		});
 
 		it("arms TTL deletion after child migration completes", { concurrent: false }, async ({ expect }) => {
-			const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+			const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 			await partition.put({ hashKey: kb("ttl-migration"), sortKey: kb("sk"), data: "value", kind: "text" });
 
 			let children: TestPartition[] = [];
@@ -587,7 +587,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 				return count;
 			};
 			await withMigrationHeld(partition, async (waitForAllChildRequests) => {
-				await partition.triggerHashSplit();
+				await partition.requestSplit();
 				await partition.awaitSplitStarted();
 				await waitForAllChildRequests();
 				children = await partition.children();
@@ -608,15 +608,15 @@ describe("FokosDBPartitionDO - splitting", () => {
 		});
 
 		it("putItem is rejected while migration is in progress", { concurrent: false }, async ({ expect }) => {
-			const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+			const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 			await partition.put({ hashKey: kb("key1"), sortKey: kb("sk"), data: "value1", kind: "text" });
 
-			// Install the RPC delay before the write that triggers the split.
+			// Install the RPC delay before the split request.
 			// Each child must read transaction metadata from the parent before it completes.
 			// Holding that response keeps the production migration pending while requests run.
 			// The original RPC executes after release, without changing its result.
 			await withMigrationHeld(partition, async (waitForAllChildRequests) => {
-				await partition.triggerHashSplit();
+				await partition.requestSplit();
 				await partition.awaitSplitStarted();
 				// `restoreMocks` in vitest.config.ts makes this call around each test of the isolate. The
 				// hold is a field of the source instance, thus the call must not release it.
@@ -643,7 +643,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		});
 
 		it("getItem on a child reads through to the parent while migration is in progress", { concurrent: false }, async ({ expect }) => {
-			const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+			const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 			const { ctx, rpc } = partition;
 
 			const seedItems = [
@@ -656,7 +656,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 
 			// Install the migration RPC delay before triggering the split.
 			await withMigrationHeld(partition, async (waitForAllChildRequests) => {
-				await partition.triggerHashSplit();
+				await partition.requestSplit();
 				await partition.awaitSplitStarted();
 				await waitForAllChildRequests();
 

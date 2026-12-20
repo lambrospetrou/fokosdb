@@ -30,8 +30,7 @@ import type { FokosDBMaterializationDO } from "../../src/server/materialization/
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
 import type { FokosDBPartitionDO, PartitionOps } from "../../src/server/do-partition.js";
-import type { FokosAdminTarget } from "../../src/protocol/sharding/control.js";
-import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
+import type { FokosAdminTarget, RepartitionKind } from "../../src/protocol/sharding/control.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { isHashPartition, PartitionIdHelper } from "../../src/sharding/partition-id.js";
@@ -147,14 +146,14 @@ export async function repartitionStatus(stub: FokosRpcTarget, ctx: FokosDBRouteC
 	return await callFokosRpc(stub, "repartitionStatus", { ...adminRequestTo(ctx), at: at ?? { kind: "partition", ref: refOf(ctx) } });
 }
 
-/** Sends an admin `requestRepartition` for the promotion of `hashKey` to the partition of `ctx`. */
-export async function requestPromotion(stub: FokosRpcTarget, ctx: FokosDBRouteContext, hashKey: KeyBytes) {
-	return await callFokosRpc(stub, "requestRepartition", {
-		...adminRequestTo(ctx),
-		repartition: "key_promotion",
-		at: { kind: "hash_leaf", hashKey },
-		origin: "admin",
-	});
+/** Sends an admin `requestRepartition` of `repartition` at `at` to the partition of `ctx`. */
+export async function requestRepartition(
+	stub: FokosRpcTarget,
+	ctx: FokosDBRouteContext,
+	repartition: RepartitionKind,
+	at: FokosAdminTarget,
+) {
+	return await callFokosRpc(stub, "requestRepartition", { ...adminRequestTo(ctx), repartition, at, origin: "admin" });
 }
 
 /**

@@ -26,7 +26,7 @@ import {
 } from "../../src/sharding/index-server.js";
 import { DEFAULT_RUNTIME_CONFIG } from "../../src/sharding/runtime-config.js";
 import { kb } from "../partition-do/helpers.js";
-import { makeTriggeredRangeRoot } from "../partition-do/partition-harness.js";
+import { makeSplitRangeRoot } from "../partition-do/partition-harness.js";
 import type { CounterPartitionDO } from "../sharding/counter-host.js";
 import { makeCounterTable, stub } from "../sharding/counter-table.js";
 import { propertyRuns } from "./harness.js";
@@ -100,8 +100,7 @@ describe("Property: belongsToTarget and resolveOwner agree", () => {
 	});
 
 	it("routes and filters every sort key to the same child of a range split", { timeout: PROPERTY_TIMEOUT_MS }, async () => {
-		const { root } = await makeTriggeredRangeRoot(4);
-		await root.awaitSplitCompleted();
+		const { root } = await makeSplitRangeRoot(4);
 
 		await runInDurableObject(root.stub, (instance: FokosDBPartitionDO, state: DurableObjectState) => {
 			const keys = arbKeyText.map((sk) => ({ hashKey: kb("alice"), sortKey: kb(sk) }));

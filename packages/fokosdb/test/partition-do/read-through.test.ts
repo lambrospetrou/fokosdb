@@ -25,7 +25,7 @@ import {
 	drainUntil,
 	FINISHED,
 	makePartition,
-	makeTriggeredRangeRoot,
+	makeSplitRangeRoot,
 	withMigrationHeld,
 	rangeOf,
 	type TestPartition,
@@ -61,7 +61,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 	// The two hash-split tests exercise the same two-child topology, so the split runs once.
 	let shared: { partition: TestPartition; children: TestPartition[]; repartitionId: string };
 	beforeAll(async () => {
-		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const partition = makePartition({ hashSplitN: 2 });
 		await partition.put({ hashKey: kb("hk"), sortKey: kb("sk"), data: "v", kind: "text" as const });
 		await partition.put({ hashKey: kb("alpha"), sortKey: kb("s1"), data: "alpha-value", kind: "text" as const });
 		const children = await partition.splitHash();
@@ -181,7 +181,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 		// Split with the child transaction-metadata responses held: the children have pulled their items
 		// but not yet the promoted-key forward pointers, which is exactly the window the defect lives in.
 		await withMigrationHeld(partition, async (waitForAllChildRequests) => {
-			await partition.triggerHashSplit();
+			await partition.requestSplit();
 			await partition.awaitSplitStarted();
 			await waitForAllChildRequests();
 
@@ -241,8 +241,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 	});
 
 	it("clips a range child's query to the slice it owns", async () => {
-		const { root, sks } = await makeTriggeredRangeRoot(2);
-		await root.awaitSplitCompleted();
+		const { root, sks } = await makeSplitRangeRoot(2);
 		const children = await root.children();
 		const repartitionId = await root.splitRepartitionId();
 

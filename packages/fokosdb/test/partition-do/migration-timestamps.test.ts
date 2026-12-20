@@ -5,7 +5,7 @@ import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 import { kb } from "./helpers.js";
-import { makePartition, makeRangeRoot, PROMOTION_TEST_MAX_SIZE_MB, type TestPartition, rangeOf } from "./partition-harness.js";
+import { makePartition, makeRangeRoot, type TestPartition, rangeOf } from "./partition-harness.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
 
 // The seeded state migration has to carry: a marker item whose read watermark is above its write
@@ -61,7 +61,7 @@ async function storeStateOf(node: TestPartition, marker: { hk: KeyBytes; sk: Key
 
 describe.concurrent("FokosDBPartitionDO — migration carries item timestamps and deletion metadata", () => {
 	it("a hash split copies both item timestamps and both deletion-metadata values", async () => {
-		const root = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const root = makePartition({ hashSplitN: 2 });
 		const marker = { hk: kb("marker"), sk: kb("sk") };
 		const seeded = await seedForMigration(root, marker, { hk: kb("victim"), sk: kb("sk") });
 		expect(seeded.row).toMatchObject({ last_read_ts: SEED.readTs, last_write_ts: SEED.writeTs });
@@ -90,7 +90,7 @@ describe.concurrent("FokosDBPartitionDO — migration carries item timestamps an
 	});
 
 	it("a child keeps the inherited timestamps and metadata after it starts serving traffic", async () => {
-		const root = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const root = makePartition({ hashSplitN: 2 });
 		const marker = { hk: kb("marker"), sk: kb("sk") };
 		const seeded = await seedForMigration(root, marker, { hk: kb("victim"), sk: kb("sk") });
 
@@ -115,7 +115,6 @@ describe.concurrent("FokosDBPartitionDO — migration carries item timestamps an
 	it("a range promotion copies both item timestamps and both deletion-metadata values", async () => {
 		const hash = makePartition({
 			hashSplitN: 2,
-			hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB },
 			rangeSplitN: 2,
 			rangeSplitConditions: { maxSizeMb: 500 },
 		});
@@ -123,7 +122,7 @@ describe.concurrent("FokosDBPartitionDO — migration carries item timestamps an
 		const marker = { hk: kb("hot"), sk: kb("marker") };
 		const seeded = await seedForMigration(hash, marker, { hk: kb("victim"), sk: kb("sk") });
 
-		await hash.triggerPromotion("hot");
+		await hash.promote("hot");
 		const rangeRoot = await hash.awaitPromoted("hot");
 
 		const onRoot = await storeStateOf(rangeRoot, marker);

@@ -80,24 +80,13 @@ function insertCommittedToken(db: FokosDB, instance: FokosDBTransactionCoordinat
 	);
 }
 
-/**
- * Queues a hash split of the coordinator. The coordinator must already hold its identity. A split
- * needs two routingHashes, so the helper adds a committed token of its own.
- */
+/** Queues a hash split of the coordinator with an admin request. */
 async function queueCoordinatorSplit(db: FokosDB, coordinator: FokosDBRouteContext): Promise<void> {
-	await runInDurableObject(
-		coordinatorStub(coordinator.doName),
-		async (instance: FokosDBTransactionCoordinatorDO, state: DurableObjectState) => {
-			insertCommittedToken(db, instance, state, `tc-split-filler-${crypto.randomUUID()}`);
-			const size = vi.spyOn(state.storage.sql, "databaseSize", "get").mockReturnValue(Number.MAX_SAFE_INTEGER);
-			try {
-				fokosOf(instance).requestSplitEvaluation();
-				await vi.waitFor(() => expect(fokosOf(instance).lifecycle().activeRepartition).not.toBeNull(), { timeout: 5_000, interval: 10 });
-			} finally {
-				size.mockRestore();
-			}
-		},
-	);
+	const result = await db.admin.repartition({
+		kind: "hash_split",
+		target: { group: "coordinators", partitionId: coordinator.partitionId },
+	});
+	expect(result).toMatchObject({ queued: true });
 }
 
 /** True when `routingHash` is inside the routingHash interval `[start, end)`. */

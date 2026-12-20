@@ -176,12 +176,12 @@ describe.concurrent("FokosDBPartitionDO — promotion cutover and routing", () =
 	}
 
 	it("moves a lock that a prepare took before the promotion, and the range root commits it", async () => {
-		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
+		const partition = makePartition({ ns: CONTROLLED_NS });
 		const rangeRoot = partition.rangeRoot("alice");
 		await keepTestLocks(partition, rangeRoot);
 
 		const prepared = await prepareAlice(partition);
-		await partition.triggerPromotion("alice");
+		await partition.promote("alice");
 		expect((await partition.awaitPromoted("alice")).doName).toBe(rangeRoot.doName);
 
 		await commitAliceOnRangeRoot(partition, rangeRoot, prepared);
@@ -619,13 +619,11 @@ describe.concurrent("FokosDBPartitionDO — the Bloom step of the transaction sh
 	};
 
 	it("jumps from the hash root to the range owner of a promoted key in one forward", async () => {
-		const partition = await splitHashOnce({ rangeSplitN: 2, rangeSplitConditions: { maxSizeMb: 1 } });
+		const partition = await splitHashOnce({ rangeSplitN: 2 });
 		// A depth-1 hash leaf promotes `alice`, and the range tree of `alice` grows to depth 2.
 		await partition.promote("alice");
 		const rangeRoot = await (await partition.childOwning("alice")).awaitPromoted("alice");
-		await rangeRoot.triggerRangeSplit((i) => `sk${String(i).padStart(3, "0")}`);
-		await rangeRoot.awaitSplitCompleted();
-		const leftChild = (await rangeRoot.children()).find((c) => rangeOf(c.ctx).startBoundary === null)!;
+		const leftChild = (await rangeRoot.splitRange("sk")).find((c) => rangeOf(c.ctx).startBoundary === null)!;
 		const owner = (await leftChild.splitRange("aa")).find((c) => rangeOf(c.ctx).startBoundary === null)!;
 
 		// One read goes through the hash leaf, the range root, and the depth-1 range child. The hash root

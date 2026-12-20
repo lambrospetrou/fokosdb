@@ -67,7 +67,7 @@ async function moveImportOn(target: TestPartition, change: Partial<FokosImportRe
 /**
  * The hash child that will own `hashKey`, resolved before the split starts.
  *
- * The hold must go in before the crossing write, so the test cannot wait for the split status to
+ * The hold must go in before the split request, so the test cannot wait for the split status to
  * name the children. The child index is deterministic, so the test does not need that status.
  */
 function ownerOf(parent: TestPartition, hashKey: string): TestPartition {
@@ -77,7 +77,7 @@ function ownerOf(parent: TestPartition, hashKey: string): TestPartition {
 
 /** A parent holding one item under `HELD_KEY`, ready to split, plus the child that will own the key. */
 async function partitionWithHeldKey(): Promise<{ parent: TestPartition; child: TestPartition }> {
-	const parent = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+	const parent = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 	await parent.put({ hashKey: kb(HELD_KEY), sortKey: kb("sk"), data: "owned-by-a-child", kind: "text" });
 	return { parent, child: ownerOf(parent, HELD_KEY) };
 }
@@ -87,7 +87,7 @@ describe("FokosDBPartitionDO — a migration page that outlives its import recor
 		const { parent, child } = await partitionWithHeldKey();
 
 		await withPullHeld(parent, { target: child, stream: "items" }, async ({ waitForHold, release }) => {
-			await parent.triggerHashSplit();
+			await parent.requestSplit();
 			await waitForHold();
 			// Another loop finished the whole import. This page would now re-insert rows for which the
 			// active child can already have served a delete.
@@ -104,7 +104,7 @@ describe("FokosDBPartitionDO — a migration page that outlives its import recor
 		const { parent, child } = await partitionWithHeldKey();
 
 		await withPullHeld(parent, { target: child, stream: "items" }, async ({ waitForHold, release }) => {
-			await parent.triggerHashSplit();
+			await parent.requestSplit();
 			await waitForHold();
 			// The other loop committed past the whole items stream while this page was on the wire.
 			await moveImportOn(child, { cursor: { phase: "host", inner: { stream: "pending_tx", cursor: null } } });
@@ -134,7 +134,7 @@ describe("FokosDBPartitionDO — a migration page that outlives its import recor
 			);
 		});
 		await withPullHeld(parent, { target: child, stream: "pending_tx" }, async ({ waitForHold, release }) => {
-			await parent.triggerHashSplit();
+			await parent.requestSplit();
 			await waitForHold();
 			await moveImportOn(child, { state: "imported", cursor: null });
 			await release();

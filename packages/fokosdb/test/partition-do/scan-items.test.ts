@@ -176,10 +176,10 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 	});
 
 	it("refuses a descending walk across routingHashes on an importing child, before the source reads", { concurrent: false }, async () => {
-		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 		await putAll(partition, KEYS);
 		await withMigrationHeld(partition, async (waitForAllChildRequests) => {
-			await partition.triggerHashSplit();
+			await partition.requestSplit();
 			await partition.awaitSplitStarted();
 			await waitForAllChildRequests();
 			for (const child of await partition.children()) {
