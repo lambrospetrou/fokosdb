@@ -126,7 +126,19 @@ import {
 import { FokosTransactionCancelledError, TRANSACTION_CANCELLED_CODES, withExpressionErrors } from "../shared/errors-operations.js";
 import invariant from "../shared/invariant.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceResolver } from "../shared/namespaces.js";
-import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
+import { SHARDING_UNAVAILABLE_CODES, SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
+import { adminTargetRef } from "../sharding/partition-id.js";
+import type { FokosAdminTarget } from "../protocol/sharding/control.js";
+import {
+	publicStatus,
+	type FokosDBAdmin,
+	type KeyTarget,
+	type PartitionTarget,
+	type RepartitionRequest,
+	type RepartitionResult,
+	type RepartitionStatus,
+	type StatusTarget,
+} from "./admin.js";
 import { KeyCodec, KeyPairMap } from "../sharding/key-codec.js";
 import { attachRouting, routedError } from "../sharding/envelope.js";
 import type { FokosPublicRouting } from "../sharding/runtime-types.js";
@@ -506,6 +518,11 @@ function validateRetryOptions(retry: Required<FokosDBRetryOptions>): void {
 	}
 }
 
+/** An explicit target, or a key target with the sort key of an item. */
+type AdminTarget = PartitionTarget | (KeyTarget & { sortKey?: SortKey });
+
+const adminInvalid = (message: string) => new FokosValidationError(SHARDING_VALIDATION_CODES.admin_repartition_invalid, { message });
+
 /**
  * The client of one table. `Ops` lists the custom operations of the partition class of the table, for
  * `callPartition`. The default has none.
@@ -531,6 +548,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	#gsis = new Map<string, FokosShardingClient<FokosDBPolicy, PartitionOps>>();
 	/** The routingHash seed resolver of the deployment, from `routingHashBaseSeed`. */
 	#seedResolver: RoutingHashSeedResolver;
+	#admin?: FokosDBAdmin;
 	/** Finds each namespace of the table in `namespaces` of the options. */
 	readonly #namespaces: FokosNamespaceResolver;
 
@@ -831,6 +849,78 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	 */
 	async destroy(): Promise<{ ok: true }> {
 		return await withFokosErrors(async () => await this.#destroy());
+	}
+
+	/** The operator API of the table. An admin repartition is permanent, the same as an automatic one. */
+	get admin(): FokosDBAdmin {
+		return (this.#admin ??= {
+			repartition: async (req) => await withFokosErrors(async () => await this.#repartition(req)),
+			repartitionStatus: async (target) => await withFokosErrors(async () => await this.#repartitionStatus(target)),
+		});
+	}
+
+	async #repartition(req: RepartitionRequest): Promise<RepartitionResult> {
+		let target: AdminTarget;
+		let item = false;
+		switch (req.kind) {
+			case "hash_split":
+				target = req.target;
+				break;
+			case "key_promotion":
+				target = { hashKey: req.hashKey };
+				break;
+			case "range_split":
+				target = req.target;
+				item = true;
+				break;
+			default:
+				throw adminInvalid(`the repartition kind ${String((req as { kind: unknown }).kind)} is not known`);
+		}
+		const { client, at } = this.#adminTarget(target, item);
+		// The policy does not retry a transient fault. The partition can queue the row before the fault, and
+		// a second split by key can then split a child of the first split.
+		const { ref, ...result } = await client.sendAdmin(
+			"requestRepartition",
+			{ at, repartition: req.kind, origin: "admin" },
+			{ retry: this.#retryPolicy(false) },
+		);
+		return { ...result, kind: req.kind, partitionId: ref.partitionId } as RepartitionResult;
+	}
+
+	async #repartitionStatus(target: StatusTarget): Promise<RepartitionStatus> {
+		const item = "hashKey" in target && target.sortKey !== undefined;
+		const { client, at } = this.#adminTarget(target, item);
+		const status = await client.sendAdmin("repartitionStatus", { at }, { retry: this.#retryPolicy(true) });
+		if (status === null) {
+			invariant(at.kind === "partition", "fokos/client: only a partition target can be not found");
+			return { exists: false, partitionId: at.ref.partitionId };
+		}
+		return publicStatus(status);
+	}
+
+	/**
+	 * The sharding client and the `at` of a target. The `group` of an explicit target selects its shard
+	 * group. A key target is in the data shard group: the owner of its item when `item`, else its hash leaf. An
+	 * unknown `group`, or a key target in the coordinator shard group, throws `admin_repartition_invalid`,
+	 * because the request would then go to another partition than the caller wants.
+	 */
+	#adminTarget(target: AdminTarget, item: boolean) {
+		const group: unknown = (target as { group?: unknown }).group;
+		const key = "hashKey" in target;
+		if (group !== undefined && group !== "data" && (group !== "coordinators" || key)) {
+			throw adminInvalid(`the shard group ${JSON.stringify(group)} does not take this target`);
+		}
+		if (!key) {
+			const client = group === "coordinators" ? this.#coordinators : this.#partitions;
+			return { client, at: { kind: "partition", ref: adminTargetRef(client.shardGroup, target) } as const };
+		}
+		validateItemKeys(target.hashKey, target.sortKey);
+		const hashKey = encodeHashKey(target.hashKey, this.#limits);
+		const expected = target.expectedPartitionId === undefined ? {} : { expectedPartitionId: target.expectedPartitionId };
+		const at: FokosAdminTarget = item
+			? { kind: "item_owner", hashKey, sortKey: encodeSortKey(target.sortKey, this.#limits), ...expected }
+			: { kind: "hash_leaf", hashKey, ...expected };
+		return { client: this.#partitions, at };
 	}
 
 	async #putItem(opts: PutItemOptions): Promise<PutItemResult> {
