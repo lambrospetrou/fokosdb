@@ -780,6 +780,8 @@ export type FokosOperation<Req, Res, S extends FokosSpan = FokosSpan> = FokosOpe
 destroy fence, and "allow" answers there. It is a value and not a flag, as `whileMigrating` is, so a later value is an
 additive change. Each gate is optional or has a default, so a later gate is a new optional field (section 4.3.2).
 
+`docs/agent-plans/2026-12-06-admin-repartition.md` (section 4.2.10) removes `whileDestroying`.
+
 Examples, with FokosDB operations:
 
 ```ts
