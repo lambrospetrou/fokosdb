@@ -16,6 +16,9 @@ import {
 } from "./hash-primitives.js";
 import type { FokosShardingRpc, RouteKey } from "./repartition-types.js";
 import type {
+	FokosAdminAction,
+	FokosAdminActionRequest,
+	FokosAdminTarget,
 	FokosImportState,
 	FokosPromotionsCursor,
 	FokosPromotionsPage,
@@ -24,7 +27,14 @@ import type {
 	FokosStatusEntry,
 	RepartitionKind,
 } from "../protocol/sharding/control.js";
-import { isRangePartition, resolveDescendantHashPartitionContext, resolveRangePartitionContext } from "./partition-id.js";
+import {
+	decodeTargetRef,
+	isHashPartition,
+	isRangePartition,
+	PartitionIdHelper,
+	resolveDescendantHashPartitionContext,
+	resolveRangePartitionContext,
+} from "./partition-id.js";
 import { refOf } from "./route-context.js";
 import type { FokosPartitionRef, FokosRangeConfig, FokosRouteContext, FokosTopology } from "../protocol/sharding/route-context.js";
 import { nextRoutingHash, storagePositionOf } from "./storage-position.js";
@@ -162,6 +172,9 @@ function awaitingData(e: unknown): boolean {
 
 /** The empty key: the minimum `hk` or `sk` of a position. */
 const NO_KEY = KeyCodec.encodeOptional(undefined);
+
+/** A range lookup that finds nothing. With it, `#resolveKey` resolves in the hash tree only. */
+const NO_RANGE_LOOKUP: RangeLookup = () => null;
 
 /**
  * The caller side of one shard group. It resolves the entry partition of a request, gets the stub,
@@ -453,20 +466,107 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 		opts?: FokosCallOptions,
 	): Promise<FokosCallResult<Ops[K]["res"]>> {
 		const cost: FokosCallCost = { clientRpcs: 0, totalForwardCount: 0 };
+		try {
+			const result = await this.#attempts(entry, opts?.retry ?? this.#retry, async (target) => {
+				cost.clientRpcs += 1;
+				const stub = this.#stub(target, target.doName) as unknown as OperationStub;
+				try {
+					const envelope = (await stub[op](target, req)) as FokosEnvelope<Ops[K]["res"]>;
+					cost.totalForwardCount += envelope.routing.forwardCount;
+					return envelope;
+				} catch (e) {
+					cost.totalForwardCount += routedError(e)?.routing.forwardCount ?? 0;
+					throw e;
+				}
+			});
+			return { ...this.#router.unwrap(result), ...cost };
+		} catch (e) {
+			if (typeof e === "object" && e !== null) {
+				Object.assign(e, cost);
+			}
+			throw e;
+		}
+	}
+
+	/**
+	 * Sends an admin action to the entry partition of its target, with the fallback of `send`:
+	 *
+	 * - `hash_leaf`: the deepest hash partition of the key that the topology cache knows. The client
+	 *   ignores the promotions in the cache here. The runtime forwards the request down to the hash leaf.
+	 * - `item_owner`: the deepest partition of the item that the topology cache knows. The runtime
+	 *   forwards the request down to the owner of the item.
+	 * - `partition`: for a hash target, the deepest known hash partition that holds the first key of the
+	 *   target. For a range target, the deepest known partition that holds the whole target. When that
+	 *   partition shows that the target exists, the entry is the target. Else the runtime
+	 *   forwards the request down, and it answers that the target does not exist when no partition below
+	 *   holds the target.
+	 *
+	 * Each entry comes from the cache with `speculative: false`, so it exists, except in the cache lifetime
+	 * after `destroy`. Thus no request starts a Durable Object that does not exist. When the entry is a
+	 * root, the request has the root context, so a root with no identity can store it.
+	 *
+	 * Only `opts.retry` retries. The retry policy of the client is for data operations, and a retry is
+	 * safe only for an action that gives the same result a second time. For example, a retry of a
+	 * `requestRepartition` to a key target can split a child of the first split.
+	 */
+	async sendAdmin<A extends FokosAdminAction>(
+		action: A,
+		req: Omit<FokosAdminActionRequest<A>, "protocol" | "target" | "rootContext">,
+		opts?: FokosCallOptions,
+	): Promise<FokosShardingActions[A]["res"]> {
+		return await this.#attempts(this.#adminEntry(req.at), opts?.retry, async (target) => {
+			const root = isHashPartition(target) && PartitionIdHelper.depth(target.partitionId) === 0;
+			const request = { ...req, protocol: FOKOS_PROTOCOL_LEVEL, target: refOf(target), ...(root ? { rootContext: target } : {}) };
+			return (await this.#rpc(target).fokosRpc(action, request as FokosAdminActionRequest<A>)) as FokosShardingActions[A]["res"];
+		});
+	}
+
+	#adminEntry(at: FokosAdminTarget): FokosRouteContext<TPolicy> {
+		switch (at.kind) {
+			case "hash_leaf":
+				return this.#resolveKey(this.routingHashOf(at.hashKey), NO_RANGE_LOOKUP, false, false);
+			case "item_owner":
+				return this.entryOf({ kind: "item", key: { hashKey: at.hashKey, sortKey: at.sortKey } }, { speculative: false });
+			case "partition": {
+				const target = decodeTargetRef(at.ref, this.#router.topology);
+				const entry =
+					target.kind === "hash"
+						? this.#resolveKey(target.first, NO_RANGE_LOOKUP, false, false)
+						: this.#resolveKey(
+								target.routingHash,
+								(view, cut) => rangeIntervalLookup(view, { start: target.first, end: target.end }, cut),
+								true,
+								false,
+							);
+				// The hash entry holds the first key of the target, so at the depth of the target or deeper it is
+				// the target or below it. The range entry holds the whole target. Each ancestor of a hash
+				// partition exists, but the boundaries of a range split come from the data, so only the range
+				// target itself shows that it exists.
+				const shows = target.kind === "hash" ? PartitionIdHelper.depth(entry.partitionId) >= target.depth : entry.doName === at.ref.doName;
+				return shows ? this.#targetContext(at.ref) : entry;
+			}
+		}
+	}
+
+	/**
+	 * Runs `call` at `entry`. After a miss of a topology hint, it runs `call` again at the shallower
+	 * partition that the fallback of the entry gives. When `policy` retries the error, it runs all of this
+	 * again. The error that it throws has the public form of its routing.
+	 */
+	async #attempts<T>(
+		entry: FokosRouteContext<TPolicy>,
+		policy: FokosRetryPolicy | undefined,
+		call: (target: FokosRouteContext<TPolicy>) => Promise<T>,
+	): Promise<T> {
 		// A miss at an entry from the topology moves the entry to a shallower partition. A retry of the
 		// policy starts at the entry that the last miss gave.
 		let target = entry;
 		let fallbacks = 0;
-		const attempt = async (): Promise<FokosEnvelope<Ops[K]["res"]>> => {
+		const attempt = async (): Promise<T> => {
 			for (;;) {
-				cost.clientRpcs += 1;
-				const stub = this.#stub(target, target.doName) as unknown as OperationStub;
 				try {
-					const result = (await stub[op](target, req)) as FokosEnvelope<Ops[K]["res"]>;
-					cost.totalForwardCount += result.routing.forwardCount;
-					return result;
+					return await call(target);
 				} catch (e) {
-					cost.totalForwardCount += routedError(e)?.routing.forwardCount ?? 0;
 					// Each miss is refused before any handler runs. A fallback that names the same partition
 					// again (the cut set is full) or that goes past the bound ends the fallback.
 					const fallback = this.#fallbacks.get(target);
@@ -479,23 +579,18 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 				}
 			}
 		};
-		const policy = opts?.retry ?? this.#retry;
 		try {
-			const result = policy
+			return policy
 				? await tryWhile(attempt, policy.shouldRetry, {
 						baseDelayMs: policy.baseDelayMs ?? 100,
 						maxDelayMs: policy.maxDelayMs ?? 2_000,
 						platform: this.#platform,
 					})
 				: await attempt();
-			return { ...this.#router.unwrap(result), ...cost };
 		} catch (e) {
 			const routed = routedError(e);
 			if (routed) {
 				Object.assign(routed, { routing: publicRouting(routed.routing) });
-			}
-			if (typeof e === "object" && e !== null) {
-				Object.assign(e, cost);
 			}
 			throw e;
 		}

@@ -8,6 +8,7 @@ import { PartitionIdHelper, resolveRangePartitionContext } from "./partition-id.
 import { itemSpan, hashKeyInterval } from "./storage-position.js";
 import type { FokosRouteContext } from "../protocol/sharding/route-context.js";
 import type { FokosEnvelope } from "../protocol/sharding/envelope.js";
+import type { FokosAdminTarget } from "../protocol/sharding/control.js";
 import {
 	cachedHashTopology,
 	cachedRangeTopology,
@@ -27,7 +28,13 @@ import {
 	promotedKeysBloom,
 } from "./topology-encode.js";
 import { hashDigits } from "../../test/hash-digits.js";
-import { compareRoutingHashes, routingHashInterval, routingHashOf, defaultRoutingHashSeedResolver } from "./hash-primitives.js";
+import {
+	compareRoutingHashes,
+	maxHashDepth,
+	routingHashInterval,
+	routingHashOf,
+	defaultRoutingHashSeedResolver,
+} from "./hash-primitives.js";
 
 type Ops = { op: { req: { n: number }; res: string } };
 
@@ -72,6 +79,8 @@ function setup(
 	const pending: Promise<unknown>[] = [];
 	const fetched: string[] = [];
 	const sent: string[] = [];
+	/** The DO name and the request of each `fokosRpc` call. */
+	const actions: { doName: string; req: { target: { doName: string }; rootContext?: { doName: string } } }[] = [];
 	const cache: FokosTopologyCacheOptions = {
 		fetch: async (path) => {
 			fetched.push(path);
@@ -97,6 +106,15 @@ function setup(
 					}
 					return { value: ctx.doName, routing: { servedBy: [], forwardCount: 0, servedByTruncated: false } };
 				},
+				fokosRpc: async (_action: string, req: (typeof actions)[number]["req"]) => {
+					sent.push(doName);
+					actions.push({ doName, req });
+					const error = failAt(doName);
+					if (error) {
+						throw error;
+					}
+					return null;
+				},
 			}) as unknown as DurableObjectStub,
 	});
 	const settle = async () => {
@@ -104,7 +122,7 @@ function setup(
 			await pending.shift();
 		}
 	};
-	return { shardGroup, client, cache, pending, fetched, sent, settle };
+	return { shardGroup, client, cache, pending, fetched, sent, actions, settle };
 }
 
 function shardGroupB64(shardGroup: string): string {
@@ -470,6 +488,39 @@ describe("topology cache — range entries", () => {
 		expect(t.client.entryOf({ kind: "interval", interval: hashKeyInterval(routingHash, hashKey, k("q")) }).doName).toBe(f.name("p", null));
 	});
 
+	it("sends a range partition target to the target when the cache knows it or a partition below it, else to the known partition above it", async () => {
+		const f = fixture(rangeBody);
+		const t = setup(f.bodies, undefined, {}, f.shardGroup);
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
+		await t.settle();
+		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
+		await t.settle();
+		const routingHash = routingHashOf(hashKey, f.shardGroup, defaultRoutingHashSeedResolver);
+		const ctx = (start: string | null, end: string | null) =>
+			resolveRangePartitionContext(
+				{ topology: { shardGroup: f.shardGroup } } as FokosRouteContext<null>,
+				routingHash,
+				start === null ? null : b(start),
+				end === null ? null : b(end),
+			);
+		const sends = [
+			[ctx("g", "p"), f.name("g", "p")],
+			[ctx("k", "p"), f.name("k", "p")],
+			[ctx(null, null), f.name(null, null)],
+			[ctx("k", "m"), f.name("k", "p")],
+			[ctx("a", "g"), f.name(null, "g")],
+			// A known partition below a target does not show that the target exists.
+			[ctx("g", null), f.name(null, null)],
+			[ctx(null, "p"), f.name(null, null)],
+		] as const;
+		for (const [target, entry] of sends) {
+			await t.client.sendAdmin("repartitionStatus", {
+				at: { kind: "partition", ref: { doName: target.doName, partitionId: target.partitionId } },
+			});
+			expect(t.actions.at(-1)?.doName).toBe(entry);
+		}
+	});
+
 	it("resolves a position like a key in the range tree, and a position with no hk to the first range partition", async () => {
 		const f = fixture(rangeBody);
 		const t = setup(f.bodies, undefined, {}, f.shardGroup);
@@ -581,5 +632,99 @@ describe("topology cache — range entries", () => {
 		} else {
 			expect(doName).toBe(PartitionIdHelper.hashId(shardGroup, childOf(shardGroup, hashKey).root).doName);
 		}
+	});
+});
+
+describe("topology cache — the entry of an admin action", () => {
+	const hashKey = KeyCodec.encode("alpha");
+	const status = (t: ReturnType<typeof setup>, at: FokosAdminTarget) => t.client.sendAdmin("repartitionStatus", { at });
+	const partition = (doName: string, partitionId: string): FokosAdminTarget => ({ kind: "partition", ref: { doName, partitionId } });
+
+	it("sends a key target to its known hash partition, also when the routingHash is promoted, and a root with its context", async () => {
+		const shardGroup = newShardGroup();
+		const { root, child } = childOf(shardGroup, hashKey);
+		const routingHash = routingHashOf(hashKey, shardGroup, defaultRoutingHashSeedResolver);
+		const t = setup(
+			new Map([[GET, () => hashBody({ version: 1, splits: [rootId(root)], promoted: [routingHash] })]]),
+			undefined,
+			{},
+			shardGroup,
+		);
+		const rootName = PartitionIdHelper.hashId(shardGroup, root).doName;
+		await status(t, { kind: "hash_leaf", hashKey });
+		expect(t.actions[0]).toMatchObject({ doName: rootName, req: { target: { doName: rootName }, rootContext: { doName: rootName } } });
+		await t.settle();
+		await status(t, { kind: "hash_leaf", hashKey });
+		const childName = PartitionIdHelper.hashId(shardGroup, root, [child]).doName;
+		expect(t.actions[1].doName).toBe(childName);
+		expect(t.actions[1].req.rootContext).toBeUndefined();
+	});
+
+	it("sends a hash partition target to the target when the cache knows it or a partition below it, else to the known partition above it", async () => {
+		const shardGroup = newShardGroup();
+		const { root, child } = childOf(shardGroup, hashKey);
+		const routingHash = routingHashOf(hashKey, shardGroup, defaultRoutingHashSeedResolver);
+		const t = setup(new Map([[GET, () => hashBody({ version: 1, splits: [rootId(root)] })]]), undefined, {}, shardGroup);
+		t.client.entryOf(itemSpan({ hashKey, sortKey: NO_SORT_KEY }));
+		await t.settle();
+		const hash = (path: number[]) => PartitionIdHelper.hashId(shardGroup, root, path);
+		const range = resolveRangePartitionContext({ topology: { shardGroup } } as FokosRouteContext<null>, routingHash, null, null);
+		// The cache knows the children of the root. A target below a child goes to the child, and the child
+		// forwards it. The child and the root exist, so they get the request directly. A range target of a
+		// routingHash with no known promotion goes to the hash leaf of that routingHash.
+		const sends = [
+			[hash([child, 1]), hash([child])],
+			[hash([child]), hash([child])],
+			[hash([1 - child]), hash([1 - child])],
+			[hash([]), hash([])],
+			[{ doName: range.doName, opaque: range.partitionId }, hash([child])],
+		] as const;
+		for (const [target, entry] of sends) {
+			await status(t, partition(target.doName, target.opaque));
+			expect(t.actions.at(-1)?.doName).toBe(entry.doName);
+		}
+		expect(t.actions.map((a) => a.req.rootContext?.doName)).toEqual([undefined, undefined, undefined, hash([]).doName, undefined]);
+	});
+
+	it("refuses a target reference that does not decode, that is outside the topology, or whose DO name is not the name of its ID", async () => {
+		const shardGroup = newShardGroup();
+		const t = setup(new Map(), undefined, {}, shardGroup);
+		const root = PartitionIdHelper.hashId(shardGroup, 0);
+		const deep = PartitionIdHelper.hashId(
+			shardGroup,
+			0,
+			Array.from({ length: maxHashDepth(2, 2) + 1 }, () => 0),
+		);
+		for (const at of [
+			partition(root.doName, "zz"),
+			partition(PartitionIdHelper.hashId(shardGroup, 2).doName, PartitionIdHelper.hashId(shardGroup, 2).opaque),
+			partition(PartitionIdHelper.hashId(shardGroup, 0, [1]).doName, root.opaque),
+			partition(deep.doName, deep.opaque),
+		]) {
+			await expect(status(t, at)).rejects.toMatchObject({ code: "admin_repartition_invalid" });
+		}
+		expect(t.sent).toEqual([]);
+	});
+
+	it("falls back to the root after a miss at a known hash partition", async () => {
+		const shardGroup = newShardGroup();
+		const { root, child } = childOf(shardGroup, hashKey);
+		const childName = PartitionIdHelper.hashId(shardGroup, root, [child]).doName;
+		const missing = new FokosInternalError(SHARDING_ROUTING_CODES.hash_partition_not_initialized, {
+			message: "no identity",
+			attributes: { doName: childName },
+		});
+		const t = setup(
+			new Map([[GET, () => hashBody({ version: 1, splits: [rootId(root)] })]]),
+			(doName) => (doName === childName ? missing : null),
+			{},
+			shardGroup,
+		);
+		t.client.entryOf(itemSpan({ hashKey, sortKey: NO_SORT_KEY }));
+		await t.settle();
+		const rootName = PartitionIdHelper.hashId(shardGroup, root).doName;
+		await status(t, { kind: "hash_leaf", hashKey });
+		expect(t.actions.map((a) => a.doName)).toEqual([childName, rootName]);
+		expect(t.actions[1].req.rootContext?.doName).toBe(rootName);
 	});
 });
