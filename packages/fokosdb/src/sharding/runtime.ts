@@ -9,13 +9,13 @@
  * forwarding decision, and the Durable Object alarm. The host keeps its storage, its RPC surface, and
  * its data semantics.
  */
-import { FokosError, FokosInternalError, FokosUnavailableError } from "../shared/errors.js";
+import { FokosError, FokosInternalError, FokosUnavailableError, FokosValidationError } from "../shared/errors.js";
 import invariant from "../shared/invariant.js";
 import { DESTROY_ABORT_SENTINEL } from "../shared/cf-utils.js";
 import { throttleTrailing } from "../shared/tsutils.js";
 import { AddResult } from "../shared/bloom-filter.js";
 import { attachRouting, envelope, RouteCollector, routedError } from "./envelope.js";
-import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
+import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES, SHARDING_VALIDATION_CODES } from "./errors.js";
 import { FOKOS_PROTOCOL_LEVEL, type FokosLevelStep } from "../protocol/sharding/level.js";
 import { checkProtocolLevel, runAtLevel } from "./protocol-level.js";
 import {
@@ -27,6 +27,7 @@ import {
 	routingHashOf,
 	defaultRoutingHashSeedResolver,
 	inRoutingHashInterval,
+	maxHashDepth,
 	type RoutingHashSeedResolver,
 } from "./hash-primitives.js";
 import type { FokosCompositeKey, FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
@@ -34,7 +35,9 @@ import { HashTopology } from "./hash-topology.js";
 import { KeyCodec } from "./key-codec.js";
 import { PartialRangeTopology } from "./partial-range-topology.js";
 import {
+	decodeTargetRef,
 	identityDepth,
+	isHashPartition,
 	isRangePartition,
 	partitionIdentityFrom,
 	PartitionIdHelper,
@@ -43,7 +46,7 @@ import {
 	resolveRangePartitionContext,
 } from "./partition-id.js";
 import { isStrictSubSlice, planRangeFrontier, segmentIntersects, startCmp, endCmp, type FrontierBase } from "./range-frontier.js";
-import { RepartitionSource, RepartitionTarget, type RepartitionCommonDeps } from "./repartition-flow.js";
+import { RepartitionSource, RepartitionTarget, toStatusEntry, type RepartitionCommonDeps } from "./repartition-flow.js";
 import { nextRoutingHash, storagePositionOf, type CompositeInterval } from "./storage-position.js";
 import {
 	compositeInInterval,
@@ -53,13 +56,18 @@ import {
 	sliceIncludesPosition,
 } from "./repartition-slice.js";
 import type {
+	FokosAdminTarget,
 	FokosExecuteLocalRequest,
 	FokosInitRequest,
 	FokosPrepareDestroyRequest,
 	FokosPromotionsPage,
 	FokosPromotionsRequest,
-	FokosRequestPromotionRequest,
-	FokosRequestPromotionResult,
+	FokosRepartitionOrigin,
+	FokosRepartitionStatus,
+	FokosAdminRequest,
+	FokosRepartitionStatusRequest,
+	FokosRequestRepartitionRequest,
+	FokosRequestRepartitionResult,
 	FokosShardingAction,
 	FokosShardingActions,
 	FokosShardingRpcRequest,
@@ -67,6 +75,7 @@ import type {
 	FokosStatusPage,
 	FokosJobView,
 	FokosStatusRequest,
+	RepartitionKind,
 	RepartitionState,
 } from "../protocol/sharding/control.js";
 import type { FokosShardingRpc, RouteKey } from "./repartition-types.js";
@@ -97,6 +106,7 @@ import type {
 	FokosRoutedOperation,
 	FokosSpan,
 	FokosVisit,
+	FokosRepartitionCheck,
 	FokosRepartitionPlan,
 	FokosRuntimeOptions,
 	FokosShardingHooks,
@@ -119,6 +129,14 @@ const LOCAL: OwnedResolution = { kind: "local" };
 /** The in-memory step of an identity check that changed nothing. */
 const NO_COMMIT = (): void => {};
 
+/** The answer of `#adminHop` when this partition is the target. */
+const HERE: unique symbol = Symbol("here");
+/** The answer of `#adminHop` when the `partition` target does not exist. */
+const NOT_FOUND: unique symbol = Symbol("not_found");
+
+/** The cause of a refusal of `requestRepartition`. `row` is the repartition that causes it, when one does. */
+type AdminRefusal = { reason: string; row?: { id: string; state: RepartitionState } };
+
 /**
  * The operation name of each control-plane action, in `#guard` and in error attributes. The names are
  * constants, because `#guard` compares them on every request. A host operation cannot have one of
@@ -130,7 +148,8 @@ const RPC_OPERATION_NAMES: { readonly [A in FokosShardingAction]: `fokosRpc.${A}
 	migrationPull: "fokosRpc.migrationPull",
 	migrationAck: "fokosRpc.migrationAck",
 	executeLocal: "fokosRpc.executeLocal",
-	requestPromotion: "fokosRpc.requestPromotion",
+	requestRepartition: "fokosRpc.requestRepartition",
+	repartitionStatus: "fokosRpc.repartitionStatus",
 	status: "fokosRpc.status",
 	promotions: "fokosRpc.promotions",
 	prepareDestroy: "fokosRpc.prepareDestroy",
@@ -184,7 +203,7 @@ type ResolveOptions = {
 	learnedRange: boolean;
 };
 
-/** The durable facts and the hash arena only: `owns()` and the forward of a promotion request. */
+/** The durable facts and the hash arena only: `owns()`. */
 const EXACT: ResolveOptions = { bloom: false, learnedRange: false };
 /** The first attempt of each execution, and `resolveOwner`. */
 const HINTED: ResolveOptions = { bloom: true, learnedRange: true };
@@ -1763,11 +1782,6 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		return this.#store.routeOverrideFor(this.#routingHash(hashKey))?.state;
 	}
 
-	/** Routes to the current owner of the key first, then queues the promotion there. */
-	async requestPromotion(hashKey: KeyBytes, data?: unknown): Promise<FokosRequestPromotionResult> {
-		return await this.#requestPromotion(hashKey, data);
-	}
-
 	/** Moves the next run of a host job earlier and arms the alarm for it when necessary. */
 	async scheduleJob(name: string, runAt: number): Promise<void> {
 		await this.#scheduler.scheduleJob(name, runAt);
@@ -1836,8 +1850,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * - `migrationAck`: records that one target holds a complete copy of its slice.
 	 * - `executeLocal`: serves one read for a repartition target that is still importing from this
 	 *   partition (see `#executeLocal`).
-	 * - `requestPromotion`: queues a key promotion on the partition that owns the key now (see
-	 *   `#requestPromotionRpc`).
+	 * - `requestRepartition`: queues one repartition on the partition that `at` names (see
+	 *   `#requestRepartition`).
+	 * - `repartitionStatus`: gives the repartition state of the partition that `at` names (see
+	 *   `#repartitionStatus`).
 	 * - `status`: the identity of this partition and its split with the target links (see `#status`).
 	 * - `promotions`: one bounded page of the key promotions of this partition.
 	 * - `prepareDestroy`: fences this partition for destroy (see `#prepareDestroy`).
@@ -1869,8 +1885,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 							case "executeLocal":
 								collector = new RouteCollector(level);
 								return await this.#executeLocal(call.req, collector);
-							case "requestPromotion":
-								return await this.#requestPromotionRpc(call.req);
+							case "requestRepartition":
+								return await this.#requestRepartitionRpc(call.req);
+							case "repartitionStatus":
+								return await this.#repartitionStatus(call.req);
 							case "status":
 								return this.#status(call.req);
 							case "promotions":
@@ -1921,78 +1939,341 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		return envelope(value, collector.build());
 	}
 
+	/** Checks the request, then queues the repartition on the partition that `req.at` names. */
+	async #requestRepartitionRpc(req: FokosRequestRepartitionRequest): Promise<FokosRequestRepartitionResult> {
+		checkAdminKind(req.repartition, req.at);
+		if (!this.#enterAdmin(req)) {
+			return { queued: false, ref: req.target, reason: "partition_not_found" };
+		}
+		return await this.#requestRepartition(req.repartition, req.at, req.origin, req.data);
+	}
+
 	/**
-	 * Queues a key promotion on the partition that owns the key now. A router forwards to the owner,
-	 * because a promotion queued on a router would migrate a stale snapshot and then shadow the live
-	 * rows in the child.
+	 * The identity check of an admin request. A root with no identity stores `rootContext` as its
+	 * identity. When the partition of a `partition` target has no identity, the target does not exist and
+	 * this gives false. Another partition with no identity throws `hash_partition_not_initialized` or
+	 * `range_partition_not_initialized`, and the client then tries a shallower partition.
 	 */
-	async #requestPromotionRpc(req: FokosRequestPromotionRequest): Promise<FokosRequestPromotionResult> {
+	#enterAdmin(req: FokosAdminRequest): boolean {
+		if (req.rootContext) {
+			this.#ensureIdentity(req.rootContext as FokosRouteContext<TPolicy>)();
+		}
 		if (!this.#identity) {
+			if (req.at.kind === "partition" && req.at.ref.doName === req.target.doName) {
+				return false;
+			}
 			throw this.#notInitialized(req.target);
 		}
 		if (this.#identity.ref.partitionId !== req.target.partitionId || this.#identity.ref.doName !== req.target.doName) {
 			throw contextMismatch({ doName: req.target.doName, expected: this.#identity.ref.doName });
 		}
-		return await this.#requestPromotion(req.hashKey, req.data);
+		return true;
 	}
 
-	async #requestPromotion(hashKey: KeyBytes, data: unknown): Promise<FokosRequestPromotionResult> {
-		const identity = this.identity();
-		const owner = identity.ref;
-		if (this.#target.isImporting()) {
-			throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
-				message: "the owner of the key is still importing, please retry later",
-				attributes: { operation: RPC_OPERATION_NAMES.requestPromotion },
-			});
+	/**
+	 * Queues the promotion of the routingHash of `hashKey` on its hash leaf. A range partition does
+	 * nothing, because its keys already have a promotion.
+	 */
+	async #requestPromotion(hashKey: KeyBytes, data: unknown): Promise<void> {
+		if (this.identity().kind === "range") {
+			return;
 		}
-		// A range partition serves the key from its own tree: the key is promoted for good.
-		if (identity.kind === "range") {
-			return { owner, queued: false, reason: "already_promoted", state: "cleaned" };
-		}
+		await this.#requestRepartition("key_promotion", { kind: "hash_leaf", hashKey }, "auto", data);
+	}
 
-		// A promotion moves the whole routingHash of the key, with every hash key of it.
-		const routingHash = this.#routingHash(hashKey);
-		const override = this.#store.routeOverrideFor(routingHash);
-		if (override) {
-			// A promotion in flight gets its fallback alarm back and one pass now: a request that asks
-			// about it is the one signal a partition gets when an eviction lost its alarm.
-			if (override.state === "queued" || override.state === "planned" || override.state === "cutover") {
-				await this.#scheduler.ensureAlarmAtMost(this.#platform.now() + this.#config().fallbackAlarmMs);
-				this.#scheduler.wake();
-			}
-			return { owner, queued: false, reason: "already_promoted", state: override.state };
+	/**
+	 * Forwards the request to the partition that `at` names. That partition queues the repartition when
+	 * each check of `#repartitionRefusal` passes. A refusal is an answer, not an error.
+	 *
+	 * A router forwards a promotion to the hash leaf. A promotion on a router would copy rows that the
+	 * router no longer owns, and these old rows would then hide the current rows in the child.
+	 */
+	async #requestRepartition(
+		repartition: RepartitionKind,
+		at: FokosAdminTarget,
+		origin: FokosRepartitionOrigin,
+		data: unknown,
+	): Promise<FokosRequestRepartitionResult> {
+		const operation = RPC_OPERATION_NAMES.requestRepartition;
+		const hop = this.#adminHop(at, operation);
+		if (hop === NOT_FOUND) {
+			invariant(at.kind === "partition", "fokos/runtime.requestRepartition: only a partition target can be not found");
+			return { queued: false, ref: at.ref, reason: "partition_not_found" };
 		}
-		const resolution = this.#resolve({ hashKey, sortKey: NO_SORT_KEY }, EXACT);
-		if (resolution.kind === "out_of_range") {
-			throw misrouted(RPC_OPERATION_NAMES.requestPromotion, "key outside this partition");
-		}
-		if (resolution.kind === "remote") {
-			return await this.#peer(resolution.target).fokosRpc("requestPromotion", {
+		if (hop !== HERE) {
+			return await this.#peer(hop).fokosRpc("requestRepartition", {
 				protocol: FOKOS_PROTOCOL_LEVEL,
-				target: resolution.target,
-				hashKey,
-				data,
+				target: hop,
+				repartition,
+				at,
+				origin,
+				...(data === undefined ? {} : { data }),
 			});
 		}
-		if (!this.#source.canQueue({ kind: "key_promotion", routingHash })) {
-			return { owner, queued: false, reason: "split_in_progress" };
+		const ref = this.identity().ref;
+		if (at.kind !== "partition" && at.expectedPartitionId !== undefined && at.expectedPartitionId !== ref.partitionId) {
+			return { queued: false, ref, reason: "expected_partition_mismatch" };
+		}
+		// The checks need the routingHash of a key on a hash partition: of a promotion, or of a range_split
+		// by item that got here because the routingHash has no promotion after its cutover.
+		const routingHash = at.kind !== "partition" && this.identity().kind === "hash" ? this.#routingHash(at.hashKey) : undefined;
+		const refusal = this.#repartitionRefusal(repartition, routingHash, operation);
+		if (refusal) {
+			return await this.#refused(ref, refusal);
 		}
 		// The fallback alarm moves earlier BEFORE the queue transaction, so a crash between the two
 		// leaves an alarm that reads the new row. A failed alarm write creates no row.
 		await this.#scheduler.ensureAlarmAtMost(this.#platform.now() + this.#config().fallbackAlarmMs);
-		const row = this.#source.queue({ kind: "key_promotion", routingHash, data });
-		if (!row) {
-			return { owner, queued: false, reason: "split_in_progress" };
+		// Another request can queue a repartition while the alarm write waits. Thus the checks read the rows
+		// again, and the queue follows with no `await` between them. The queue then finds the same rows.
+		const late = this.#repartitionRefusal(repartition, routingHash, operation);
+		if (late) {
+			return await this.#refused(ref, late);
 		}
+		// Only a promotion row has a routingHash. A split moves each key of its interval.
+		const promoted = repartition === "key_promotion" ? routingHash : undefined;
+		const row = this.#source.queue({ kind: repartition, routingHash: promoted, data, origin });
+		invariant(row, "fokos/runtime.requestRepartition: the queue refused a request that passed the checks");
 		console.log({
 			...this.#logParams(),
-			message: "fokos/runtime: routingHash queued for promotion.",
-			hashKey: KeyCodec.keyForLog(hashKey),
-			routingHash: routingHash.toHex(),
+			message: "fokos/runtime: repartition queued.",
 			repartitionId: row.id,
+			kind: row.kind,
+			origin,
+			...(at.kind === "partition" ? {} : { hashKey: KeyCodec.keyForLog(at.hashKey) }),
+			...(promoted ? { routingHash: promoted.toHex() } : {}),
 		});
 		this.#scheduler.wake();
-		return { owner, queued: true, state: row.state };
+		return { queued: true, ref, repartitionId: row.id, state: row.state };
+	}
+
+	/**
+	 * The checks before this partition queues a repartition of `kind`. It gives the first refusal, or null
+	 * when the queue can write the row. Each check stops a row that the plan step cannot plan, or that the
+	 * queue refuses. It reads no item. The `canRepartition` hook of the host can read a bounded count of
+	 * items. `routingHash` is the routingHash of the key of a promotion, or of a range split that got to
+	 * a hash partition.
+	 */
+	#repartitionRefusal(kind: RepartitionKind, routingHash: RoutingHash | undefined, operation: string): AdminRefusal | null {
+		if (this.#target.isImporting() || this.#store.isDestroying()) {
+			throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
+				message: "the partition imports or is behind the destroy fence, please retry later",
+				attributes: { operation },
+			});
+		}
+		const identity = this.identity();
+		const policy = this.policy();
+		let check: FokosRepartitionCheck<TPolicy>;
+		switch (kind) {
+			case "hash_split": {
+				const split = this.#store.getSplitRepartition();
+				if (split) {
+					return { reason: "already_split", row: split };
+				}
+				const { rootTreesN, hashSplitN } = identity.topology;
+				// The plan step cannot make a child below the maximum depth, so such a row stays in `queued`.
+				if (identityDepth(identity) >= maxHashDepth(rootTreesN, hashSplitN)) {
+					return { reason: "max_depth" };
+				}
+				if (this.#store.hasUnfinishedPromotion()) {
+					return { reason: "promotion_in_progress" };
+				}
+				check = { kind, identity, policy };
+				break;
+			}
+			case "key_promotion": {
+				invariant(identity.kind === "hash" && routingHash, "fokos/runtime: a key promotion needs a hash partition and a routingHash");
+				const override = this.#store.routeOverrideFor(routingHash);
+				if (override) {
+					return { reason: "already_promoted", row: { id: override.repartitionId, state: override.state } };
+				}
+				// The split is read after the override, because the runtime asks for a promotion on each write of a large key.
+				const split = this.#store.getSplitRepartition();
+				if (split) {
+					return { reason: "split_in_progress", row: split };
+				}
+				check = { kind, identity, policy, routingHash };
+				break;
+			}
+			case "range_split": {
+				if (identity.kind === "hash") {
+					invariant(routingHash, "fokos/runtime: a range split on a hash partition needs the routingHash of its key");
+					const override = this.#store.routeOverrideFor(routingHash);
+					if (override && !cutOver(override.state)) {
+						return { reason: "promotion_in_progress", row: { id: override.repartitionId, state: override.state } };
+					}
+					return { reason: "not_promoted" };
+				}
+				// Without the hook, the plan step of a range split waits with no end.
+				if (!this.#hooks.computeRangeBoundaries) {
+					return { reason: "not_supported" };
+				}
+				const split = this.#store.getSplitRepartition();
+				if (split) {
+					return { reason: "already_split", row: split };
+				}
+				const range = identity.range;
+				invariant(range, "fokos/runtime: a range partition has a range interval");
+				check = {
+					kind,
+					identity,
+					policy,
+					routingHash: range.routingHash,
+					start: range.start,
+					end: range.end,
+					childCount: this.routeContext().rangeConfig.rangeSplitN,
+				};
+				break;
+			}
+		}
+		const verdict = this.#hooks.canRepartition?.(check) ?? true;
+		return verdict === true ? null : { reason: verdict.refuse };
+	}
+
+	/**
+	 * The answer of a refusal. When the request repeats a repartition that has not completed
+	 * (`already_split` or `already_promoted`), it also sets the fallback alarm and wakes the scheduler.
+	 * Thus a repeated request makes the repartition continue after an eviction removed its alarm. The
+	 * other refusals do not, because the runtime asks for a promotion on each write of a large key.
+	 */
+	async #refused(ref: FokosPartitionRef, refusal: AdminRefusal): Promise<FokosRequestRepartitionResult> {
+		const row = refusal.row;
+		if (!row) {
+			return { queued: false, ref, reason: refusal.reason };
+		}
+		const repeated = refusal.reason === "already_split" || refusal.reason === "already_promoted";
+		if (repeated && (row.state === "queued" || row.state === "planned" || row.state === "cutover")) {
+			await this.#scheduler.ensureAlarmAtMost(this.#platform.now() + this.#config().fallbackAlarmMs);
+			this.#scheduler.wake();
+		}
+		return { queued: false, ref, reason: refusal.reason, repartitionId: row.id, state: row.state };
+	}
+
+	/**
+	 * Forwards the request to the partition that `at` names, which gives its repartition state. It reads
+	 * no item. For a `partition` target that does not exist, it gives null.
+	 */
+	async #repartitionStatus(req: FokosRepartitionStatusRequest): Promise<FokosRepartitionStatus | null> {
+		if (!this.#enterAdmin(req)) {
+			return null;
+		}
+		const { at } = req;
+		const hop = this.#adminHop(at, RPC_OPERATION_NAMES.repartitionStatus);
+		if (hop === NOT_FOUND) {
+			return null;
+		}
+		if (hop !== HERE) {
+			return await this.#peer(hop).fokosRpc("repartitionStatus", { protocol: FOKOS_PROTOCOL_LEVEL, target: hop, at });
+		}
+		const identity = this.identity();
+		const stored = this.#stored;
+		invariant(stored, "fokos/runtime.repartitionStatus: a partition with an identity has a stored policy");
+		const { shardGroup } = identity.topology;
+		const rows = this.#store.querySplitStatusRows();
+		const first = rows[0];
+		const record = this.#target.importRecord();
+		const keyHash = at.kind === "hash_leaf" ? this.#routingHash(at.hashKey) : undefined;
+		const override = keyHash && this.#store.routeOverrideFor(keyHash);
+		return {
+			ref: identity.ref,
+			interval: intervalOf(identity),
+			policyVersion: stored.policyVersion,
+			depth: identityDepth(identity),
+			role: first !== undefined && cutOver(first.state) ? "router" : "owner",
+			destroying: this.#store.isDestroying(),
+			databaseSizeBytes: this.#ctx.storage.sql.databaseSize,
+			maxSizeBytes: this.#hooks.maxSizeBytes?.({ identity, policy: stored.policy }) ?? 0,
+			import: record && record.state !== "active" ? { state: record.state, source: this.#target.sourceRef(record) } : null,
+			split: first
+				? {
+						repartitionId: first.id,
+						kind: first.kind as "hash_split" | "range_split",
+						state: first.state,
+						origin: first.origin,
+						queuedAt: first.queuedAt,
+						children: rows.flatMap((r) => toStatusEntry(r, shardGroup).target ?? []),
+					}
+				: null,
+			unfinishedPromotions: this.#store.countUnfinishedPromotions(),
+			...(keyHash && {
+				promotion: override
+					? {
+							repartitionId: override.repartitionId,
+							state: override.state,
+							origin: this.#store.repartitionOrigin(override.repartitionId),
+							rangeRoot: refOf(resolveRangePartitionContext(this.routeContext(), keyHash, null, null)),
+						}
+					: null,
+			}),
+		};
+	}
+
+	/**
+	 * The next partition of an admin request, `HERE` when this partition is the target, or `NOT_FOUND`
+	 * when the `partition` target does not exist. It never uses the Bloom filter, and it reads no item.
+	 *
+	 * - `hash_leaf`: the next hash partition toward the hash leaf of the key.
+	 * - `item_owner`: the next partition toward the owner of the item, as the routing of a point read.
+	 * - `partition`: the next partition that holds the first key of the target. Each ancestor of a hash
+	 *   partition exists, so a hash partition at the depth of the target or deeper shows that the target
+	 *   exists. The boundaries of a range split come from the data, so a range partition shows that the
+	 *   target exists only when it is the target. When the range root or the range child of the first key
+	 *   does not hold the whole target, or this partition owns the first key, the target does not exist.
+	 */
+	#adminHop(at: FokosAdminTarget, operation: string): FokosPartitionRef | typeof HERE | typeof NOT_FOUND {
+		const identity = this.identity();
+		switch (at.kind) {
+			case "hash_leaf":
+				return this.#hashHop(this.#routingHash(at.hashKey), operation) ?? HERE;
+			case "item_owner": {
+				const resolution = this.#resolve({ hashKey: at.hashKey, sortKey: at.sortKey }, HINTED_NO_BLOOM);
+				if (resolution.kind === "out_of_range") {
+					throw misrouted(operation, "key outside this partition");
+				}
+				return resolution.kind === "remote" ? resolution.target : HERE;
+			}
+			case "partition": {
+				if (at.ref.doName === identity.ref.doName) {
+					return HERE;
+				}
+				const target = decodeTargetRef(at.ref, identity.topology);
+				if (target.kind === "hash") {
+					if (identityDepth(identity) >= target.depth) {
+						throw misrouted(operation, "the target is not below this partition");
+					}
+					const owner = this.#hashHop(target.first, operation);
+					return owner === null ? NOT_FOUND : PartitionIdHelper.depth(owner.partitionId) >= target.depth ? at.ref : owner;
+				}
+				const resolution = this.#resolvePosition({ routingHash: target.routingHash, ...target.first }, EXACT);
+				if (resolution.kind === "out_of_range") {
+					throw misrouted(operation, "the target is not below this partition");
+				}
+				if (resolution.kind === "local") {
+					return NOT_FOUND;
+				}
+				if (resolution.via === "hash") {
+					return resolution.target;
+				}
+				const next = PartitionIdHelper.decode(PartitionIdHelper.partitionIdToBytes(resolution.target.partitionId));
+				invariant(next.schema === PartitionIdHelper.SCHEMA_RANGE_V1, "fokos/runtime.adminHop: a range resolution names a range partition");
+				const holds = startCmp(next.startBoundary, target.start) <= 0 && endCmp(next.endBoundary, target.end) >= 0;
+				return holds ? resolution.target : NOT_FOUND;
+			}
+		}
+	}
+
+	/**
+	 * The next hash partition toward the hash leaf of `routingHash`, as deep as the hash arena and the
+	 * topology cache know, or null when this partition is that leaf. An admin request with a hash key
+	 * goes only into the hash tree, so a range partition here is a defect.
+	 */
+	#hashHop(routingHash: RoutingHash, operation: string): FokosPartitionRef | null {
+		const identity = this.identity();
+		if (identity.kind === "range" || !this.#hashesHere(routingHash, identity)) {
+			throw misrouted(operation, "the hash leaf of the key is not below this partition");
+		}
+		const owner = this.#hashTopologyOwner(routingHash, this.#source.routerRole());
+		return owner.kind === "remote" ? owner.target : null;
 	}
 
 	/**
@@ -2005,12 +2286,14 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			this.#ensureIdentity(req.rootContext as FokosRouteContext<TPolicy>)();
 		}
 		const destroying = this.#store.isDestroying();
+		const databaseSizeBytes = this.#ctx.storage.sql.databaseSize;
 		if (!this.#identity) {
-			return { initialized: false, destroying, ref: null, role: null, importState: null, split: [] };
+			return { initialized: false, destroying, databaseSizeBytes, ref: null, role: null, importState: null, split: [] };
 		}
 		return {
 			initialized: true,
 			destroying,
+			databaseSizeBytes,
 			ref: this.#identity.ref,
 			role: this.#source.routerRole() ? "router" : "owner",
 			importState: this.#target.importState(),
@@ -3010,7 +3293,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		}
 		const kind = identity.kind === "hash" ? "hash_split" : "range_split";
 		// The synchronous precheck rejects an ineligible attempt without an alarm write.
-		if (!this.#source.canQueue({ kind })) {
+		if (!this.#source.canQueue(kind)) {
 			return;
 		}
 		await this.#scheduler.ensureAlarmAtMost(this.#platform.now() + this.#config().fallbackAlarmMs);
@@ -3018,7 +3301,13 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (!row) {
 			return;
 		}
-		console.log({ ...this.#logParams(), message: "fokos/runtime: split conditions met.", repartitionId: row.id, kind: row.kind });
+		console.log({
+			...this.#logParams(),
+			message: "fokos/runtime: split conditions met.",
+			repartitionId: row.id,
+			kind: row.kind,
+			origin: "auto",
+		});
 		this.#scheduler.wake();
 	}
 
@@ -3202,8 +3491,8 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	/**
 	 * Runs one entry point: the check of the protocol level in `carrier` first, then the destroy fence,
 	 * then `fn` with the level of the sender. Every error that leaves is a `FokosError` that carries the
-	 * routing of this partition. The `status`, `promotions`, `prepareDestroy`, and `destroy` actions stay
-	 * available behind the fence.
+	 * routing of this partition. The `status`, `promotions`, `repartitionStatus`, `prepareDestroy`, and
+	 * `destroy` actions stay available behind the fence.
 	 */
 	async #guard<T>(
 		name: string,
@@ -3218,6 +3507,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			const passesDestroyFence =
 				name === RPC_OPERATION_NAMES.status ||
 				name === RPC_OPERATION_NAMES.promotions ||
+				name === RPC_OPERATION_NAMES.repartitionStatus ||
 				name === RPC_OPERATION_NAMES.prepareDestroy ||
 				name === RPC_OPERATION_NAMES.destroy ||
 				(descriptor !== undefined &&
@@ -3594,6 +3884,47 @@ function causeAttributes(reason: unknown): Record<string, unknown> {
 		return { causeMessage: String(reason) };
 	}
 	return { causeCode: reason.code, causeErrorId: reason.error_id, causeMessage: reason.message };
+}
+
+/**
+ * Refuses a repartition whose target does not match its kind:
+ *
+ * - a hash split needs a hash partition or a key;
+ * - a promotion needs a key (`hash_leaf`);
+ * - a range split needs a range partition or an item.
+ */
+function checkAdminKind(kind: RepartitionKind, at: FokosAdminTarget): void {
+	switch (kind) {
+		case "hash_split":
+			if (at.kind === "hash_leaf" || (at.kind === "partition" && isHashPartition(at.ref))) {
+				return;
+			}
+			break;
+		case "key_promotion":
+			if (at.kind === "hash_leaf") {
+				return;
+			}
+			break;
+		case "range_split":
+			if (at.kind === "item_owner" || (at.kind === "partition" && isRangePartition(at.ref))) {
+				return;
+			}
+			break;
+	}
+	// A sender of another version can also send a kind that this version does not know.
+	throw new FokosValidationError(SHARDING_VALIDATION_CODES.admin_repartition_invalid, {
+		message: `the repartition kind ${String(kind)} does not take the target kind ${at.kind}`,
+	});
+}
+
+/** The interval of the partition of `identity`, in the form of `FokosRepartitionStatus`. */
+function intervalOf(identity: FokosPartitionIdentity): FokosRepartitionStatus["interval"] {
+	if (identity.hash) {
+		return { kind: "hash", rootIndex: identity.hash.rootIndex, path: [...identity.hash.path] };
+	}
+	invariant(identity.range, "fokos/runtime: a partition identity has a hash or a range interval");
+	const { routingHash, start, end } = identity.range;
+	return { kind: "range", routingHash, start, end };
 }
 
 function contextMismatch(attributes: Record<string, unknown>): FokosInternalError {

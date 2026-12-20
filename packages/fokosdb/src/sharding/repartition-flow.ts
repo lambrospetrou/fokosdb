@@ -56,6 +56,7 @@ import type {
 	FokosMigrationPage,
 	FokosMigrationPullRequest,
 	FokosPromotionsCursor,
+	FokosRepartitionOrigin,
 	FokosSlice,
 	FokosStartImportRequest,
 	FokosStatusEntry,
@@ -212,19 +213,8 @@ export class RepartitionSource {
 	 * Says whether a queue request can pass arbitration now, without a write. The queue transaction
 	 * repeats the check, so a request that passes here can still be refused there.
 	 */
-	canQueue(request: { kind: RepartitionKind; routingHash?: RoutingHash }): boolean {
-		const { identity } = this.deps.identity();
-		if (this.store.getSplitRepartition()) {
-			return false;
-		}
-		switch (request.kind) {
-			case "hash_split":
-				return identity.kind === "hash" && !this.store.hasUnfinishedPromotion();
-			case "range_split":
-				return identity.kind === "range";
-			case "key_promotion":
-				return identity.kind === "hash" && request.routingHash !== undefined && !this.store.hasRouteOverride(request.routingHash);
-		}
+	canQueue(kind: "hash_split" | "range_split"): boolean {
+		return !this.store.getSplitRepartition() && (kind === "range_split" || !this.store.hasUnfinishedPromotion());
 	}
 
 	/**
@@ -236,10 +226,10 @@ export class RepartitionSource {
 	 * target cancellation protocol and for transaction-wide key-size reservations.
 	 *
 	 * The transaction also writes the plan head with the host policy and data of this moment, so every
-	 * later hook reads the values of queue time.
+	 * later hook reads the values of queue time. An absent `origin` is `auto`.
 	 */
 	queue(
-		request: { kind: RepartitionKind; routingHash?: RoutingHash; data?: unknown },
+		request: { kind: RepartitionKind; routingHash?: RoutingHash; data?: unknown; origin?: FokosRepartitionOrigin },
 		now = this.deps.platform.now(),
 	): RepartitionRow | undefined {
 		const { ctx, identity } = this.deps.identity();
@@ -285,6 +275,7 @@ export class RepartitionSource {
 				routingHash: request.routingHash ?? null,
 				queuedAt: now,
 				nextAttemptAt: now,
+				...(request.origin === "admin" ? { debugInfo: { origin: "admin" } } : {}),
 			});
 			// The override exists from the moment the promotion is queued, so a second request for the
 			// same routingHash finds it and no routingHash is ever queued twice.
@@ -1411,9 +1402,9 @@ function notCutOver(repartitionId: string): FokosUnavailableError {
 }
 
 /** The status entry of one row. `shardGroup` is the shard group of the source, which is also the group of its targets. */
-function toStatusEntry(r: RepartitionStatusRow, shardGroup: string): FokosStatusEntry {
+export function toStatusEntry(r: RepartitionStatusRow, shardGroup: string): FokosStatusEntry {
 	return {
-		repartition: { id: r.id, seq: r.seq, kind: r.kind, state: r.state, routingHash: r.routingHash },
+		repartition: { id: r.id, seq: r.seq, kind: r.kind, state: r.state, routingHash: r.routingHash, origin: r.origin },
 		target:
 			r.targetIndex < 0 || r.partitionId === null || r.initialization === null
 				? null

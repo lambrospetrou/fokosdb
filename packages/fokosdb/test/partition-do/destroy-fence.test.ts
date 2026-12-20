@@ -56,6 +56,7 @@ describe.concurrent("FokosDBPartitionDO — the status action", () => {
 		expect(page).toEqual({
 			initialized: false,
 			destroying: false,
+			databaseSizeBytes: expect.any(Number),
 			ref: null,
 			role: null,
 			importState: null,

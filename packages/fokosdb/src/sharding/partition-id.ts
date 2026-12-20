@@ -4,6 +4,7 @@ import type { FokosPartitionIdentity } from "./route-context.js";
 import { asRoutingHash, ROUTING_HASH_BYTES, routingHashInterval, maxHashDepth, type RoutingHashSeedResolver } from "./hash-primitives.js";
 import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { KeyCodec } from "./key-codec.js";
+import { NO_KEY } from "./storage-position.js";
 import invariant from "../shared/invariant.js";
 import { FokosValidationError } from "../shared/errors.js";
 import { SHARDING_VALIDATION_CODES } from "./errors.js";
@@ -705,4 +706,55 @@ export class PartitionIdHelper {
 		const opaque = bytes[0] === PartitionIdHelper.SCHEMA_RANGE_V1 ? rangeBytesToPartitionId(bytes) : bytes.toHex();
 		return { bytes, opaque, doName };
 	}
+}
+
+/** The position of the partition of an admin target in its shard group. `first` is its first key. */
+export type AdminTargetPosition =
+	| { kind: "hash"; depth: number; first: RoutingHash }
+	| { kind: "range"; routingHash: RoutingHash; start: FokosCompositeKey | null; end: FokosCompositeKey | null; first: FokosCompositeKey };
+
+/**
+ * Decodes the partition `ref` of an admin target to its position in the shard group of `topology`. It
+ * throws `admin_repartition_invalid` when:
+ *
+ * - the partition ID does not decode;
+ * - the partition ID is not in its canonical form, for example hex in upper case;
+ * - `ref.doName` is not the DO name of the partition ID in this shard group;
+ * - a hash partition ID is outside the topology: its root, a child index, or its depth is too large.
+ *
+ * A root with no identity stores the context of the request as its identity, so the ID must be canonical.
+ */
+export function decodeTargetRef(ref: FokosPartitionRef, topology: FokosTopology): AdminTargetPosition {
+	const invalid = (message: string) => new FokosValidationError(SHARDING_VALIDATION_CODES.admin_repartition_invalid, { message });
+	let bytes: Uint8Array;
+	let decoded: ReturnType<typeof PartitionIdHelper.decode>;
+	let doName: string;
+	try {
+		bytes = PartitionIdHelper.partitionIdToBytes(ref.partitionId);
+		decoded = PartitionIdHelper.decode(bytes);
+		doName = PartitionIdHelper.doName(topology.shardGroup, bytes);
+	} catch {
+		throw invalid("the partition ID of the target is not valid");
+	}
+	if ((decoded.schema === PartitionIdHelper.SCHEMA_RANGE_V1 ? rangeBytesToPartitionId(bytes) : bytes.toHex()) !== ref.partitionId) {
+		throw invalid("the partition ID of the target is not in its canonical form");
+	}
+	if (doName !== ref.doName) {
+		throw invalid("the DO name of the target does not match its partition ID");
+	}
+	if (decoded.schema === PartitionIdHelper.SCHEMA_RANGE_V1) {
+		const { routingHash, startBoundary: start, endBoundary: end } = decoded;
+		return { kind: "range", routingHash, start, end, first: start ?? { hk: NO_KEY, sk: NO_KEY } };
+	}
+	const path = bytes.subarray(4);
+	if (
+		bytes.length !== 4 + decoded.depth ||
+		decoded.depth > maxHashDepth(topology.rootTreesN, topology.hashSplitN) ||
+		decoded.rootIdx >= topology.rootTreesN ||
+		path.some((index) => index >= topology.hashSplitN)
+	) {
+		throw invalid("the hash partition ID of the target is outside the topology");
+	}
+	const first = routingHashInterval(topology.rootTreesN, topology.hashSplitN, decoded.rootIdx, path).start;
+	return { kind: "hash", depth: decoded.depth, first };
 }

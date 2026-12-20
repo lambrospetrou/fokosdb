@@ -1,6 +1,7 @@
 /**
- * The wire shapes of the control actions of `fokosRpc`: the repartition flow, the read-through of an
- * importing target, the key promotion, the administration view, and the destroy of a partition.
+ * The wire shapes of the control actions of `fokosRpc`. The actions are for the repartition flow, the
+ * reads of an importing target, the admin requests, the administration view, and the destroy of a
+ * partition.
  */
 import type { FokosEnvelope } from "./envelope.js";
 import type { FokosCompositeKey, KeyBytes, RoutingHash } from "./keys.js";
@@ -95,18 +96,117 @@ export type FokosMigrationPage =
 export type FokosExecuteLocalRequest = { op: string; repartitionId: string; caller: FokosPartitionRef; request: unknown };
 
 /**
- * Queue a key promotion on the partition that owns the key now. `target` is the receiver, validated
- * against its stored identity as a route context is. A router forwards the request to the owner.
+ * The source of a repartition.
+ *
+ * - `admin`: an operator sent a `requestRepartition` request.
+ * - `auto`: the runtime queued the repartition itself, for example when the partition grew past its
+ *   size cap.
  */
-export type FokosRequestPromotionRequest = { target: FokosPartitionRef; hashKey: KeyBytes; data?: unknown };
+export type FokosRepartitionOrigin = "admin" | "auto";
 
-export type FokosRequestPromotionResult = { owner: FokosPartitionRef } & (
-	| { queued: true; state: RepartitionState }
-	/** The owner already tracks the key. `state` is the state of that promotion. */
-	| { queued: false; reason: "already_promoted"; state: RepartitionState }
-	/** A split row exists on the owner, so the key moves soon. */
-	| { queued: false; reason: "split_in_progress" }
-);
+/**
+ * The partition that an admin request is for. There are three kinds of target:
+ *
+ * - `partition`: the partition with the ID `ref.partitionId`, a hash partition or a range partition.
+ *   It needs no key. `ref.doName` must be the DO name of that ID in the shard group.
+ * - `hash_leaf`: the hash leaf of the key. This is the hash partition with no hash children whose
+ *   interval holds the routingHash of the key. When the key has a promotion, the target is still this
+ *   hash partition, not the range tree of the key.
+ * - `item_owner`: the partition that owns the item `(hashKey, sortKey)`. This is the partition that a
+ *   point read of the item goes to: the range partition of the item when the key has a promotion, else
+ *   the hash leaf.
+ *
+ * When `expectedPartitionId` is set and the target is a different partition, `requestRepartition`
+ * queues nothing and answers `expected_partition_mismatch`. `repartitionStatus` ignores it.
+ *
+ * Each repartition kind takes these targets:
+ *
+ * - `hash_split`: `partition` with a hash partition ID, or `hash_leaf`.
+ * - `key_promotion`: `hash_leaf`.
+ * - `range_split`: `partition` with a range partition ID, or `item_owner`.
+ */
+export type FokosAdminTarget =
+	| { kind: "partition"; ref: FokosPartitionRef }
+	| { kind: "hash_leaf"; hashKey: KeyBytes; expectedPartitionId?: string }
+	| { kind: "item_owner"; hashKey: KeyBytes; sortKey: KeyBytes; expectedPartitionId?: string };
+
+/**
+ * The fields of each admin request. The partition that receives the request forwards it down the
+ * partition tree until it gets to the partition that `at` names. That partition does the action.
+ */
+export type FokosAdminRequest = {
+	/** The partition that receives this request. The client sets the first one, and each forward sets the next one. */
+	target: FokosPartitionRef;
+	/** The route context of the root, only when the client sends the request to a root. A root with no identity stores it as its identity. */
+	rootContext?: FokosRouteContext<unknown>;
+	at: FokosAdminTarget;
+};
+
+export type FokosRequestRepartitionRequest = FokosAdminRequest & {
+	repartition: RepartitionKind;
+	/** A forward does not change it. */
+	origin: FokosRepartitionOrigin;
+	/** Data of the host. The runtime does not read it. It stores it in the plan, which each hook of the repartition gets. */
+	data?: unknown;
+};
+
+/**
+ * The answer of `requestRepartition`.
+ *
+ * - `ref`: the partition that the request got to. For a `partition` target that does not exist, it is
+ *   that target.
+ * - `queued: true`: the partition queued the new repartition `repartitionId`.
+ * - `queued: false`: the partition queued nothing, and `reason` gives the cause. When a repartition
+ *   that exists caused the refusal, `repartitionId` and `state` identify it.
+ */
+export type FokosRequestRepartitionResult =
+	| { queued: true; ref: FokosPartitionRef; repartitionId: string; state: RepartitionState }
+	| { queued: false; ref: FokosPartitionRef; reason: string; repartitionId?: string; state?: RepartitionState };
+
+/** The request of `repartitionStatus`. It ignores `expectedPartitionId`, because the answer gives the `ref` of the partition. */
+export type FokosRepartitionStatusRequest = FokosAdminRequest;
+
+/** The answer of `repartitionStatus`: the repartition state of one partition. It has no item data. */
+export type FokosRepartitionStatus = {
+	ref: FokosPartitionRef;
+	interval:
+		| { kind: "hash"; rootIndex: number; path: number[] }
+		| { kind: "range"; routingHash: RoutingHash; start: FokosCompositeKey | null; end: FokosCompositeKey | null };
+	/** The `policyVersion` of the stored policy: the policy that the partition enforces now. */
+	policyVersion: number;
+	depth: number;
+	role: "owner" | "router";
+	destroying: boolean;
+	/** The size of the SQLite database of the partition, from `ctx.storage.sql.databaseSize`. */
+	databaseSizeBytes: number;
+	/** The size above which the partition splits, from the `maxSizeBytes` hook of the host. 0 when the host has no limit. */
+	maxSizeBytes: number;
+	/** The data import of this partition from `source`. Null when the partition imports no data. */
+	import: null | { state: FokosImportState; source: FokosPartitionRef };
+	/** The hash split or range split of this partition. Null when the partition has no split. */
+	split: null | {
+		repartitionId: string;
+		kind: "hash_split" | "range_split";
+		state: RepartitionState;
+		origin: FokosRepartitionOrigin;
+		/** The time of the queue, in milliseconds since the Unix epoch. */
+		queuedAt: number;
+		/** The children, in `index` order. The list is empty before the plan step. */
+		children: { index: number; ref: FokosPartitionRef; initialization: TargetInitialization; acknowledged: boolean }[];
+	};
+	/** The count of key promotions in `queued`, `planned`, or `cutover`. */
+	unfinishedPromotions: number;
+	/**
+	 * Only for a `hash_leaf` target. The promotion of the routingHash of the key, or null when it has no
+	 * promotion. `rangeRoot` is the root of the range tree of that routingHash.
+	 */
+	promotion?: null | {
+		repartitionId: string;
+		state: RepartitionState;
+		origin: FokosRepartitionOrigin;
+		rangeRoot: FokosPartitionRef;
+	};
+};
 
 /** The request and the result of each control-plane action, without the level of the sender. */
 type FokosShardingActionShapes = {
@@ -115,7 +215,9 @@ type FokosShardingActionShapes = {
 	migrationPull: { req: FokosMigrationPullRequest; res: FokosMigrationPage };
 	migrationAck: { req: FokosMigrationAckRequest; res: void };
 	executeLocal: { req: FokosExecuteLocalRequest; res: FokosEnvelope<unknown> };
-	requestPromotion: { req: FokosRequestPromotionRequest; res: FokosRequestPromotionResult };
+	requestRepartition: { req: FokosRequestRepartitionRequest; res: FokosRequestRepartitionResult };
+	/** Null when the `partition` target does not exist. */
+	repartitionStatus: { req: FokosRepartitionStatusRequest; res: FokosRepartitionStatus | null };
 	status: { req: FokosStatusRequest; res: FokosStatusPage };
 	promotions: { req: FokosPromotionsRequest; res: FokosPromotionsPage };
 	prepareDestroy: { req: FokosPrepareDestroyRequest; res: void };
@@ -137,6 +239,17 @@ export type FokosShardingActions = {
 
 export type FokosShardingAction = keyof FokosShardingActions;
 
+/**
+ * The admin actions. Only an action in this list is an admin action. The request of each one must be a
+ * `FokosAdminRequest`, and the runtime forwards it to the partition that `at` names.
+ */
+export type FokosAdminAction = "requestRepartition" | "repartitionStatus";
+
+/** The request of the admin action `A`. The type check fails when that request is not a `FokosAdminRequest`. */
+export type FokosAdminActionRequest<A extends FokosAdminAction> = AdminRequest<FokosShardingActions[A]["req"]>;
+/** Gives `T`. Its constraint makes the type check of `FokosAdminActionRequest`. */
+type AdminRequest<T extends FokosAdminRequest> = T;
+
 /** One control-plane call, as the runtime receives it. The action selects the type of the request. */
 export type FokosShardingRpcRequest = {
 	[A in FokosShardingAction]: { action: A; req: FokosShardingActions[A]["req"] };
@@ -147,7 +260,14 @@ export type FokosShardingRpcRequest = {
 /** One repartition, and one of its targets when it has one. */
 export type FokosStatusEntry = {
 	/** `routingHash` is the routingHash a promotion moves, and null for a split. */
-	repartition: { id: string; seq: number; kind: RepartitionKind; state: RepartitionState; routingHash: RoutingHash | null };
+	repartition: {
+		id: string;
+		seq: number;
+		kind: RepartitionKind;
+		state: RepartitionState;
+		routingHash: RoutingHash | null;
+		origin: FokosRepartitionOrigin;
+	};
 	target: null | {
 		index: number;
 		ref: FokosPartitionRef;
@@ -159,6 +279,8 @@ export type FokosStatusEntry = {
 export type FokosStatusPage = {
 	initialized: boolean;
 	destroying: boolean;
+	/** The size of the SQLite database, from `ctx.storage.sql.databaseSize`. A partition with no identity also gives it. */
+	databaseSizeBytes: number;
 	/** The identity of this partition, or null before it has one. */
 	ref: FokosPartitionRef | null;
 	/** The role of this partition, as `FokosLifecycle.role` gives it, or null before it has an identity. */

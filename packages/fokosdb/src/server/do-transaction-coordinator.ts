@@ -953,6 +953,12 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 				return false;
 			},
 
+			// A coordinator refuses a key promotion. A promotion moves the tokens of one routingHash to a range
+			// tree, and that tree cannot split, because a coordinator gives no range boundaries. A hash split
+			// spreads the tokens across more coordinators.
+			canRepartition: (input) => (input.kind === "key_promotion" ? { refuse: "not_supported" } : true),
+			maxSizeBytes: ({ policy }) => maxBytes(policy),
+
 			// A coordinator accepts up to 10% above its split threshold, so the requests that trigger the
 			// split complete. Above that it refuses a NEW transaction only: a replay reads the ledger and
 			// writes nothing, so it still gets its answer. The ledger read runs only above the threshold.

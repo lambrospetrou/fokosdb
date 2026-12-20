@@ -36,12 +36,12 @@ export type {
 	FokosPartFailure,
 	FokosRoutedOperation,
 	FokosWalkInput,
+	FokosRepartitionCheck,
 	FokosRepartitionPlan,
 	FokosRuntimeOptions,
 	FokosShardingHooks,
 	FokosSignals,
 } from "./runtime-types.js";
-export type { FokosRequestPromotionResult } from "../protocol/sharding/control.js";
 export type { FokosStoragePosition } from "../protocol/sharding/keys.js";
 export { DEFAULT_RUNTIME_CONFIG, resolveRuntimeConfig } from "./runtime-config.js";
 export type { FokosMigrationPageBudget, FokosRuntimeConfig, FokosRuntimeConfigOverrides } from "./runtime-config.js";
@@ -118,7 +118,8 @@ export type {
 	FokosMigrationPullRequest,
 	FokosDestroyRequest,
 	FokosPrepareDestroyRequest,
-	FokosRequestPromotionRequest,
+	FokosRepartitionStatusRequest,
+	FokosRequestRepartitionRequest,
 	FokosShardingAction,
 	FokosShardingActions,
 	FokosShardingRpcRequest,

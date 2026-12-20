@@ -2,7 +2,7 @@ import { maxHashDepth } from "../../sharding/hash-primitives.js";
 import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import { KeyCodec } from "../../sharding/key-codec.js";
 import type { FokosPartitionIdentity } from "../../sharding/route-context.js";
-import type { FokosShardingHooks } from "../../sharding/runtime-types.js";
+import type { FokosRepartitionCheck, FokosShardingHooks } from "../../sharding/runtime-types.js";
 import invariant from "../invariant.js";
 import type { FokosDBPolicy } from "../../protocol/fokosdb/policy.js";
 import { estimate, itemFacts, type StorageModel } from "./item-size.js";
@@ -171,6 +171,19 @@ export class SplitPlanner {
 		// Each read stays inside the slice: a bucket bound can be below `start`.
 		const read: SliceRead = (from, to, order) => source.compositeKeyFacts(routingHash, laterKey(start, from), earlierKey(end, to), order);
 		return planBucketBoundaries(itemStats.model, N, start, itemStats.buckets(routingHash, end), read);
+	}
+
+	/**
+	 * The check of the host before the runtime queues a repartition (`FokosShardingHooks.canRepartition`).
+	 * A range split needs at least `childCount` items, because each boundary is between two items. The
+	 * count reads at most `childCount` items. The host accepts each hash split and each promotion.
+	 */
+	canRepartition(input: FokosRepartitionCheck<FokosDBPolicy>): true | { refuse: string } {
+		if (input.kind !== "range_split") {
+			return true;
+		}
+		const { routingHash, start, end, childCount } = input;
+		return this.#opts.source.countItems(routingHash, start, end, childCount) >= childCount ? true : { refuse: "fewer_items" };
 	}
 
 	/**
