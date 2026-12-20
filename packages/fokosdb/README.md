@@ -238,6 +238,62 @@ Do the same in `fokosConfig()` of your `FokosDBTransactionCoordinatorDO` and
 > - A Durable Object class with another value than the one its data was written with answers
 >   `partition_init_failed` to all requests.
 
+### Repartition a partition on demand
+
+A partition splits automatically when it gets larger than its size cap. With `db.admin`, an operator
+can start a repartition before that, for example before a known load spike. A split under load
+imports data, and during the import the children answer writes with `partition_migrating`. A split of
+an empty partition imports nothing.
+
+> [!WARNING]
+> **A repartition is permanent.** FokosDB never merges partitions and never undoes a promotion. Each
+> split adds partitions, and each partition adds work to each `scanItems`. Each promotion adds an
+> entry to the topology.
+
+| `kind`          | What it does                                                                                | Target                                          |
+| --------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `hash_split`    | Splits a hash partition into `hashSplitN` children.                                         | A hash partition, or the hash leaf of a key.    |
+| `key_promotion` | Moves a hash key, and each hash key with the same routing hash, to a range tree of its own. | A hash key.                                     |
+| `range_split`   | Splits a range partition into `rangeSplitN` children.                                       | A range partition, or the partition of an item. |
+
+```ts
+// Split the root partition 3.
+const result = await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName: "h.3" } });
+
+// The split continues in the background. Read its state until it is "completed" or "cleaned".
+const status = await db.admin.repartitionStatus({ partitionId: result.partitionId });
+if (status.exists) console.log(status.split?.state);
+
+// Move a hot hash key to a range tree of its own.
+await db.admin.repartition({ kind: "key_promotion", hashKey: "tenant#42" });
+```
+
+A target is one of these:
+
+- `{ partitionId }`: the ID of a hash or a range partition.
+- `{ partitionLogicalName }`: the name of a hash partition, for example `h.3.1` for child 1 of root 3.
+- `{ hashKey, expectedPartitionId? }`: the hash leaf of the key. With `range_split`, add an optional
+  `sortKey` to select the range partition of the item.
+
+For a transaction coordinator, add `group: "coordinators"` to a `partitionId` or a
+`partitionLogicalName` target. A coordinator accepts only `hash_split`.
+
+A request does not check the size cap or the promotion threshold. The partition checks only that it
+can do the repartition. When it cannot, the answer is `queued: false` with a `reason`, for example
+`already_split`, `split_in_progress`, `max_depth`, or `partition_not_found`. An invalid target throws
+`admin_repartition_invalid`.
+
+`repartition` does not retry a transient fault. A key target of a split selects the partition of the
+key at the time of the request, so a second request with the same key can split a child of the first
+split. To make a retry safe, read the `partitionId` with `repartitionStatus` and the same key first,
+and give it as `expectedPartitionId`. A second promotion of a key answers `already_promoted`.
+
+`repartitionStatus` reads no items. It gives the role and the size of the partition, its import, its
+split with the origin (`admin` or `auto`) and the children, and, for a `{ hashKey }` target, the
+promotion of the key. For a partition that does not exist, it gives `{ exists: false }`.
+
+Each Worker that can write to the table can call `db.admin`. FokosDB has no other access check.
+
 ## Getting started with FokosDB
 
 ### Export your own subclass of each Durable Object class
