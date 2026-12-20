@@ -74,7 +74,16 @@ export type { FokosStoragePosition } from "../protocol/sharding/keys.js";
 export type { FokosAdminOutbox } from "./runtime-types.js";
 export type { RouteKey } from "./repartition-types.js";
 export type { FokosImportState } from "../protocol/sharding/control.js";
-export type { RepartitionKind } from "../protocol/sharding/control.js";
+export type {
+	FokosAdminAction,
+	FokosAdminActionRequest,
+	FokosAdminRequest,
+	FokosAdminTarget,
+	FokosRepartitionOrigin,
+	FokosRepartitionStatus,
+	FokosRequestRepartitionResult,
+	RepartitionKind,
+} from "../protocol/sharding/control.js";
 
 // ─── Encoded topology ─────────────────────────────────────────────────────────
 

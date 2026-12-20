@@ -86,6 +86,33 @@ const migrating = (routing?: FokosRouting) => {
 	return routing ? attachRouting(err, routing) : err;
 };
 
+describe("FokosShardingClient.sendAdmin", () => {
+	it("retries only by the policy of the call, not by the policy of the client", async () => {
+		const answers: Array<Error | null> = [];
+		const calls: string[] = [];
+		const client = makeClient(
+			(_ctx, doName) => ({
+				async fokosRpc(action: string) {
+					calls.push(`${doName}:${action}`);
+					const answer = answers.shift();
+					if (answer) {
+						throw answer;
+					}
+					return null;
+				},
+			}),
+			{ retry: retryAll(5) },
+		);
+		const at = { kind: "hash_leaf", hashKey: KeyCodec.encode("k") } as const;
+		answers.push(migrating());
+		await expect(client.sendAdmin("repartitionStatus", { at })).rejects.toThrow("migrating");
+		expect(calls).toHaveLength(1);
+		answers.push(migrating());
+		expect(await client.sendAdmin("repartitionStatus", { at }, { retry: retryAll(2) })).toBeNull();
+		expect(calls).toHaveLength(3);
+	});
+});
+
 describe("FokosShardingClient.send", () => {
 	it("sends once to the root of the key, and removes the internal hints", async () => {
 		const { stub, calls } = scripted([{ value: "ok", routing: routingOf(1) }]);
