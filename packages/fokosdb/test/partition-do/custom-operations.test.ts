@@ -25,7 +25,7 @@ import {
 	CONTROLLED_NS,
 	makePartition,
 	makeRangeRoot,
-	makeTriggeredRangeRoot,
+	makeSplitRangeRoot,
 	rangeOf,
 	TestPartition,
 	withMigrationHeld,
@@ -338,8 +338,7 @@ describe("the declarations of the custom operations", () => {
 
 describe("custom operations after a repartition", () => {
 	it("serves only the slice of a range partition, and a query clipped with ownedSortKeyEnd", async () => {
-		const { root, sks } = await makeTriggeredRangeRoot(2, { ns: NS });
-		await root.awaitSplitCompleted();
+		const { root, sks } = await makeSplitRangeRoot(2, { ns: NS });
 		const [first] = await root.children();
 		const end = rangeOf(first.ctx).endBoundary;
 		expect(end, "the first range child ends at a boundary").not.toBeNull();
@@ -390,13 +389,13 @@ describe("custom operations after a repartition", () => {
 	});
 
 	it("reads a read-only operation from the source during an import, and refuses a write operation", async () => {
-		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 		const names = Array.from({ length: 16 }, (_, i) => `user-${i}`);
 		for (const name of names) {
 			await script(partition, [name], [put(name, "s", name)]);
 		}
 		await withMigrationHeld(partition, async (waitForAllChildRequests) => {
-			await partition.triggerHashSplit();
+			await partition.requestSplit();
 			await partition.awaitSplitStarted();
 			await waitForAllChildRequests();
 
@@ -431,14 +430,13 @@ describe("custom operations after a repartition", () => {
 		const db = new FokosDB<TestCustomOps>({
 			table: { name: `ops.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
 			namespaces: testNamespaces("CONTROLLED_PARTITION_DO"),
-			hashSplitConditions: { maxSizeMb: 1 },
 		});
 		const { pCtx, stub } = owningPartition(db, { hashKey: "any", sortKey: "sk" });
 		const root = TestPartition.at(pCtx, stub);
 		await db.callPartition({ operation: "increment", hashKey: "user#1", request: { by: 1 } });
 		let call: Promise<unknown> | undefined;
 		await withMigrationHeld(root, async (waitForAllChildRequests) => {
-			await root.triggerHashSplit();
+			await root.requestSplit();
 			await root.awaitSplitStarted();
 			await waitForAllChildRequests();
 			const child = await root.childOwning("user#1");

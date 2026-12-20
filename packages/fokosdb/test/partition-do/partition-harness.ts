@@ -27,8 +27,17 @@ import type { RoutingHash } from "../../src/protocol/sharding/keys.js";
 import { PartialRangeTopology } from "../../src/sharding/partial-range-topology.js";
 import { FOKOS_KV_KEYS, FokosShardingStore } from "../../src/sharding/sharding-store.js";
 import type { FokosRepartitionStatus, RepartitionState } from "../../src/protocol/sharding/control.js";
+import { refOf } from "../../src/sharding/route-context.js";
 import { MAX_ITEM_BYTES, validateItemKeys } from "../../src/shared/transaction-limits.js";
-import { type OpenedPartitionRpc, type PartitionOptions, kb, makeStub, openedRpc, repartitionStatus, requestPromotion } from "./helpers.js";
+import {
+	type OpenedPartitionRpc,
+	type PartitionOptions,
+	kb,
+	makeStub,
+	openedRpc,
+	repartitionStatus,
+	requestRepartition,
+} from "./helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
 import { itemCount } from "../inspect.js";
@@ -54,7 +63,6 @@ export function imported(status: FokosRepartitionStatus): boolean {
 const FILLER_CHUNK_FRACTION = 0.35;
 // ~0.09 of the split budget per filler write, so ~12 writes cross the threshold; 200 is headroom.
 const MAX_FILLER_WRITES = 200;
-const MAX_RANGE_FILLER_WRITES = 200;
 
 function fillerChunk(maxSizeMb: number): string {
 	const chunkBytes = Math.min(
@@ -70,6 +78,7 @@ export const PROMOTION_TEST_MAX_SIZE_MB = 1;
 export const PROMOTION_BIG_DATA = "x".repeat(300 * 1024);
 const RANGE_SPLIT_MAX_SIZE_MB = 1;
 const RANGE_ITEM_DATA = "x".repeat(50 * 1024);
+const RANGE_FILL_ITEMS = 13;
 
 /**
  * The namespace of `ControlledPartitionDO`. A test that holds, counts, answers, or fails a call creates its
@@ -146,7 +155,7 @@ export class TestPartition {
 
 	/** Queues the promotion of `hashKey` on its hash leaf, as an admin request to this partition. A promotion that exists is not an error. */
 	async promote(hashKey: string) {
-		const result = await requestPromotion(this.stub, this.ctx, kb(hashKey));
+		const result = await requestRepartition(this.stub, this.ctx, "key_promotion", { kind: "hash_leaf", hashKey: kb(hashKey) });
 		invariant(
 			result.queued || result.reason === "already_promoted",
 			() => `${this.doName}: promotion of "${hashKey}" refused: ${JSON.stringify(result)}`,
@@ -159,6 +168,13 @@ export class TestPartition {
 		const status = await repartitionStatus(this.stub, this.ctx, { kind: "hash_leaf", hashKey: kb(hashKey) });
 		invariant(status?.promotion !== undefined, `${this.doName}: no hash leaf status for "${hashKey}"`);
 		return status.promotion?.state ?? null;
+	}
+
+	/** Queues a split of this partition with an admin request. A refusal is an error. */
+	async requestSplit(): Promise<void> {
+		const kind = isHashPartition(this.ctx) ? "hash_split" : "range_split";
+		const result = await requestRepartition(this.stub, this.ctx, kind, { kind: "partition", ref: refOf(this.ctx) });
+		invariant(result.queued, () => `${this.doName}: ${kind} refused: ${JSON.stringify(result)}`);
 	}
 
 	/** Returns deterministic hash children, including before the split starts. */
@@ -253,8 +269,8 @@ export class TestPartition {
 	async triggerHashSplit(writer: PartitionWriter = this): Promise<PutItemRpcRequest[]> {
 		invariant(isHashPartition(this.ctx), `${this.doName}: not a hash partition`);
 		invariant(!(await writer.status()).split, `${this.doName}: already splitting`);
-		const data = fillerChunk(this.maxSizeMb("hash"));
-		const capBytes = this.maxSizeMb("hash") * 1024 * 1024;
+		const data = fillerChunk(this.maxSizeMb());
+		const capBytes = this.maxSizeMb() * 1024 * 1024;
 		const keys = this.fillerHashKeys();
 		const items: PutItemRpcRequest[] = [];
 		for (let i = 0; i < MAX_FILLER_WRITES; i++) {
@@ -323,45 +339,52 @@ export class TestPartition {
 		throw new Error(`${this.doName}: could not generate enough owned hash keys`);
 	}
 
-	/** Queues a hash split, then drains the tree until this partition reports it complete. */
+	/** Splits this hash partition with an admin request, and waits until the split completes. It writes no items. */
 	async splitHash(): Promise<TestPartition[]> {
-		await this.triggerHashSplit();
+		await this.requestSplit();
 		await this.awaitSplitCompleted();
 		return await this.children();
 	}
 
-	/** Writes items until this range partition starts a split. */
-	async triggerRangeSplit(sortKey: (i: number) => string): Promise<string[]> {
+	/** Writes an item of the range hash key at `sortKey`. The key must be in the range of this partition. */
+	private async putRangeItem(sortKey: string, data: string): Promise<void> {
 		invariant(isRangePartition(this.ctx), `${this.doName}: not a range partition`);
-		invariant(!(await this.status()).split, `${this.doName}: already splitting`);
 		invariant(this.rangeHashKey !== null, `${this.doName}: the range hash key is not known`);
-		const hashKey = kb(this.rangeHashKey);
+		validateItemKeys(this.rangeHashKey, sortKey);
 		const { startBoundary, endBoundary } = rangeOf(this.ctx);
-		const data = "x".repeat(Math.min(RANGE_ITEM_DATA.length, Math.floor((this.maxSizeMb("range") * 1024 * 1024) / 20)));
-		const sks: string[] = [];
-		for (let i = 0; i < MAX_RANGE_FILLER_WRITES; i++) {
-			const sk = sortKey(i);
-			validateItemKeys(KeyCodec.decode(hashKey), sk);
-			invariant(!sks.includes(sk), `${this.doName}: duplicate filler sort key`);
-			invariant(
-				(startBoundary === null || KeyCodec.compare(kb(sk), startBoundary) >= 0) &&
-					(endBoundary === null || KeyCodec.compare(kb(sk), endBoundary) < 0),
-				`${this.doName}: filler sort key is outside the range`,
-			);
-			await this.put({ hashKey, sortKey: kb(sk), data, kind: "text" });
-			sks.push(sk);
-			// Stop on the exact write that queues the split: the byte-quantile boundaries depend on
-			// the stored rows, so extra writes would move them.
-			if ((await this.status()).split) {
-				return sks;
-			}
-		}
-		throw new Error(`${this.doName}: no range split after ${MAX_RANGE_FILLER_WRITES} writes; ${JSON.stringify(await this.status())}`);
+		invariant(
+			(startBoundary === null || KeyCodec.compare(kb(sortKey), startBoundary) >= 0) &&
+				(endBoundary === null || KeyCodec.compare(kb(sortKey), endBoundary) < 0),
+			`${this.doName}: sort key "${sortKey}" is outside the range`,
+		);
+		await this.put({ hashKey: kb(this.rangeHashKey), sortKey: kb(sortKey), data, kind: "text" });
 	}
 
-	/** Splits a range partition with sort keys inside its current range. */
+	/**
+	 * Writes `RANGE_FILL_ITEMS` items of `RANGE_ITEM_DATA` at the sort keys `${keyPrefix}000-<uuid>`,
+	 * `${keyPrefix}001-<uuid>`, and so on, and returns the sort keys. Their size stays below the range size cap
+	 * of `makeRangeRoot`. A split boundary is the shortest key between two items, so with the suffix no
+	 * boundary is a stored key.
+	 */
+	async fillRange(keyPrefix: string): Promise<string[]> {
+		const sks: string[] = [];
+		for (let i = 0; i < RANGE_FILL_ITEMS; i++) {
+			const sk = `${keyPrefix}${String(i).padStart(3, "0")}-${crypto.randomUUID()}`;
+			await this.putRangeItem(sk, RANGE_ITEM_DATA);
+			sks.push(sk);
+		}
+		return sks;
+	}
+
+	/**
+	 * Writes `rangeSplitN` small items at the sort keys `${keyPrefix}0000`, `${keyPrefix}0001`, and so on,
+	 * then splits this range partition with an admin request and waits until the split completes.
+	 */
 	async splitRange(keyPrefix: string): Promise<TestPartition[]> {
-		await this.triggerRangeSplit((i) => `${keyPrefix}${String(i).padStart(4, "0")}`);
+		for (let i = 0; i < this.ctx.rangeConfig.rangeSplitN; i++) {
+			await this.putRangeItem(`${keyPrefix}${String(i).padStart(4, "0")}`, "x");
+		}
+		await this.requestSplit();
 		await this.awaitSplitCompleted();
 		return await this.children();
 	}
@@ -377,7 +400,7 @@ export class TestPartition {
 
 	/** Grows the database past its configured hash-split size. */
 	async growPastSplitThreshold(): Promise<number> {
-		const maxSizeMb = this.maxSizeMb("hash");
+		const maxSizeMb = this.maxSizeMb();
 		const target = maxSizeMb * 1024 * 1024;
 		const chunk = fillerChunk(maxSizeMb);
 		const keys = this.fillerHashKeys();
@@ -416,7 +439,7 @@ export class TestPartition {
 		invariant(!(await this.status()).split, `${this.doName}: already splitting`);
 		invariant(!(await this.promotionState(hashKey)), `${this.doName}: key already queued for promotion`);
 		const prefix = `_promotion_${crypto.randomUUID()}`;
-		const data = "x".repeat(Math.min(RANGE_ITEM_DATA.length, fillerChunk(this.maxSizeMb("hash")).length));
+		const data = "x".repeat(Math.min(RANGE_ITEM_DATA.length, fillerChunk(this.maxSizeMb()).length));
 		const items: PutItemRpcRequest[] = [];
 		for (let i = 0; i < MAX_FILLER_WRITES; i++) {
 			const sortKey = sortKeyAt?.(i) ?? `${prefix}_${i}`;
@@ -449,9 +472,9 @@ export class TestPartition {
 		await drainUntil([this], async () => (await this.status()).role === "router", `${this.doName} split start`);
 	}
 
-	private maxSizeMb(kind: "hash" | "range"): number {
-		const maxSizeMb = kind === "hash" ? this.ctx.policy.hashSplitConditions.maxSizeMb : this.ctx.policy.rangeSplitConditions.maxSizeMb;
-		invariant(maxSizeMb, `${this.doName}: no ${kind} maxSizeMb configured`);
+	private maxSizeMb(): number {
+		const { maxSizeMb } = this.ctx.policy.hashSplitConditions;
+		invariant(maxSizeMb, `${this.doName}: no hash maxSizeMb configured`);
 		return maxSizeMb;
 	}
 }
@@ -474,8 +497,8 @@ type DrivePass = { doName: string; changed: boolean; alarmAt: number | null; sna
 // A round is idle when no pass changed a node and no node has an alarm. The runtime keeps an alarm
 // at the earliest deadline of its jobs, thus a node with no alarm has no work that the loop can wait
 // for. The idle rounds give an in-memory timer, such as the TTL sweep, the time to operate.
-const IDLE_ROUNDS_BEFORE_FAILURE = 20;
-const IDLE_PAUSE_MS = 100;
+const IDLE_ROUNDS_BEFORE_FAILURE = 200;
+const IDLE_PAUSE_MS = 10;
 // A retry or a cleanup can be due some seconds later. The loop waits for it in steps, and it
 // examines the condition after each step.
 const MAX_PENDING_PAUSE_MS = 1000;
@@ -668,16 +691,15 @@ export async function withMigrationHeld<T>(
 	}
 }
 
-/** Creates an empty range root so range tests do not also test promotion detection. */
 /**
- * A promoted range root. `hashPartition` is the hash partition that promoted the key, and it is the
- * partition a client reaches first: a test that must route into the range tree from outside sends
- * its request there rather than to the root.
+ * An empty range root, promoted with an admin request, so range tests do not also test promotion detection.
+ * `hashPartition` is the hash partition that promoted the key, and it is the partition a client reaches
+ * first: a test that must route into the range tree from outside sends its request there rather than to the root.
  */
 export async function makeRangeRoot(
 	rangeSplitN: number,
 	overrides?: PartitionOptions,
-): Promise<{ root: TestPartition; sks: string[]; hashPartition: TestPartition }> {
+): Promise<{ root: TestPartition; hashPartition: TestPartition }> {
 	const hashPartition = makePartition({
 		tableName: `rangesplit.${crypto.randomUUID()}`,
 		rangeSplitN,
@@ -685,15 +707,20 @@ export async function makeRangeRoot(
 		...overrides,
 	});
 	await hashPartition.promote("alice");
-	return { root: await hashPartition.awaitPromoted("alice"), sks: [], hashPartition };
+	return { root: await hashPartition.awaitPromoted("alice"), hashPartition };
 }
 
-export async function makeTriggeredRangeRoot(
+/**
+ * A promoted range root that holds the items of `fillRange` at the sort keys `sks`, and that split into
+ * `rangeSplitN` children with an admin request. The split is complete.
+ */
+export async function makeSplitRangeRoot(
 	rangeSplitN: number,
 	overrides?: PartitionOptions,
 ): Promise<{ root: TestPartition; sks: string[]; hashPartition: TestPartition }> {
-	const { root, sks, hashPartition } = await makeRangeRoot(rangeSplitN, overrides);
-	const start = sks.length;
-	sks.push(...(await root.triggerRangeSplit((i) => `sk${String(i + start).padStart(3, "0")}-${crypto.randomUUID()}`)));
+	const { root, hashPartition } = await makeRangeRoot(rangeSplitN, overrides);
+	const sks = await root.fillRange("sk");
+	await root.requestSplit();
+	await root.awaitSplitCompleted();
 	return { root, sks, hashPartition };
 }

@@ -12,7 +12,7 @@ import type { QueryItemsRpcRequest } from "../../src/protocol/fokosdb/items.js";
 import invariant from "../../src/shared/invariant.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { collidingHashKeys } from "../hash-digits.js";
-import { kb, makeStub, requestPromotion } from "./helpers.js";
+import { kb, makeStub, requestRepartition } from "./helpers.js";
 import { drainUntil, makePartition, TestPartition } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
@@ -83,7 +83,10 @@ async function splitAndCheckChildren(parent: TestPartition): Promise<TestPartiti
 	// A root gets its identity from its first request.
 	await parent.status();
 	const before = await intervalsOf(parent);
-	const children = await parent.splitHash();
+	// The filler writes give each child rows to import.
+	await parent.triggerHashSplit();
+	await parent.awaitSplitCompleted();
+	const children = await parent.children();
 	// A router keeps its scope, but owns no rows in it.
 	expect(await intervalsOf(parent)).toEqual({ scope: before.scope, owned: null });
 	let childRows = 0;
@@ -98,6 +101,7 @@ async function splitAndCheckChildren(parent: TestPartition): Promise<TestPartiti
 		expect((await rowsOf(parent, interval)).rows - (await rowsOf(parent, interval)).outside).toBe(rows);
 		childRows += rows;
 	}
+	expect(childRows).toBeGreaterThan(0);
 	expect(childRows).toBe((await rowsOf(parent, before.scope)).rows);
 	return children;
 }
@@ -152,7 +156,7 @@ describe("FokosDBPartitionDO — storage intervals", () => {
 					await partition.put({ hashKey, sortKey: kb(sk), data: "d", kind: "text" });
 				}
 			}
-			await requestPromotion(partition.stub, partition.ctx, lower);
+			await requestRepartition(partition.stub, partition.ctx, "key_promotion", { kind: "hash_leaf", hashKey: lower });
 			const rangeRoot = TestPartition.at(resolveRangePartitionContext(partition.ctx, routingHash, null, null));
 			await drainUntil(
 				[partition, rangeRoot],

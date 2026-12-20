@@ -1,4 +1,4 @@
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { FokosDB, type FokosDBOptions } from "../src/client/db.js";
@@ -25,7 +25,6 @@ import type { FokosTopologyRead } from "../src/protocol/sharding/topology.js";
 import { TARGET_WAIT } from "./partition-do/helpers.js";
 import { makeRangeRoot } from "./partition-do/partition-harness.js";
 import { untilAvailable } from "./property-based/harness.js";
-import { testPartitionStub } from "./stub-helpers.js";
 import { testRoutingHashSeedResolver } from "./routing-hash.js";
 import { systemPlatform } from "../src/shared/platform.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../src/protocol/sharding/level.js";
@@ -55,20 +54,13 @@ async function servedBitCount(shardGroup: string, ns?: AnyDurableObjectNamespace
 	return parseHashBody((read as { body: Uint8Array }).body).bitCount;
 }
 
-/** Writes items until the root of the table splits, and returns the keys. */
+/** Writes small items, splits the root of the table with an admin request, and returns the keys. */
 async function splitRoot(db: FokosDB): Promise<string[]> {
-	const keys: string[] = [];
-	const doNames = new Set<string>();
-	for (let i = 0; i < 10; i++) {
-		const hashKey = `item-${i}`;
-		// A write fails for a short time while a split is in progress.
-		const { meta } = await untilAvailable(() => db.putItem({ hashKey, data: ITEM_DATA }));
-		doNames.add(meta.partitions[0].servedByActorName!);
-		keys.push(hashKey);
+	const keys = Array.from({ length: 10 }, (_, i) => `item-${i}`);
+	for (const hashKey of keys) {
+		await db.putItem({ hashKey, data: "v" });
 	}
-	for (const doName of doNames) {
-		await runDurableObjectAlarm(testPartitionStub(doName));
-	}
+	expect(await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName: "h.0" } })).toMatchObject({ queued: true });
 	return keys;
 }
 

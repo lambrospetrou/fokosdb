@@ -20,7 +20,7 @@ import {
 	CONTROLLED_NS,
 	makePartition,
 	makeRangeRoot,
-	makeTriggeredRangeRoot,
+	makeSplitRangeRoot,
 	PROMOTION_TEST_MAX_SIZE_MB,
 	withMigrationHeld,
 	rangeOf,
@@ -448,19 +448,11 @@ describe("FokosDBPartitionDO — range split", () => {
 	});
 
 	describe("queryItems across the split range tree", () => {
-		// Build a promoted range root, populate it, and complete its split into N leaf children.
-		const buildSplitTree = async (N: number) => {
-			const { root, sks } = await makeTriggeredRangeRoot(N);
-			expect(sks.length).toBeGreaterThanOrEqual(N);
-			await root.awaitSplitCompleted();
-			return { root, sks };
-		};
-
 		// Every read-only test walks the same settled N=4 tree, so it is built once. A test that
 		// writes items or freezes a migration mid-flight builds a tree of its own.
 		let sharedTree: { root: TestPartition; sks: string[] };
 		beforeAll(async () => {
-			sharedTree = await buildSplitTree(4);
+			sharedTree = await makeSplitRangeRoot(4);
 		});
 
 		// Children in ascending boundary order; the leftmost child has a null start boundary.
@@ -547,13 +539,12 @@ describe("FokosDBPartitionDO — range split", () => {
 			const N = 4;
 			const { root, hashPartition } = await makeRangeRoot(N);
 			const pad = "x".repeat(400);
-			const sks = await root.triggerRangeSplit((i) => `${pad}${String(i).padStart(4, "0")}`);
-			await root.awaitSplitCompleted();
+			await root.splitRange(pad);
 
 			const envelope = await hashPartition.stub.apiQueryItems(hashPartition.ctx, fullRequest());
 			const res = opened(envelope);
 			expect(res.nextCursor).toBeNull();
-			expect(res.items).toHaveLength(sks.length);
+			expect(res.items).toHaveLength(N);
 			expect(envelope.routing.servedByTruncated).toBe(true);
 
 			expect(res.meta.partitions).toHaveLength(N);
@@ -650,13 +641,13 @@ describe("FokosDBPartitionDO — range split", () => {
 				// The executeLocal action always calls queryItemsLocal and bypasses the child routing. forwardCount=0
 				// asserts that: a walk of the children would report one forward per child, migrated or not.
 				const N = 2;
-				const { root, sks } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
+				const { root } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
 
 				// Start the real split with child transaction-metadata responses held at the parent.
 				// Check the migration state instead of assuming that child alarms have not run.
 				await withMigrationHeld(root, async (waitForAllChildRequests) => {
-					const start = sks.length;
-					sks.push(...(await root.triggerRangeSplit((i) => `sk${String(i + start).padStart(3, "0")}-${crypto.randomUUID()}`)));
+					const sks = await root.fillRange("sk");
+					await root.requestSplit();
 					await root.awaitSplitStarted();
 					await waitForAllChildRequests();
 					const children = await root.children();
@@ -799,7 +790,7 @@ describe("FokosDBPartitionDO — range split", () => {
 		it("a descending page that stops on a child start boundary evaluates the boundary item on the next page", async () => {
 			const N = 4;
 			// Writes its own boundary item, so it cannot use the shared tree.
-			const { root, sks } = await buildSplitTree(N);
+			const { root, sks } = await makeSplitRangeRoot(N);
 			const children = byBoundary(await root.children());
 			const B = rangeOf(children[2].ctx).startBoundary!;
 			// Boundaries are separators between keys, not keys: an item exactly on the boundary is new.
@@ -825,7 +816,7 @@ describe("FokosDBPartitionDO — range split", () => {
 		it("a count page that spends the visit budget on empty leaves returns count 0 with a cursor", async () => {
 			const N = 4;
 			// Deletes most items, so it cannot use the shared tree.
-			const { root, sks } = await buildSplitTree(N);
+			const { root, sks } = await makeSplitRangeRoot(N);
 			const children = byBoundary(await root.children());
 			const owns = (child: TestPartition, sk: string) => {
 				const start = rangeOf(child.ctx).startBoundary ?? KeyCodec.encodeOptional(undefined);
@@ -853,8 +844,7 @@ describe("FokosDBPartitionDO — range split", () => {
 		});
 
 		it("a nested range router keeps the last non-null child lastEvaluatedCursor when the last child drains empty", async () => {
-			const { root } = await makeTriggeredRangeRoot(2);
-			await root.awaitSplitCompleted();
+			const { root } = await makeSplitRangeRoot(2);
 			const children = await root.children();
 			const left = children.find((c) => rangeOf(c.ctx).startBoundary === null)!;
 			const grandchildren = byBoundary(await left.splitRange("aa"));
@@ -883,10 +873,10 @@ describe("FokosDBPartitionDO — range split", () => {
 
 		it("a migrating range child answers a count query from its parent", { concurrent: false }, async () => {
 			const N = 2;
-			const { root, sks } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
+			const { root } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
 			await withMigrationHeld(root, async (waitForAllChildRequests) => {
-				const start = sks.length;
-				sks.push(...(await root.triggerRangeSplit((i) => `sk${String(i + start).padStart(3, "0")}-${crypto.randomUUID()}`)));
+				const sks = await root.fillRange("sk");
+				await root.requestSplit();
 				await root.awaitSplitStarted();
 				await waitForAllChildRequests();
 
@@ -954,10 +944,10 @@ describe("FokosDBPartitionDO — range split", () => {
 
 		it("a migrating range child answers a projected query from its parent", { concurrent: false }, async () => {
 			const N = 2;
-			const { root, sks } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
+			const { root } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
 			await withMigrationHeld(root, async (waitForAllChildRequests) => {
-				const start = sks.length;
-				sks.push(...(await root.triggerRangeSplit((i) => `sk${String(i + start).padStart(3, "0")}-${crypto.randomUUID()}`)));
+				const sks = await root.fillRange("sk");
+				await root.requestSplit();
 				await root.awaitSplitStarted();
 				await waitForAllChildRequests();
 
@@ -981,10 +971,10 @@ describe("FokosDBPartitionDO — range split", () => {
 
 		it("a migrating range child answers a filtered query from its parent", { concurrent: false }, async () => {
 			const N = 2;
-			const { root, sks } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
+			const { root } = await makeRangeRoot(N, { ns: CONTROLLED_NS });
 			await withMigrationHeld(root, async (waitForAllChildRequests) => {
-				const start = sks.length;
-				sks.push(...(await root.triggerRangeSplit((i) => `sk${String(i + start).padStart(3, "0")}-${crypto.randomUUID()}`)));
+				const sks = await root.fillRange("sk");
+				await root.requestSplit();
 				await root.awaitSplitStarted();
 				await waitForAllChildRequests();
 
@@ -1036,14 +1026,14 @@ describe("FokosDBPartitionDO — range split", () => {
 		// A promoted key whose range tree has a deeper left edge than the rest: the root splits into N
 		// leaves, and the leftmost leaf — the one with the unbounded start — then splits again.
 		const buildDeepLeftEdge = async (N: number) => {
-			const { root, sks, hashPartition } = await makeTriggeredRangeRoot(N);
-			await root.awaitSplitCompleted();
+			const { root, sks, hashPartition } = await makeSplitRangeRoot(N);
 
 			const leftmost = (await root.children()).find((c) => rangeOf(c.ctx).startBoundary === null);
 			invariant(leftmost, "the range root has a child with an unbounded start");
-			// "sa" sorts below every "sk" filler, so these land inside the leftmost leaf whatever its
-			// end boundary is. triggerRangeSplit asserts that for each key it writes.
-			const deepSks = await leftmost.triggerRangeSplit((i) => `sa${String(i).padStart(4, "0")}`);
+			// "sa" sorts below every "sk" item, so these land inside the leftmost leaf whatever its end
+			// boundary is. The items are as large as the "sk" items, so the split puts them in more than one child.
+			const deepSks = await leftmost.fillRange("sa");
+			await leftmost.requestSplit();
 			await leftmost.awaitSplitCompleted();
 
 			return { hashPartition, root, all: [...sks, ...deepSks].sort(), deepSks };

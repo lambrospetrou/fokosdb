@@ -403,7 +403,7 @@ describe("FokosDBPartitionDO — the locks of a key that a real promotion moves"
 		const rangeRoot = partition.rangeRoot("alice");
 		await rangeRoot.controlled.testRuntimeConfig({ importRetryBaseMs: 1, importRetryMaxMs: 1 });
 		await partition.controlled.testRefuseAcks(true);
-		await partition.triggerPromotion("alice");
+		await partition.promote("alice");
 		await partition.awaitPromotion("alice", ["cutover"]);
 		await rangeRoot.awaitMigrationCompleted();
 		expect(await partition.promotionState("alice")).toBe("cutover");
@@ -447,7 +447,7 @@ describe("FokosDBPartitionDO — the locks of a key that a real promotion moves"
 	});
 
 	it("repairs a moved lock during the import, after the import, and on the range root after the completion", async () => {
-		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
+		const partition = makePartition({ ns: CONTROLLED_NS });
 		const rangeRoot = partition.rangeRoot("alice");
 		const spanning = await prepareOn(partition, [
 			{ hashKey: "alice", sortKey: "sk1" },
@@ -459,7 +459,7 @@ describe("FokosDBPartitionDO — the locks of a key that a real promotion moves"
 
 		await partition.controlled.testHoldPulls({ stream: "items", target: rangeRoot.doName });
 		try {
-			await partition.triggerPromotion("alice");
+			await partition.promote("alice");
 			await partition.awaitPromotion("alice", ["cutover"]);
 
 			// The range root imports, so the call fails after the source commits its own row.
@@ -524,7 +524,7 @@ describe("FokosDBPartitionDO — the locks on a hash split router", () => {
 	}
 
 	it("keeps every copy until the last acknowledgement, and each child resolves its own rows", async () => {
-		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 		const [first, second] = [keyForChild(partition, 0), keyForChild(partition, 1)];
 		const [firstChild, secondChild] = partition.hashChildren();
 		await keepTestLocks(partition, firstChild, secondChild);
@@ -537,7 +537,7 @@ describe("FokosDBPartitionDO — the locks on a hash split router", () => {
 
 		await partition.controlled.testHoldPulls({ stream: "items", target: secondChild.doName });
 		try {
-			await partition.triggerHashSplit();
+			await partition.requestSplit();
 			await partition.awaitSplitStarted();
 			await firstChild.awaitMigrationCompleted();
 

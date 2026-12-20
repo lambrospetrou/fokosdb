@@ -10,7 +10,6 @@ import { CURSOR_VERSION, encodeCursor } from "../src/shared/query/cursor.js";
 import { MAX_PARTITION_VISITS_PER_PAGE } from "../src/shared/query/page-budget.js";
 import type { ScanItemsOptions, ScanItemsResult } from "../src/shared/types.js";
 import { routingHashOf } from "../src/sharding/hash-primitives.js";
-import { KeyCodec } from "../src/sharding/key-codec.js";
 import { compareStorageKeys } from "../src/sharding/storage-position.js";
 import { kb } from "./partition-do/helpers.js";
 import { TestPartition } from "./partition-do/partition-harness.js";
@@ -187,7 +186,6 @@ describe("FokosDB scanItems", () => {
 			table: { name: `scan.${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
 			namespaces: testNamespaces(),
 			rangeSplitN: 2,
-			rangeSplitConditions: { maxSizeMb: 1 },
 		});
 		await putAll(db, KEYS);
 		const root = TestPartition.at(partitionRouter(db).rootContext(kb("user-3")));
@@ -197,8 +195,7 @@ describe("FokosDB scanItems", () => {
 		expect((await drain(db, { limit: 5 })).keys).toEqual(expected);
 
 		const first = await db.scanItems({ limit: 2 });
-		const filler = await rangeRoot.triggerRangeSplit((i) => `t${String(i).padStart(4, "0")}`);
-		await rangeRoot.awaitSplitCompleted();
+		await rangeRoot.splitRange("t");
 		let cursor = first.cursor;
 		const keys = text(first.items);
 		while (cursor !== undefined) {
@@ -206,16 +203,15 @@ describe("FokosDB scanItems", () => {
 			keys.push(...text(page.items));
 			cursor = page.cursor;
 		}
-		expect(keys).toEqual(storageOrder(db, [...KEYS, ...filler.map((sk): Key => ["user-3", sk])]));
+		expect(keys).toEqual(storageOrder(db, [...KEYS, ["user-3", "t0000"], ["user-3", "t0001"]]));
 	});
 
 	it("returns each item once when a hash partition splits between two pages", async () => {
-		const db = makeDB({ rootTreesN: 1, maxSizeMb: 1 });
+		const db = makeDB({ rootTreesN: 1 });
 		await putAll(db, KEYS);
 		const first = await db.scanItems({ limit: 10 });
 		const root = TestPartition.at(partitionRouter(db).rootContext(kb("user-0")));
-		const filler = await root.triggerHashSplit();
-		await root.awaitSplitCompleted();
+		await root.splitHash();
 		const keys = text(first.items);
 		let cursor = first.cursor;
 		while (cursor !== undefined) {
@@ -223,10 +219,7 @@ describe("FokosDB scanItems", () => {
 			keys.push(...text(page.items));
 			cursor = page.cursor;
 		}
-		const fillerKeys = new Set(
-			filler.map((item) => `${KeyCodec.decode(item.hashKey) as string}/${KeyCodec.decode(item.sortKey!) as string}`),
-		);
 		expect(new Set(keys).size).toBe(keys.length);
-		expect(keys.filter((key) => !fillerKeys.has(key))).toEqual(storageOrder(db, KEYS));
+		expect(keys).toEqual(storageOrder(db, KEYS));
 	});
 });

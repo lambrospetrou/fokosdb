@@ -151,11 +151,11 @@ describe("FokosDBPartitionDO — the operations of one item reach one owner", ()
 
 describe("FokosDBPartitionDO — a lock row of an item with more than one operation moves with its key", () => {
 	it("moves the operation list and the last-write data in a promotion, and the range root applies them", async () => {
-		const partition = makePartition({ hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
+		const partition = makePartition();
 		const request = prepareOf([put("alice", "locked", { n: 1 }), put("bob", "sk1", "b"), update("alice", "locked")]);
 		expect(await partition.rpc.txPrepare(partition.ctx, request)).toMatchObject({ outcome: "accepted" });
 
-		await partition.triggerPromotion("alice");
+		await partition.promote("alice");
 		const rangeRoot = await partition.awaitPromoted("alice");
 		expect(await locksOf(rangeRoot, request.transactionId)).toEqual([
 			{
@@ -180,7 +180,7 @@ describe("FokosDBPartitionDO — a lock row of an item with more than one operat
 	}, 30_000);
 
 	it("moves each lock row to its child in a hash split, and each child applies its own entries", async () => {
-		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
+		const partition = makePartition({ hashSplitN: 2 });
 		const left = findKey("ordered-split", (k) => childDigit(partition.ctx.topology, kb(k), 0) === 0);
 		const right = findKey("ordered-split", (k) => childDigit(partition.ctx.topology, kb(k), 0) === 1);
 		const request = prepareOf([

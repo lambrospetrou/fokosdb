@@ -14,7 +14,7 @@ import {
 	PROMOTION_TEST_MAX_SIZE_MB,
 	type TestPartition,
 	makePartition,
-	makeTriggeredRangeRoot,
+	makeSplitRangeRoot,
 	rangeOf,
 } from "./partition-harness.js";
 import { fokosOf } from "../fokos-of.js";
@@ -22,11 +22,9 @@ import { fokosOf } from "../fokos-of.js";
 describe.concurrent("FokosDBPartitionDO — range split", () => {
 	// The read-only tests walk the same settled N=4 tree, so it is built once. A test that needs
 	// another N, another config, or that changes a child's stored policy builds its own.
-	let shared: Awaited<ReturnType<typeof makeTriggeredRangeRoot>>;
+	let shared: Awaited<ReturnType<typeof makeSplitRangeRoot>>;
 	beforeAll(async () => {
-		const built = await makeTriggeredRangeRoot(4);
-		await built.root.awaitSplitCompleted();
-		shared = built;
+		shared = await makeSplitRangeRoot(4);
 	});
 
 	it("splits a populated leaf into N contiguous children covering [−∞, +∞); the node becomes a pure router", async () => {
@@ -48,10 +46,11 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 			// call, so adjacent boundaries are equal bytes and not one shared object.
 			expect(rangeOf(children[i]).endBoundary).toStrictEqual(rangeOf(children[i + 1]).startBoundary);
 		}
-		// 17 items of equal size give the targets 4.25, 8.5 and 12.75 items. Each boundary is the gap nearest
-		// its target, and the tie at 8.5 selects the earlier gap.
-		expect(sks).toHaveLength(17);
-		expect(children.map((c) => rangeOf(c).endBoundary)).toEqual([kb("sk004"), kb("sk008"), kb("sk013"), null]);
+		// 13 items of equal size give the targets 3.25, 6.5 and 9.75 items. Each boundary is in the gap nearest
+		// its target, and the tie at 6.5 selects the earlier gap. A boundary is the shortest key between the
+		// two items of its gap, thus "sk01" is between "sk009-…" and "sk010-…".
+		expect(sks).toHaveLength(13);
+		expect(children.map((c) => rangeOf(c).endBoundary)).toEqual([kb("sk003"), kb("sk006"), kb("sk01"), null]);
 
 		// Every item is still readable through the router, and each read forwards exactly once.
 		for (const sk of sks) {
@@ -65,8 +64,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 		// The split record stores a full child context, captured when the split ran. Forwarding that
 		// snapshot hands the child split thresholds an operator has since changed, and the child then
 		// persists the stale values as its own — a silent downgrade that survives every later request.
-		const { root, sks } = await makeTriggeredRangeRoot(2);
-		await root.awaitSplitCompleted();
+		const { root, sks } = await makeSplitRangeRoot(2);
 
 		const child = (await root.children())[0];
 		const splitTimeMaxSizeMb = child.ctx.policy.rangeSplitConditions.maxSizeMb!;
@@ -120,8 +118,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 	describe("rangeAncestors / rangeDepth propagation", () => {
 		it("propagates rangeDepth and the ancestor set across two levels of splits", async () => {
 			const N = 2;
-			const { root } = await makeTriggeredRangeRoot(N);
-			await root.awaitSplitCompleted();
+			const { root } = await makeSplitRangeRoot(N);
 
 			// Every depth-1 child: rangeDepth=1, rangeAncestors=[] (a depth-1 partition has no ancestor entry).
 			const children = await root.children();
@@ -165,8 +162,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 
 		it("is fully inert when rangeAncestorsConfig={fromRoot:0,fromLeaf:0}: every response has rangeAncestors:[]", async () => {
 			const N = 2;
-			const { root } = await makeTriggeredRangeRoot(N, { rangeAncestorsConfig: { fromRoot: 0, fromLeaf: 0 } });
-			await root.awaitSplitCompleted();
+			const { root } = await makeSplitRangeRoot(N, { rangeAncestorsConfig: { fromRoot: 0, fromLeaf: 0 } });
 
 			const children = await root.children();
 			const leftChild = children.find((c) => rangeOf(c.ctx).startBoundary === null)!;
@@ -192,8 +188,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 			);
 
 		it("a range root stores only the slices strictly inside one of its children", async () => {
-			const { root } = await makeTriggeredRangeRoot(2);
-			await root.awaitSplitCompleted();
+			const { root } = await makeSplitRangeRoot(2);
 			const leftChild = (await root.children()).find((c) => rangeOf(c.ctx).startBoundary === null)!;
 			const leftGrandchild = (await leftChild.splitRange("aa")).find((c) => rangeOf(c.ctx).startBoundary === null)!;
 			// "a0000" sorts before each "aa…" key, so it lands in the leftmost grandchild.
@@ -209,8 +204,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 		}, 30_000);
 
 		it("a hash partition jumps to a depth-1 owner of a promoted key on the second read", async () => {
-			const { root, sks, hashPartition } = await makeTriggeredRangeRoot(2);
-			await root.awaitSplitCompleted();
+			const { sks, hashPartition } = await makeSplitRangeRoot(2);
 
 			const first = await hashPartition.get({ hashKey: kb("alice"), sortKey: kb(sks[0]) });
 			expect(first.found).toBe(true);
@@ -222,8 +216,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 		});
 
 		it("a transaction through the partition that holds the route override jumps to the depth-2 owner", async () => {
-			const { root, hashPartition } = await makeTriggeredRangeRoot(2);
-			await root.awaitSplitCompleted();
+			const { root, hashPartition } = await makeSplitRangeRoot(2);
 			const leftChild = (await root.children()).find((c) => rangeOf(c.ctx).startBoundary === null)!;
 			const owner = (await leftChild.splitRange("aa")).find((c) => rangeOf(c.ctx).startBoundary === null)!;
 
@@ -259,8 +252,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 		}, 30_000);
 
 		it("a hash partition jumps to a depth-2 owner when rangeAncestorsConfig={fromRoot:0,fromLeaf:0}", async () => {
-			const { root, hashPartition } = await makeTriggeredRangeRoot(2, { rangeAncestorsConfig: { fromRoot: 0, fromLeaf: 0 } });
-			await root.awaitSplitCompleted();
+			const { root, hashPartition } = await makeSplitRangeRoot(2, { rangeAncestorsConfig: { fromRoot: 0, fromLeaf: 0 } });
 			const leftChild = (await root.children()).find((c) => rangeOf(c.ctx).startBoundary === null)!;
 			await leftChild.splitRange("aa");
 

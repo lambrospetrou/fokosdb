@@ -10,9 +10,9 @@ import { CONTROLLED_NS, makePartition, withMigrationHeld } from "./partition-har
 
 describe("FokosDBPartitionDO — apiBatchWriteItems on an importing child", () => {
 	it("answers unprocessed with partition_migrating and applies nothing", async () => {
-		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
+		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitN: 2 });
 		await withMigrationHeld(partition, async (waitForAllChildRequests) => {
-			await partition.triggerHashSplit();
+			await partition.requestSplit();
 			await partition.awaitSplitStarted();
 			await waitForAllChildRequests();
 			const child = await partition.childOwning("k");
