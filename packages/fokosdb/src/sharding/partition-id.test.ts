@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { KeyCodec } from "./key-codec.js";
 import type { FokosCompositeKey } from "../protocol/sharding/keys.js";
 import {
+	decodeTargetRef,
 	encodeRangeComponent,
 	identityDepth,
 	isHashPartition,
@@ -734,5 +735,17 @@ describe("partitionIdentityFrom", () => {
 		expect(identity.routingHashSeed).toBe(routingHashSeedOf(base));
 		expect(identityDepth(identity)).toBe(1);
 		expect(() => partitionIdentityFrom(range, defaultRoutingHashSeedResolver)).toThrow(invariantFailure(/needs its depth and ancestors/));
+	});
+});
+
+describe("decodeTargetRef", () => {
+	const topology = { shardGroup: "sg", rootTreesN: 16, hashSplitN: 2 };
+	const root10 = PartitionIdHelper.hashId("sg", 10);
+
+	it("refuses an ID in upper-case hex, because a root stores the ID of the request as its identity", () => {
+		expect(root10.opaque).toMatch(/[a-f]/);
+		expect(() => decodeTargetRef({ partitionId: root10.opaque.toUpperCase(), doName: root10.doName }, topology)).toThrow(
+			fokosErrorWith("admin_repartition_invalid"),
+		);
 	});
 });

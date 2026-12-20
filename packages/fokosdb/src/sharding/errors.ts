@@ -26,6 +26,8 @@ export const SHARDING_VALIDATION_CODES = defineCodes("FokosValidationError", "ca
 	partition_context_options_invalid: "nr8nsg",
 	/** A topology report is not valid, or it disagrees with the stored topology of its shard group. */
 	topology_event_invalid: "zs77yh",
+	/** A repartition request or a status request names a kind or a target that does not match. */
+	admin_repartition_invalid: "8gtm5j",
 });
 
 /** The routing defects. They are internal errors, and partition code raises each one before any handler runs. */

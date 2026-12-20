@@ -9,7 +9,7 @@ import type { RouteKey } from "./repartition-types.js";
 import type { FokosSpan, FokosStorageInterval, NormalizedPosition } from "./runtime-types.js";
 
 /** The empty key: the minimum `hk` or `sk` of a position. */
-const NO_KEY = KeyCodec.encodeOptional(undefined);
+export const NO_KEY = KeyCodec.encodeOptional(undefined);
 
 /**
  * The position of a route key or of a storage key in the storage order. A route key costs one hash in

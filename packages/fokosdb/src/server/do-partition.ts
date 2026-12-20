@@ -67,7 +67,7 @@ import {
 	type PromotionCandidate,
 } from "../shared/partition/transaction-participant.js";
 import { TtlExpiry } from "../shared/partition/ttl-expiry.js";
-import { promotionFloor, SplitPlanner } from "../shared/partition/split-planner.js";
+import { maxSplitBytes, promotionFloor, SplitPlanner } from "../shared/partition/split-planner.js";
 import { promotedRoutingHashOf } from "../sharding/repartition-slice.js";
 import { resolvePartitionConfig, type PartitionDOConfig, type PartitionDOConfigOverrides } from "./host-config.js";
 import { FokosMigrationHost } from "../shared/partition/fokos-migration-host.js";
@@ -1204,11 +1204,22 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				whileMigrating: "throw",
 				local: async (req) => {
 					this.#requireTestRpcs("debugForcePromoteKey");
-					const result = await this.fokos.requestPromotion(req.hashKey);
+					// A range partition holds only keys that have a promotion, and a promotion is permanent.
+					if (this.fokos.identity().kind === "range") {
+						return { queued: false, status: promotedKeyStatusOf("cleaned") };
+					}
+					const result = await this.fokos.fokosRpc("requestRepartition", {
+						protocol: FOKOS_PROTOCOL_LEVEL,
+						target: this.fokos.identity().ref,
+						repartition: "key_promotion",
+						at: { kind: "hash_leaf", hashKey: req.hashKey },
+						origin: "admin",
+					});
 					if (result.queued) {
 						return { queued: true, status: promotedKeyStatusOf(result.state) };
 					}
 					if (result.reason === "already_promoted") {
+						invariant(result.state, "fokos/partition.debugForcePromoteKey: an already_promoted refusal names its promotion");
 						return { queued: false, status: promotedKeyStatusOf(result.state) };
 					}
 					// The owner still holds the key and a split row refused the promotion: the key moves soon.
@@ -1244,6 +1255,8 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			evaluateSplit: (input) => this.#splitPlanner.evaluateSplit(input),
 			computeRangeBoundaries: ({ routingHash, start, end, childCount }) =>
 				this.#splitPlanner.rangeBoundaries(routingHash, start, end, childCount),
+			canRepartition: (input) => this.#splitPlanner.canRepartition(input),
+			maxSizeBytes: ({ identity, policy }) => maxSplitBytes(identity, policy),
 			migration: new FokosMigrationHost({
 				store: this.#store,
 				logParams: () => ({ ...this.logParams(), ...this.fokos.identity().ref }),

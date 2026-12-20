@@ -26,7 +26,13 @@ import type { PartialRangeTopologySnapshot } from "./partial-range-topology.js";
 import type { FokosPartitionIdentity, FokosStoredPartitionIdentity, FokosStoredPolicy } from "./route-context.js";
 import { partitionRefOf } from "./partition-id.js";
 import type { FokosImportRecord, FokosStoredRepartitionPlan } from "./repartition-types.js";
-import type { PromotedKeyCursor, RepartitionKind, RepartitionState, TargetInitialization } from "../protocol/sharding/control.js";
+import type {
+	FokosRepartitionOrigin,
+	PromotedKeyCursor,
+	RepartitionKind,
+	RepartitionState,
+	TargetInitialization,
+} from "../protocol/sharding/control.js";
 
 // ---------------------------------------------------------------------------
 // KV keys
@@ -123,7 +129,36 @@ export type RepartitionStatusRow = {
 	partitionId: string | null;
 	initialization: TargetInitialization | null;
 	acknowledged: boolean;
+	queuedAt: number;
+	origin: FokosRepartitionOrigin;
 };
+
+/**
+ * The facts of one repartition that only the status reads use. Each field is optional, and an absent
+ * field has its default value. NULL in the column is the empty object.
+ */
+export type RepartitionDebugInfo = {
+	/** Absent means `auto`. */
+	origin?: "admin";
+};
+
+/**
+ * Reads the origin from the `json()` text of a `debug_info` value. It ignores an unknown field. Only the
+ * queue insert writes the column, with a JSON object, so another value is an invariant failure.
+ */
+function originOf(debugInfo: string | null): FokosRepartitionOrigin {
+	if (debugInfo === null) {
+		return "auto";
+	}
+	let info: unknown;
+	try {
+		info = JSON.parse(debugInfo);
+	} catch {
+		info = undefined;
+	}
+	invariant(typeof info === "object" && info !== null, "fokos/sharding-store: debug_info is not a JSON object");
+	return (info as RepartitionDebugInfo).origin === "admin" ? "admin" : "auto";
+}
 
 /** One row of the admin outbox. `eventJson` is the JSON text of the event. */
 export type AdminOutboxRow = { eventType: string; id: string; eventJson: string; attempt: number };
@@ -327,6 +362,9 @@ const sqlMigrations: SQLSchemaMigration[] = [
 		// - `routing_hash` is the promoted routingHash of a key_promotion, and NULL for a split: a
 		//   hash split moves every key, and a range split moves an interval of the routingHash that the
 		//   partition identity already holds.
+		// - `debug_info` is SQLite JSONB of `RepartitionDebugInfo`, or NULL for the empty object. The queue
+		//   writes it one time, and only the status reads read it, with `json()`. No request and no state
+		//   transition reads it. A new fact is a new field, not a new column.
 		// - `next_attempt_at` is the deadline of this row's NEXT source step, so the due-row scan and the
 		//   alarm both read one column. idx_fokos_repartitions_due serves that ordered scan.
 		// - idx_fokos_repartitions_split makes "does a split row exist?" — asked by every arbitration —
@@ -368,7 +406,8 @@ const sqlMigrations: SQLSchemaMigration[] = [
                 completed_at    INTEGER,
                 attempts        INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at    INTEGER NOT NULL,
-                routing_hash BLOB
+                routing_hash BLOB,
+                debug_info BLOB
             ) STRICT;
             CREATE UNIQUE INDEX IF NOT EXISTS idx_fokos_repartitions_seq
                 ON fokos_repartitions (seq);
@@ -643,10 +682,11 @@ export class FokosShardingStore {
 		cutoverAt?: number | null;
 		completedAt?: number | null;
 		nextAttemptAt: number;
+		debugInfo?: RepartitionDebugInfo;
 	}): void {
 		this.#storage.sql.exec(
-			`INSERT INTO fokos_repartitions (id, seq, kind, state, queued_at, cutover_at, completed_at, attempts, next_attempt_at, routing_hash)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)`,
+			`INSERT INTO fokos_repartitions (id, seq, kind, state, queued_at, cutover_at, completed_at, attempts, next_attempt_at, routing_hash, debug_info)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, jsonb(?10))`,
 			row.id,
 			row.seq,
 			row.kind,
@@ -656,6 +696,7 @@ export class FokosShardingStore {
 			row.completedAt ?? null,
 			row.nextAttemptAt,
 			row.routingHash,
+			row.debugInfo === undefined ? null : JSON.stringify(row.debugInfo),
 		);
 	}
 
@@ -684,6 +725,26 @@ export class FokosShardingStore {
 			),
 		);
 		return row && toRepartitionRow(row);
+	}
+
+	/** The count of key promotions that have not reached `completed`. */
+	countUnfinishedPromotions(): number {
+		return this.#storage.sql
+			.exec<{
+				n: number;
+			}>(`SELECT COUNT(*) AS n FROM fokos_repartitions WHERE kind = 'key_promotion' AND state IN ('queued', 'planned', 'cutover')`)
+			.one().n;
+	}
+
+	/** The origin of the repartition `id`, from its `debug_info`. One primary-key read. */
+	repartitionOrigin(id: string): FokosRepartitionOrigin {
+		const row = tryOne(
+			this.#storage.sql.exec<{ debug_info: string | null }>(
+				`SELECT json(debug_info) AS debug_info FROM fokos_repartitions WHERE id = ?`,
+				id,
+			),
+		);
+		return originOf(row?.debug_info ?? null);
 	}
 
 	/** True while any key promotion has not reached `completed`. It blocks a hash split. */
@@ -1063,12 +1124,14 @@ export class FokosShardingStore {
 				kind: RepartitionKind;
 				state: RepartitionState;
 				routing_hash: ArrayBuffer | null;
+				queued_at: number;
+				debug_info: string | null;
 				target_index: number | null;
 				partition_id: string | null;
 				initialization: TargetInitialization | null;
 				acknowledged: number | null;
 			}>(
-				`SELECT r.id, r.seq, r.kind, r.state, r.routing_hash, t.target_index,
+				`SELECT r.id, r.seq, r.kind, r.state, r.routing_hash, r.queued_at, json(r.debug_info) AS debug_info, t.target_index,
 				        t.partition_id, t.initialization, t.acknowledged
 				   FROM fokos_repartitions r
 				   LEFT JOIN fokos_repartition_targets t ON t.repartition_id = r.id
@@ -1086,6 +1149,8 @@ export class FokosShardingStore {
 				partitionId: r.partition_id,
 				initialization: r.initialization,
 				acknowledged: r.acknowledged === 1,
+				queuedAt: r.queued_at,
+				origin: originOf(r.debug_info),
 			}));
 	}
 

@@ -239,6 +239,7 @@ function makeCluster(partitions: Record<string, Partition>) {
 			kind,
 			state: target.state ?? "completed",
 			routingHash: kind === "key_promotion" ? routingHashOfRangeRoot(target.ref.doName) : null,
+			origin: "auto",
 		},
 		target: { index, ref: target.ref, initialization: "initialized", acknowledged: true },
 	});
@@ -257,6 +258,7 @@ function makeCluster(partitions: Record<string, Partition>) {
 				return {
 					initialized,
 					destroying: false,
+					databaseSizeBytes: 0,
 					ref: initialized ? ref(doName) : null,
 					role: initialized ? (p.role ?? "owner") : null,
 					importState: null,

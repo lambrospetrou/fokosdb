@@ -346,6 +346,8 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 			evaluateSplit: (input) => this.#splitPlanner.evaluateSplit(input),
 			computeRangeBoundaries: ({ routingHash, start, end, childCount }) =>
 				this.#splitPlanner.rangeBoundaries(routingHash, start, end, childCount),
+			canRepartition: (input) => this.#splitPlanner.canRepartition(input),
+			maxSizeBytes: ({ identity, policy }) => maxSplitBytes(identity, policy),
 			migration: new MaterializationMigrationHost({
 				store: this.#store,
 				selfId: () => this.ctx.id.toString(),

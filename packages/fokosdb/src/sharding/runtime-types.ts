@@ -479,7 +479,7 @@ export type FokosRepartitionPlan<TPolicy = unknown> = {
 	sourceAfterCutover: "router" | "retains_others";
 	/** The host policy at queue time. Every hook that receives the plan reads this copy. */
 	policy: TPolicy;
-	/** Opaque host data from `evaluateSplit` or `requestPromotion`. */
+	/** Opaque host data from `evaluateSplit` or `requestRepartition`. */
 	data?: unknown;
 };
 
@@ -501,6 +501,20 @@ export type FokosJob = {
 	/** The earliest time this job has durable work, read from the host's own storage, or null. Synchronous. */
 	deadline?(): number | null;
 };
+
+/** The repartition that `FokosShardingHooks.canRepartition` checks. The partition that queues the repartition calls the hook. */
+export type FokosRepartitionCheck<TPolicy> =
+	| { kind: "hash_split"; identity: FokosPartitionIdentity; policy: TPolicy }
+	| { kind: "key_promotion"; identity: FokosPartitionIdentity; policy: TPolicy; routingHash: RoutingHash }
+	| {
+			kind: "range_split";
+			identity: FokosPartitionIdentity;
+			policy: TPolicy;
+			routingHash: RoutingHash;
+			start: FokosCompositeKey | null;
+			end: FokosCompositeKey | null;
+			childCount: number;
+	  };
 
 /**
  * Every hook is synchronous. Five of them run inside a `transactionSync`, and an `await` there is a
@@ -533,6 +547,18 @@ export interface FokosShardingHooks<TPolicy> {
 		childCount: number;
 		policy: TPolicy;
 	}): FokosCompositeKey[] | null;
+	/**
+	 * The check of the host before the runtime queues a repartition. The runtime calls it for each
+	 * `requestRepartition`, also for a key promotion that the runtime asks for itself. It calls it after
+	 * its own checks pass. It does not call it for a split that `evaluateSplit` asked for.
+	 *
+	 * Return `true` to queue the repartition. Return `{ refuse }` to queue nothing: `refuse` is the
+	 * `reason` of the answer. When the hook is absent, the runtime queues each request that passes its
+	 * own checks.
+	 */
+	canRepartition?(input: FokosRepartitionCheck<TPolicy>): true | { refuse: string };
+	/** The size in bytes above which the host splits this partition, or 0 when it has no limit. Absent: 0. */
+	maxSizeBytes?(input: { identity: FokosPartitionIdentity; policy: TPolicy }): number;
 	/** The host phase of the migration. */
 	migration: MigrationHost;
 	/**

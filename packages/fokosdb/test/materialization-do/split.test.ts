@@ -155,7 +155,13 @@ describe("FokosDBMaterializationDO — splits", () => {
 				ttlAt: null,
 			}) as const;
 		await apply(root, [item("hot", "s0"), item("hot", "s1"), item("hot", "s2"), item("cold", "s0")]);
-		await callFokosRpc(root.stub, "requestPromotion", { protocol: FOKOS_PROTOCOL_LEVEL, target: root.ref, hashKey: kb("hot") });
+		await callFokosRpc(root.stub, "requestRepartition", {
+			protocol: FOKOS_PROTOCOL_LEVEL,
+			target: root.ref,
+			repartition: "key_promotion",
+			at: { kind: "hash_leaf", hashKey: kb("hot") },
+			origin: "admin",
+		});
 
 		const promotion = async () =>
 			(await callFokosRpc(root.stub, "promotions", { protocol: FOKOS_PROTOCOL_LEVEL, cursor: null })).entries[0];
