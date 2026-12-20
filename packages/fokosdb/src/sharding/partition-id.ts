@@ -758,3 +758,37 @@ export function decodeTargetRef(ref: FokosPartitionRef, topology: FokosTopology)
 	const first = routingHashInterval(topology.rootTreesN, topology.hashSplitN, decoded.rootIdx, path).start;
 	return { kind: "hash", depth: decoded.depth, first };
 }
+
+/** A logical name `h.<root>.<index>...`, with decimal numbers and no leading zeros. */
+const LOGICAL_NAME = /^h(?:\.(?:0|[1-9][0-9]*))+$/;
+
+/**
+ * The reference of a partition that an operator names in the shard group `shardGroup`: its partition
+ * ID, or the logical name `h.<root>.<index>...` of a hash partition, for example "h.3.1.0". The logical
+ * name is the DO name of the partition after `<shardGroup>~`. It throws `admin_repartition_invalid`
+ * when the ID does not decode, or the name has the wrong syntax or a number that is too large for a
+ * hash partition ID. `decodeTargetRef` then checks the reference against the topology.
+ */
+export function adminTargetRef(shardGroup: string, target: { partitionId: string } | { partitionLogicalName: string }): FokosPartitionRef {
+	const invalid = () =>
+		new FokosValidationError(SHARDING_VALIDATION_CODES.admin_repartition_invalid, {
+			message: "the partition ID or the logical name of the target is not valid",
+		});
+	if ("partitionLogicalName" in target) {
+		const name = target.partitionLogicalName;
+		if (typeof name !== "string" || !LOGICAL_NAME.test(name)) {
+			throw invalid();
+		}
+		const [root, ...path] = name.slice(2).split(".").map(Number);
+		if (root > 0xffff || path.length > 0xff || path.some((index) => index > 0xff)) {
+			throw invalid();
+		}
+		const { opaque, doName } = PartitionIdHelper.hashId(shardGroup, root, path);
+		return { partitionId: opaque, doName };
+	}
+	try {
+		return partitionRefOf(shardGroup, target.partitionId);
+	} catch {
+		throw invalid();
+	}
+}

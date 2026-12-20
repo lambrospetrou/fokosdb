@@ -131,6 +131,23 @@ export type {
 export type { ProjectedItem, ProjectedValue } from "../shared/expression/projection.js";
 export type { ExpressionErrorCode } from "../shared/expression/errors.js";
 
+// ─── Admin ────────────────────────────────────────────────────────────────────
+
+export type {
+	AdminShardGroup,
+	FokosDBAdmin,
+	KeyTarget,
+	PartitionTarget,
+	RangeBoundary,
+	RangeInterval,
+	RepartitionRefusal,
+	RepartitionRequest,
+	RepartitionResult,
+	RepartitionStatus,
+	StatusTarget,
+} from "./admin.js";
+export type { FokosImportState, RepartitionKind, RepartitionState, TargetInitialization } from "../protocol/sharding/control.js";
+
 // ─── Table options ────────────────────────────────────────────────────────────
 
 export type { FokosDBNamespaces, FokosTableIdentity, FokosTableOptions } from "../shared/partition-context.js";
