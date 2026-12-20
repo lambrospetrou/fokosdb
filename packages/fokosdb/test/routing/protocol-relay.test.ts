@@ -8,7 +8,8 @@ import type { BatchGetItemsRpcResponse, GetItemRpcResponse } from "../../src/pro
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { MAX_PAYLOAD_BYTES_PER_BATCH } from "../../src/shared/transaction-limits.js";
 import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
-import { kb } from "../partition-do/helpers.js";
+import { refOf } from "../../src/sharding/route-context.js";
+import { kb, repartitionStatus } from "../partition-do/helpers.js";
 import { CONTROLLED_NS, makePartition, type TestPartition } from "../partition-do/partition-harness.js";
 
 const L = FOKOS_PROTOCOL_LEVEL;
@@ -74,10 +75,12 @@ describe("the level of a relayed request", () => {
 		}
 	});
 
-	// `status` reads the split through an in-process `fokosRpc("status")`, which carries the level of this release.
-	it("passes the check for an in-process call", async () => {
+	// The root forwards `repartitionStatus` to the child with the level of this release.
+	it("passes the check for a forwarded admin call", async () => {
 		const { root, children } = await splitRoot();
-		const status = await root.splitStatus();
-		expect(status.childPartitionContexts.map((ctx) => ctx.doName)).toEqual(children.map((child) => child.doName));
+		for (const child of children) {
+			const target = { kind: "partition", ref: refOf(child.ctx) } as const;
+			expect(await repartitionStatus(root.stub, root.ctx, target)).toMatchObject({ ref: refOf(child.ctx) });
+		}
 	});
 });

@@ -328,9 +328,6 @@ export type QueryCandidateConsumer = (
 	decodePayload: () => QueryWireItem | ProjectedWireRow,
 ) => boolean;
 
-/** The promotion lifecycle as `status()` reports it, derived from a repartition's own state. */
-export type PromotedKeyStatus = "queued" | "promoting" | "promoted";
-
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
@@ -1540,7 +1537,7 @@ export class PartitionStore implements ItemSource {
 
 	/**
 	 * Migration ingestion: keeps an existing row rather than replacing it. A migrating partition refuses
-	 * every write with 503 while it is migration_migrating, so no user write can have arrived yet.
+	 * every write with 503 while it imports, so no user write can have arrived yet.
 	 * Keeping the row is the safer form on a retry: when a crash followed a written batch, the retry
 	 * keeps those rows instead of writing them again.
 	 *

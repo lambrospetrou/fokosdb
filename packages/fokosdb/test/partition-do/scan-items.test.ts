@@ -111,7 +111,7 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 		const partition = makePartition();
 		const keys: Array<[string, string]> = [...KEYS, ["alice", "a1"], ["alice", "a2"]];
 		await putAll(partition, keys);
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+		await partition.promote("alice");
 		const rangeRoot = await partition.awaitPromoted("alice");
 		const promoted = partition.routingHashOf("alice");
 
@@ -131,7 +131,7 @@ describe("FokosDBPartitionDO — apiScanItems", () => {
 		const keys: Array<[string, string]> = [...KEYS, ...hot.map((hk): [string, string] => [hk, "a"])];
 		await putAll(partition, keys);
 		for (const hk of hot) {
-			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb(hk) });
+			await partition.promote(hk);
 			await partition.awaitPromoted(hk);
 		}
 		const promoted = hot

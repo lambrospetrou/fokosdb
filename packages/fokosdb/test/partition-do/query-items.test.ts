@@ -661,7 +661,7 @@ describe("FokosDBPartitionDO — range split", () => {
 					await waitForAllChildRequests();
 					const children = await root.children();
 					for (const child of children) {
-						expect((await child.status()).migrationStatus).toBe("migration_migrating");
+						expect((await child.status()).import?.state).toBe("importing");
 					}
 
 					const caller = children[0];
@@ -712,7 +712,7 @@ describe("FokosDBPartitionDO — range split", () => {
 
 		it("emits no cursor when the partition-visit cap is reached but every remaining child is outside the interval", async () => {
 			const { root, sks } = sharedTree;
-			const children = (await root.splitStatus()).childPartitionContexts;
+			const children = (await root.children()).map((child) => child.ctx);
 			// Children are in ascending boundary order, so an exclusive upper bound at the third child's
 			// start boundary leaves exactly the first two intersecting the query.
 			const upper = rangeOf(children[2]).startBoundary!;

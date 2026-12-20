@@ -85,7 +85,7 @@ describe.concurrent("FokosDBPartitionDO — routing on errors", () => {
 
 	it("matches the result routing through a hash-to-range hop and a range router", async () => {
 		const hash = makePartition({ rangeSplitN: 2, rangeSplitConditions: { maxSizeMb: 1 } });
-		await hash.rpc.debugForcePromoteKey(hash.ctx, { hashKey: kb("alice") });
+		await hash.promote("alice");
 		const rangeRoot = await hash.awaitPromoted("alice");
 		const children = await rangeRoot.splitRange("sk");
 		const keys = { hashKey: kb("alice"), sortKey: kb("sk0000") };

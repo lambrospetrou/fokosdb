@@ -16,7 +16,7 @@ import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { conditionTree } from "../../src/shared/expression/test-fixtures.js";
 import { FOKOS_KV_KEYS, FokosShardingStore } from "../../src/sharding/sharding-store.js";
 import type { FokosImportRecord } from "../../src/sharding/repartition-types.js";
-import { captureConsoleError, insertLock, kb, makeStub } from "./helpers.js";
+import { captureConsoleError, insertLock, kb, makeStub, repartitionStatus } from "./helpers.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { fokosOf } from "../fokos-of.js";
@@ -97,8 +97,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	// A source that has cut over is a router. Its targets own the keys and hold the true locks.
 	it.each(["cutover", "completed"] as const)("skips stale recovery on a source in %s", async (state_) => {
-		const { ctx, stub, rpc } = makeStub({ hashSplitN: 2 });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ hashSplitN: 2 });
+		await repartitionStatus(stub, ctx);
 		const recoverTransaction = mockCoordinatorRecovery();
 		const transactionId = crypto.randomUUID();
 		const coordinator = testCoordinatorContext();
@@ -184,8 +184,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 	});
 
 	it("recovers a stale lock when the alarm handler starts before the scheduled time", async () => {
-		const { ctx, stub, rpc } = makeStub();
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub();
+		await repartitionStatus(stub, ctx);
 		const recoverTransaction = mockCoordinatorRecovery();
 		const transactionId = crypto.randomUUID();
 
@@ -202,8 +202,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("releases a not_found lock at the exact idempotency-window boundary", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		mockCoordinatorRecovery();
 		const consoleError = captureConsoleError();
 		const transactionId = crypto.randomUUID();
@@ -219,8 +219,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("quarantines an over-age owned lock and logs the transition once", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		const recoverTransaction = mockCoordinatorRecovery();
 		const consoleError = captureConsoleError();
 		const transactionId = crypto.randomUUID();
@@ -258,8 +258,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 	});
 
 	it("schedules the stale-transaction job no later than the next_recovery_at that the prepare stores, also when the clock moves", async () => {
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		const transactionId = crypto.randomUUID();
 
 		await runInDurableObject(stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
@@ -331,8 +331,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("releases an over-age not_found check lock of an absent item when max_delete_tx_order_ts already covers it", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		mockCoordinatorRecovery();
 		const transactionId = crypto.randomUUID();
 
@@ -356,8 +356,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 		["a check and a put", true],
 	])("quarantines an over-age not_found lock of %s", async (_name, withPut) => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		mockCoordinatorRecovery();
 		const transactionId = crypto.randomUUID();
 		const createdAt = now - IDEMPOTENCY_WINDOW_MS - 1;
@@ -394,8 +394,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("does not quarantine or release a lock when the coordinator RPC fails", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		const recoverTransaction = vi.fn(async () => {
 			throw new Error("coordinator unavailable");
 		});
@@ -426,8 +426,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 	// scheduler runs the job again after each pass, with one coordinator call each time.
 	it("asks a coordinator that answers driving one time, and arms the alarm at the next attempt", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		const recoverTransaction = vi.fn(async () => ({ state: "driving" as const }));
 		vi.spyOn(doStubs, "txCoordinatorStubForParticipant").mockReturnValue({
 			recoverTransactionForParticipant: recoverTransaction,
@@ -451,8 +451,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("stops starting coordinator calls when the budget of the step ends", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		const transactionIds = [crypto.randomUUID(), crypto.randomUUID()];
 
 		await runInDurableObject(stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
@@ -489,8 +489,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("keeps a lock whose coordinator reference it cannot read, and logs why", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		const recoverTransaction = mockCoordinatorRecovery();
 		const consoleError = captureConsoleError();
 		const transactionId = crypto.randomUUID();
@@ -521,8 +521,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("keeps a not_found lock whose keys all route away, and quarantines none of it", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		mockCoordinatorRecovery();
 		const transactionId = crypto.randomUUID();
 
@@ -544,8 +544,8 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("quarantined transactions do not starve a younger stale transaction", async () => {
 		const now = Date.now();
-		const { ctx, stub, rpc } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
-		await rpc.status(ctx);
+		const { ctx, stub } = makeStub({ ns: "CONTROLLED_PARTITION_DO" });
+		await repartitionStatus(stub, ctx);
 		const recoverTransaction = mockCoordinatorRecovery();
 		const consoleError = captureConsoleError();
 		const transactionIds = Array.from({ length: 11 }, () => crypto.randomUUID());
@@ -580,7 +580,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 	it.each(["commit", "cancel"] as const)("adminForceResolveTransaction resolves a quarantined transaction with %s", async (outcome) => {
 		const now = Date.now();
 		const { ctx, stub, rpc } = makeStub();
-		await rpc.status(ctx);
+		await repartitionStatus(stub, ctx);
 		const transactionId = crypto.randomUUID();
 		const hashKey = `debug-${outcome}-${transactionId}`;
 		await runInDurableObject(stub, async (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
@@ -610,7 +610,7 @@ describe("FokosDBPartitionDO — stale transaction recovery", () => {
 
 	it("recovers through the stored coordinator name and commits the TTL in a stale pending row", async () => {
 		const { ctx, stub, rpc } = makeStub();
-		await rpc.status(ctx);
+		await repartitionStatus(stub, ctx);
 		const transactionId = crypto.randomUUID();
 		const transactionTimestamp = Date.now() - 10_000;
 		const ttlAt = Math.floor(Date.now() / 1000) + 3600;

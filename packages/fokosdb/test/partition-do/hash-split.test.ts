@@ -9,13 +9,17 @@ import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { PartitionIdHelper, resolveHashChildPartitionContexts } from "../../src/sharding/partition-id.js";
 import { childDigit } from "../hash-digits.js";
 import { refOf } from "../../src/sharding/route-context.js";
-import { conditionTree, expectSplitStatus, kb, makeStub, opened, openedRpc } from "./helpers.js";
+import invariant from "../../src/shared/invariant.js";
+import { conditionTree, kb, makeStub, opened, openedRpc, repartitionStatus } from "./helpers.js";
 import { projectionTree } from "../../src/shared/expression/test-fixtures.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import {
 	assertSplitTreeComplete,
 	CONTROLLED_NS,
+	CUT_OVER,
 	drainUntil,
+	FINISHED,
+	imported,
 	makePartition,
 	TestPartition,
 	withMigrationHeld,
@@ -30,37 +34,35 @@ import { inspectAll } from "../inspect.js";
 // operates at the same time cannot remove it.
 describe("FokosDBPartitionDO - splitting", () => {
 	it("reports no split status before any threshold is crossed", async ({ expect }) => {
-		const { ctx, rpc } = makeStub({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 100 } });
+		const { ctx, stub, rpc } = makeStub({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 100 } });
 
 		await rpc.apiPutItem(ctx, { hashKey: kb("hk"), sortKey: kb("sk"), data: "small", kind: "text" as const });
 
-		const { splitStatus } = await rpc.status(ctx);
-		expect(splitStatus).toBeUndefined();
+		expect(await repartitionStatus(stub, ctx)).toMatchObject({ split: null });
 	});
 
-	it("sets split_pending status when data exceeds maxSizeMb", async ({ expect }) => {
+	it("queues a split when data exceeds maxSizeMb", async ({ expect }) => {
 		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
 
 		await partition.triggerHashSplit();
 
-		const { splitStatus } = await partition.status();
-		expect(splitStatus).toBeDefined();
-		// By the time of the assertion the split could be in any of these states.
-		expect(["split_queued", "split_started", "split_completed"]).toContain(splitStatus?.status);
+		// The split can be in any state at the time of the check.
+		expect((await partition.status()).split).not.toBeNull();
 	});
 
-	it("preserves split_queued status across subsequent writes before the alarm runs", async ({ expect }) => {
+	it("keeps the split queued across subsequent writes before the alarm runs", async ({ expect }) => {
 		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
 		try {
 			await runInDurableObject(partition.stub, async (instance: FokosDBPartitionDO) => {
-				const status = async () => opened(await instance.status(partition.ctx));
-				await partition.triggerHashSplit({
-					apiPutItem: async (ctx, req) => opened(await instance.apiPutItem(ctx, req)),
-					status,
-				});
-				expect((await status()).splitStatus?.status).toBe("split_queued");
+				const status = async () => {
+					const answer = await repartitionStatus(instance, partition.ctx);
+					invariant(answer, "a root has an identity");
+					return answer;
+				};
+				await partition.triggerHashSplit({ put: async (req) => opened(await instance.apiPutItem(partition.ctx, req)), status });
+				expect((await status()).split?.state).toBe("queued");
 				await instance.apiPutItem(partition.ctx, { hashKey: kb("extra"), sortKey: kb("sk2"), data: "small", kind: "text" });
-				expect((await status()).splitStatus?.status).toBe("split_queued");
+				expect((await status()).split?.state).toBe("queued");
 			});
 		} finally {
 			await partition.awaitSplitCompleted();
@@ -76,31 +78,36 @@ describe("FokosDBPartitionDO - splitting", () => {
 		await partition.awaitSplitStarted();
 
 		const parentState = await partition.status();
-		expect(["split_started", "split_completed"]).toContain(parentState.splitStatus?.status);
-		expect(parentState.partitionContext).toMatchObject({
-			policy: { nsFp: ctx.policy.nsFp },
-			topology: { shardGroup: ctx.topology.shardGroup },
-		});
+		expect(parentState).toMatchObject({ ref: refOf(ctx), split: { kind: "hash_split" } });
+		expect(CUT_OVER).toContain(parentState.split?.state);
 
-		const children = PartitionIdHelper.calculateHashChildPartitionIds(parentState.partitionContext);
+		const children = PartitionIdHelper.calculateHashChildPartitionIds(ctx);
+		expect(parentState.split?.children.map((child) => child.ref.doName)).toEqual(children.map((child) => child.doName));
 
 		// Each child should have been initialized with the parent's context and a child-specific partition context.
 		for (const { doName: name, partitionIdOpaque } of children) {
-			const childState = await openedRpc(testPartitionStub(name)).status({ ...ctx, doName: name, partitionId: partitionIdOpaque });
-
-			expect(childState.partitionContext).toMatchObject({
+			const childStub = testPartitionStub(name);
+			// No child is past a split threshold of its own.
+			expect(await repartitionStatus(childStub, { ...ctx, doName: name, partitionId: partitionIdOpaque })).toMatchObject({
+				depth: 1,
+				split: null,
+			});
+			// The status shows no import after the import ends, so the test reads the import record of the runtime.
+			const child = await runInDurableObject(childStub, (instance: FokosDBPartitionDO) => ({
+				routeContext: fokosOf(instance).routeContext(),
+				import: fokosOf(instance).lifecycle().import,
+			}));
+			expect(child.routeContext).toMatchObject({
 				policy: { nsFp: ctx.policy.nsFp },
 				topology: { shardGroup: ctx.topology.shardGroup },
 				doName: name,
 			});
-			expect(childState.parentPartitionContext).toEqual({ doName: ctx.doName, partitionId: ctx.partitionId });
-			expect(childState.parentSplitType).toBe("hash");
-			// Children haven't crossed any split threshold of their own.
-			expect(childState.splitStatus).toBeUndefined();
+			expect(child.import?.source).toEqual({ doName: ctx.doName, partitionId: ctx.partitionId });
+			expect(child.import?.slice.kind).toBe("hash_child");
 		}
 	});
 
-	it("status() reports a target after the init action as migration_initialized, with its parent", async ({ expect }) => {
+	it("reports a target after the init action as awaiting_data, with its source", async ({ expect }) => {
 		const { ctx: parentCtx } = makeStub();
 		// The DO name and the partition ID of a target must match, so the target is the real child 0.
 		const childCtx: FokosDBRouteContext = resolveHashChildPartitionContexts(parentCtx)[0];
@@ -114,11 +121,10 @@ describe("FokosDBPartitionDO - splitting", () => {
 			slice: { kind: "hash_child", childIndex: 0, depth: 1 },
 		});
 
-		const status = await openedRpc(childStub).status(childCtx);
-		expect(status.partitionContext?.doName).toBe(childCtx.doName);
-		expect(status.parentPartitionContext).toEqual(refOf(parentCtx));
-		expect(status.parentSplitType).toBe("hash");
-		expect(status.migrationStatus).toBe("migration_initialized");
+		expect(await repartitionStatus(childStub, childCtx)).toMatchObject({
+			ref: refOf(childCtx),
+			import: { state: "awaiting_data", source: refOf(parentCtx) },
+		});
 	});
 
 	it("starts the import from a request when the import is due", async ({ expect }) => {
@@ -186,16 +192,13 @@ describe("FokosDBPartitionDO - splitting", () => {
 		expect(stored.hashSplitConditions.maxSizeMb).toBe(25);
 	});
 
-	it("exposes split status via status()", async ({ expect }) => {
+	it("reports the hash split in the repartition status", async ({ expect }) => {
 		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
 
 		await partition.triggerHashSplit();
 
-		const { splitStatus } = await partition.status();
-		expect(splitStatus).toBeDefined();
-		// Background work may advance split past split_queued before status() is called.
-		expect(["split_queued", "split_started", "split_completed"]).toContain(splitStatus?.status);
-		expect(splitStatus?.splitType).toBe("hash");
+		// Background work may advance the split past queued before status() is called.
+		expect((await partition.status()).split?.kind).toBe("hash_split");
 	});
 
 	it("runs PRAGMA optimize on each child after its import", async ({ expect }) => {
@@ -220,8 +223,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		await rpc.apiPutItem(ctx, { hashKey: kb("hk"), sortKey: kb("sk"), data: "small", kind: "text" as const });
 
 		// No split should have been queued.
-		const { splitStatus: before } = await rpc.status(ctx);
-		expect(before).toBeUndefined();
+		expect(await repartitionStatus(stub, ctx)).toMatchObject({ split: null });
 
 		// Manually schedule an alarm to simulate a stale alarm (e.g. after a crash with no pending work).
 		await runInDurableObject(stub, async (instance: FokosDBPartitionDO, ctx: DurableObjectState) => {
@@ -231,8 +233,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 		// The alarm must complete without throwing, and leave the partition unchanged.
 		await expect(runDurableObjectAlarm(stub)).resolves.not.toThrow();
 
-		const { splitStatus: after } = await rpc.status(ctx);
-		expect(after).toBeUndefined();
+		expect(await repartitionStatus(stub, ctx)).toMatchObject({ split: null });
 	});
 
 	describe("forwarding during splits", async () => {
@@ -495,9 +496,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 			await partition.runAlarm();
 			await partition.awaitSplitStarted();
 
-			const parentState = await rpc.status(ctx);
-			expect(["split_started", "split_completed"]).toContain(parentState.splitStatus?.status);
-			const childContexts = expectSplitStatus(parentState.splitStatus).childPartitionContexts;
+			const childContexts = (await partition.children()).map((child) => child.ctx);
 			expect(childContexts).toHaveLength(10);
 
 			// Run each child's migration to completion.
@@ -507,15 +506,14 @@ describe("FokosDBPartitionDO - splitting", () => {
 			for (const childCtx of childContexts) {
 				const child = TestPartition.at(childCtx);
 				await child.awaitMigrationCompleted();
-				expect((await child.status()).migrationStatus).toBe("migration_completed");
+				expect(imported(await child.status())).toBe(true);
 			}
 
-			// Parent acknowledges all children and transitions to split_completed.
+			// Parent acknowledges all children and completes the split.
 			await partition.awaitSplitCompleted();
-			const finalParent = await rpc.status(ctx);
-			expect(finalParent.splitStatus?.status).toBe("split_completed");
-			const finalSplit = expectSplitStatus(finalParent.splitStatus);
-			expect(finalSplit.migratedChildDoNames).toHaveLength(10);
+			const { split } = await partition.status();
+			expect(FINISHED).toContain(split?.state);
+			expect(split?.children.filter((child) => child.acknowledged)).toHaveLength(10);
 
 			// All migrations complete: root successfully forwards each item to the correct child.
 			for (const item of seedItems) {
@@ -594,7 +592,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 				await waitForAllChildRequests();
 				children = await partition.children();
 				for (const child of children) {
-					expect((await child.status()).migrationStatus).toBe("migration_migrating");
+					expect((await child.status()).import?.state).toBe("importing");
 				}
 
 				// Simulate the item expiring mid-migration: the sweep must not run while a child is
@@ -625,7 +623,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 				vi.restoreAllMocks();
 				await waitForAllChildRequests();
 				const child = await partition.childOwning("key1");
-				expect((await child.status()).migrationStatus).toBe("migration_migrating");
+				expect((await child.status()).import?.state).toBe("importing");
 
 				// Call putItem directly on the instance (not via RPC stub) so the error stays local.
 				// Going through the stub would cause workerd to log the remote throw as an uncaught
@@ -641,7 +639,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 					).rejects.toThrow(fokosErrorWith("partition_migrating", { operation: "apiPutItem" }));
 				});
 			});
-			expect((await (await partition.childOwning("key1")).status()).migrationStatus).toBe("migration_completed");
+			expect(imported(await (await partition.childOwning("key1")).status())).toBe(true);
 		});
 
 		it("getItem on a child reads through to the parent while migration is in progress", { concurrent: false }, async ({ expect }) => {
@@ -664,7 +662,7 @@ describe("FokosDBPartitionDO - splitting", () => {
 
 				// Child migration is blocked at the gate — verify they are still migrating.
 				for (const child of await partition.children()) {
-					expect((await child.status()).migrationStatus).toBe("migration_migrating");
+					expect((await child.status()).import?.state).toBe("importing");
 				}
 
 				// While migration is in progress, getItem on the child must read through to the parent so

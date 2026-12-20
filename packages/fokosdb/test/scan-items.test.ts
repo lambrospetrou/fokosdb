@@ -191,7 +191,7 @@ describe("FokosDB scanItems", () => {
 		});
 		await putAll(db, KEYS);
 		const root = TestPartition.at(partitionRouter(db).rootContext(kb("user-3")));
-		await root.rpc.debugForcePromoteKey(root.ctx, { hashKey: kb("user-3") });
+		await root.promote("user-3");
 		const rangeRoot = await root.awaitPromoted("user-3");
 		const expected = storageOrder(db, KEYS);
 		expect((await drain(db, { limit: 5 })).keys).toEqual(expected);

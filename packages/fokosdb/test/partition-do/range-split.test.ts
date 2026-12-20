@@ -8,6 +8,8 @@ import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { testCoordinatorRef } from "../stub-helpers.js";
 import { executedBy, kb, rangeAncestorsOf, withOpIndex } from "./helpers.js";
 import {
+	CUT_OVER,
+	FINISHED,
 	PROMOTION_BIG_DATA,
 	PROMOTION_TEST_MAX_SIZE_MB,
 	type TestPartition,
@@ -32,14 +34,12 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 		const { root, sks } = shared;
 		expect(sks.length).toBeGreaterThanOrEqual(N);
 
-		const status = await root.splitStatus();
-		expect(status.status).toBe("split_completed");
-		expect(status.childPartitionContexts).toHaveLength(N);
+		expect(FINISHED).toContain((await root.status()).split?.state);
+		const contexts = (await root.children()).map((child) => child.ctx);
+		expect(contexts).toHaveLength(N);
 
 		// Children tile [−∞, +∞): sorted by start, first.start = null, last.end = null, end[i] === start[i+1].
-		const children = [...status.childPartitionContexts].sort((a, b) =>
-			(rangeOf(a).startBoundary ?? "") < (rangeOf(b).startBoundary ?? "") ? -1 : 1,
-		);
+		const children = contexts.sort((a, b) => ((rangeOf(a).startBoundary ?? "") < (rangeOf(b).startBoundary ?? "") ? -1 : 1));
 		expect(rangeOf(children[0]).startBoundary).toBeNull();
 		expect(rangeOf(children[N - 1]).endBoundary).toBeNull();
 		for (let i = 0; i < N - 1; i++) {
@@ -91,11 +91,11 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 
 	it("partitions every sort key into exactly one child and the router serves each via that child", async () => {
 		const { root, sks } = shared;
-		const status = await root.splitStatus();
+		const children = (await root.children()).map((child) => child.ctx);
 
 		for (const sk of sks) {
 			// The N children form a total partition of the sort-key axis: each written sk is owned by exactly one.
-			const owners = status.childPartitionContexts.filter((c) => {
+			const owners = children.filter((c) => {
 				const start = rangeOf(c).startBoundary ?? KeyCodec.encodeOptional(undefined);
 				const end = rangeOf(c).endBoundary;
 				return KeyCodec.compare(kb(sk), start) >= 0 && (end === null || KeyCodec.compare(kb(sk), end) < 0);
@@ -111,9 +111,7 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 
 	it("creates a brand-new leftmost child distinct from the router (no retain-leftmost)", async () => {
 		const { root } = shared;
-		const status = await root.splitStatus();
-
-		const leftmost = status.childPartitionContexts.find((c) => rangeOf(c).startBoundary === null);
+		const leftmost = (await root.children()).find((c) => rangeOf(c.ctx).startBoundary === null);
 		expect(leftmost, "a leftmost child [−∞, B1) must exist").toBeDefined();
 		// The router keeps no slice: the leftmost child is a different DO than the splitting node.
 		expect(leftmost!.doName).not.toBe(root.doName);
@@ -296,16 +294,16 @@ describe.concurrent("FokosDBPartitionDO — range split", () => {
 			const leaf = await root.leafOwning(hashKey);
 			await leaf.put({ hashKey: kb(hashKey), sortKey: kb("sk1"), data: PROMOTION_BIG_DATA, kind: "text" as const });
 
-			// Wait for promotion to complete: leaf detects heavy key → cutover ("promoting") →
-			// range root migrates data → leaf acknowledges ("promoted"). Migration may complete in the
-			// same background cycle as cutover, so the first wait accepts "promoted" too.
+			// Wait for promotion to complete: leaf detects heavy key → cutover → range root migrates
+			// data → leaf acknowledges (completed). Migration may complete in the same background cycle
+			// as cutover, so the first wait accepts completed too.
 			const rangeRoot = leaf.rangeRoot(hashKey);
-			await leaf.awaitPromotedKeyStatus(hashKey, ["promoting", "promoted"]);
-			await leaf.awaitPromotedKeyStatus(hashKey, ["promoted"], { drive: [rangeRoot] });
+			await leaf.awaitPromotion(hashKey, CUT_OVER);
+			await leaf.awaitPromotion(hashKey, FINISHED, { drive: [rangeRoot] });
 
 			// First getItem through root after promotion:
 			// Topology cache is warm → root goes directly to the leaf (1 hash hop).
-			// Leaf's PromotionManager says "promoted" → forwards to range root (1 more hop).
+			// The leaf has the completed promotion → forwards to range root (1 more hop).
 			// Total forwardCount=2. Root also learns hashKey in its PartialRangeTopology bloom filter.
 			const r1 = await root.get({ hashKey: kb(hashKey), sortKey: kb("sk1") });
 			expect(r1.found).toBe(true);

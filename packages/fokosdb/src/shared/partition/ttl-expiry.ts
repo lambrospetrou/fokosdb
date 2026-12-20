@@ -20,7 +20,7 @@ export type TtlSweepConfig = {
 
 export type TtlExpiryOptions = {
 	store: PartitionStore;
-	/** False before context load, during migration, and in split_started or split_completed. */
+	/** False before the partition has an identity, during an import, on a router, and behind the destroy fence. */
 	canSweep: () => boolean;
 	/** Returns a check of the rows that this partition owns now. The sweep gets a new check for each chunk. */
 	ownerCheck: () => (row: { hk: KeyBytes; sk: KeyBytes }) => boolean;

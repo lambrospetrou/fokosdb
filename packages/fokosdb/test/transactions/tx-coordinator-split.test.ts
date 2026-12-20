@@ -30,7 +30,7 @@ import type { FokosStorageInterval, RouteKey } from "../../src/sharding/runtime-
 import { FOKOS_KV_KEYS } from "../../src/sharding/sharding-store.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
-import { captureConsoleError } from "../partition-do/helpers.js";
+import { captureConsoleError, repartitionStatus } from "../partition-do/helpers.js";
 import {
 	controlledPartition,
 	coordinatorRouter,
@@ -408,8 +408,8 @@ describe("transactions - the coordinator pool grows by hash split", () => {
 		// A stale lock of the committed transaction whose commit never reached its partition. The lock
 		// names the root coordinator, as the prepare wrote it before the split.
 		const lockKey = { hashKey: `tc-split-recovery-lock-${crypto.randomUUID()}`, sortKey: "sk" };
-		const { stub, rpc, pCtx } = owningPartition(db, lockKey);
-		await rpc.status(pCtx);
+		const { stub, pCtx } = owningPartition(db, lockKey);
+		await repartitionStatus(stub, pCtx);
 		await runInDurableObject(stub, async (_instance, state: DurableObjectState) => {
 			new PartitionStore(state.storage).insertPendingLock({
 				routingHash: partitionRoutingHashOf(state)(KeyCodec.encode(lockKey.hashKey)),

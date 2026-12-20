@@ -18,7 +18,7 @@ import { testCoordinatorContext, testCoordinatorRef } from "../stub-helpers.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { FokosShardingStore } from "../../src/sharding/sharding-store.js";
 import { IDEMPOTENCY_WINDOW_MS } from "../../src/shared/transaction-limits.js";
-import { captureConsoleError, insertLock, kb, lockKeys, makeStub, withOpIndex } from "./helpers.js";
+import { captureConsoleError, insertLock, kb, lockKeys, makeStub, repartitionStatus, withOpIndex } from "./helpers.js";
 import {
 	CONTROLLED_NS,
 	drainUntil,
@@ -276,7 +276,7 @@ describe("FokosDBPartitionDO — stale recovery on a promotion source", () => {
 	 */
 	async function partitionWithCoordinator() {
 		const partition = makeStub({ ns: "CONTROLLED_PARTITION_DO", nsTx: "CONTROLLED_TRANSACTION_COORDINATOR_DO" });
-		await partition.rpc.status(partition.ctx);
+		await repartitionStatus(partition.stub, partition.ctx);
 		const coordinatorDoName = testCoordinatorContext().doName;
 		const coordinator = () => env.CONTROLLED_TRANSACTION_COORDINATOR_DO.getByName(coordinatorDoName);
 		return { ...partition, coordinator, coordinatorDoName };
@@ -404,9 +404,9 @@ describe("FokosDBPartitionDO — the locks of a key that a real promotion moves"
 		await rangeRoot.controlled.testRuntimeConfig({ importRetryBaseMs: 1, importRetryMaxMs: 1 });
 		await partition.controlled.testRefuseAcks(true);
 		await partition.triggerPromotion("alice");
-		await partition.awaitPromotedKeyStatus("alice", ["promoting"]);
+		await partition.awaitPromotion("alice", ["cutover"]);
 		await rangeRoot.awaitMigrationCompleted();
-		expect(await partition.promotedKeyStatus("alice")).toBe("promoting");
+		expect(await partition.promotionState("alice")).toBe("cutover");
 		return rangeRoot;
 	}
 
@@ -460,7 +460,7 @@ describe("FokosDBPartitionDO — the locks of a key that a real promotion moves"
 		await partition.controlled.testHoldPulls({ stream: "items", target: rangeRoot.doName });
 		try {
 			await partition.triggerPromotion("alice");
-			await partition.awaitPromotedKeyStatus("alice", ["promoting"]);
+			await partition.awaitPromotion("alice", ["cutover"]);
 
 			// The range root imports, so the call fails after the source commits its own row.
 			await expect(forceCommit(partition, spanning)).rejects.toThrow(/partition_fanout_failed/);
@@ -483,7 +483,7 @@ describe("FokosDBPartitionDO — the locks of a key that a real promotion moves"
 			await partition.controlled.testRefuseAcks(true);
 			await rangeRoot.controlled.testRuntimeConfig({ importRetryBaseMs: 1, importRetryMaxMs: 1 });
 			await rangeRoot.awaitMigrationCompleted();
-			expect(await partition.promotedKeyStatus("alice")).toBe("promoting");
+			expect(await partition.promotionState("alice")).toBe("cutover");
 
 			// A repeat on the source sends the copy to the range root, which commits its row. The copy
 			// keeps its quarantine, because only its owner can end it.

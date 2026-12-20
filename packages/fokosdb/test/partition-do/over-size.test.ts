@@ -19,7 +19,16 @@ import { childDigit, type DigitTopology } from "../hash-digits.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { testCoordinatorRef } from "../stub-helpers.js";
 import { captureConsoleError, kb, lockKeys, withOpIndex } from "./helpers.js";
-import { CONTROLLED_NS, drainUntil, keepTestLocks, makePartition, makeRangeRoot, TestPartition } from "./partition-harness.js";
+import {
+	CONTROLLED_NS,
+	drainUntil,
+	FINISHED,
+	imported,
+	keepTestLocks,
+	makePartition,
+	makeRangeRoot,
+	TestPartition,
+} from "./partition-harness.js";
 
 const MB = 1024 * 1024;
 // The low cap is the file size divided by this factor. The file is then above 1.1 times the cap,
@@ -139,11 +148,11 @@ async function expectRefused(partition: TestPartition, hashKey: string): Promise
 }
 
 async function awaitSplitQueued(partition: TestPartition): Promise<void> {
-	await vi.waitFor(async () => expect((await partition.status()).splitStatus).toBeDefined(), { timeout: 5_000, interval: 10 });
+	await vi.waitFor(async () => expect((await partition.status()).split).not.toBeNull(), { timeout: 5_000, interval: 10 });
 }
 
 async function awaitPromotionQueued(partition: TestPartition, hashKey: string): Promise<void> {
-	await vi.waitFor(async () => expect(await partition.promotedKeyStatus(hashKey)).toBeDefined(), { timeout: 5_000, interval: 10 });
+	await vi.waitFor(async () => expect(await partition.promotionState(hashKey)).not.toBeNull(), { timeout: 5_000, interval: 10 });
 }
 
 describe("FokosDBPartitionDO - a hash leaf that refuses a write for size", () => {
@@ -187,7 +196,7 @@ describe("FokosDBPartitionDO - a hash leaf that refuses a write for size", () =>
 		await awaitSplitQueued(low);
 		await low.awaitSplitCompleted();
 		const child = await low.childOwning(heavy[0]);
-		expect((await child.status()).splitStatus).toBeUndefined();
+		expect((await child.status()).split).toBeNull();
 
 		// The import gave the child almost all of the data, above its own admission limit.
 		await expectRefused(low, heavy[0]);
@@ -215,7 +224,7 @@ describe("FokosDBPartitionDO - a hash leaf that refuses a write for size", () =>
 
 		await expectRefused(low, "solo");
 		await awaitPromotionQueued(low, "solo");
-		expect((await low.status()).splitStatus).toBeUndefined();
+		expect((await low.status()).split).toBeNull();
 
 		const root = await low.awaitPromoted("solo");
 		expect(await root.get({ hashKey: kb("solo"), sortKey: kb("sk3") })).toMatchObject({ found: true });
@@ -232,9 +241,9 @@ describe("FokosDBPartitionDO - a hash leaf that refuses a write for size", () =>
 		for (const key of small) {
 			await putRows(partition, key, 2, 12 * 1024);
 		}
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("large") });
+		await partition.promote("large");
 		const rangeRoot = partition.rangeRoot("large");
-		await partition.awaitPromotedKeyStatus("large", ["promoted"], { drive: [partition, rangeRoot] });
+		await partition.awaitPromotion("large", FINISHED, { drive: [partition, rangeRoot] });
 		expect(await partition.localItemCount("large")).toBeGreaterThan(0);
 		// The completion deleted the estimate, so the decision does not name the key again.
 		await runInDurableObject(partition.stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
@@ -285,24 +294,24 @@ describe("FokosDBPartitionDO - a hash leaf with more than one large key", () => 
 		const firstRoot = low.rangeRoot("first");
 		await low.controlled.testHoldPulls({ stream: "items", target: firstRoot.doName });
 		try {
-			await low.rpc.debugForcePromoteKey(low.ctx, { hashKey: kb("first") });
-			await low.awaitPromotedKeyStatus("first", ["promoting"]);
+			await low.promote("first");
+			await low.awaitPromotion("first", ["cutover"]);
 			await vi.waitFor(async () => expect((await low.controlled.testPullStats()).heldTargets).toContain(firstRoot.doName), {
 				timeout: 10_000,
 				interval: 10,
 			});
-			expect((await firstRoot.status()).migrationStatus).not.toBe("migration_completed");
+			expect(imported(await firstRoot.status())).toBe(false);
 
 			await expectRefused(low, "second");
 			await awaitPromotionQueued(low, "second");
 			const secondRoot = await low.awaitPromoted("second");
 
-			expect((await low.status()).splitStatus).toBeUndefined();
+			expect((await low.status()).split).toBeNull();
 			expect(await secondRoot.get({ hashKey: kb("second"), sortKey: kb("sk11") })).toMatchObject({
 				found: true,
 				item: { data: "x".repeat(16 * 1024) },
 			});
-			expect(await low.promotedKeyStatus("first")).toBe("promoting");
+			expect(await low.promotionState("first")).toBe("cutover");
 		} finally {
 			await low.controlled.testReleasePulls();
 		}
@@ -354,7 +363,7 @@ describe("FokosDBPartitionDO - a hash leaf that holds pending payloads only", ()
 
 		await expectRefused(low, "other");
 		await awaitPromotionQueued(low, "solo");
-		expect((await low.status()).splitStatus).toBeUndefined();
+		expect((await low.status()).split).toBeNull();
 
 		const root = await low.awaitPromoted("solo");
 		expect(await lockKeys(root.stub, open)).toEqual(["solo/p0", "solo/p1"]);
@@ -378,7 +387,7 @@ describe("FokosDBPartitionDO - a hash leaf that holds pending payloads only", ()
 
 			await expectRefused(low, "other");
 			await awaitPromotionQueued(low, "alpha");
-			expect(await low.promotedKeyStatus("beta")).toBeUndefined();
+			expect(await low.promotionState("beta")).toBeNull();
 			await drainUntil([low, rootA], async () => (await low.localItemCount("alpha")) === 0, "the cleanup of alpha");
 			if (txA) {
 				expect(await lockKeys(rootA.stub, txA)).toEqual(["alpha/p0"]);
@@ -391,7 +400,7 @@ describe("FokosDBPartitionDO - a hash leaf that holds pending payloads only", ()
 			const root = await low.awaitPromoted("beta");
 			expect(await lockKeys(root.stub, txB)).toEqual(["beta/p0", "beta/p1", "beta/p2", "beta/p3"]);
 			expect(await guardsOf(root, txB)).toEqual([77, 77, 77, 77]);
-			expect((await low.status()).splitStatus).toBeUndefined();
+			expect((await low.status()).split).toBeNull();
 		},
 	);
 });
@@ -413,7 +422,7 @@ describe("FokosDBPartitionDO - a range leaf at its floor", () => {
 			await expectRefused(low, "alice");
 		}
 
-		expect((await low.status()).splitStatus).toBeUndefined();
+		expect((await low.status()).split).toBeNull();
 		expect(logged.withMessage(FLOOR_LOG)).toEqual([expect.objectContaining({ reason, doName: root.doName })]);
 		await runInDurableObject(low.stub, async (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
 			expect(await state.storage.getAlarm()).toBeNull();
@@ -430,7 +439,7 @@ describe("FokosDBPartitionDO - a range leaf at its floor", () => {
 
 		await expectRefused(low, "alice");
 
-		expect((await low.status()).splitStatus).toBeDefined();
+		expect((await low.status()).split).not.toBeNull();
 		expect(logged.withMessage(FLOOR_LOG)).toEqual([]);
 	});
 });

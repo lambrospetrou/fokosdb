@@ -7,6 +7,7 @@ import { SHARDING_INTERNAL_CODES, SHARDING_UNAVAILABLE_CODES } from "../../src/s
 import { HashTopology } from "../../src/sharding/hash-topology.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { resolveDescendantHashPartitionContext } from "../../src/sharding/partition-id.js";
+import { refOf } from "../../src/sharding/route-context.js";
 import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { childDigit, hashDigits } from "../hash-digits.js";
 import { FokosShardingStore } from "../../src/sharding/sharding-store.js";
@@ -20,7 +21,9 @@ import {
 	TestPartition,
 	assertSplitTreeComplete,
 	CONTROLLED_NS,
+	CUT_OVER,
 	drainUntil,
+	FINISHED,
 	findKey,
 	keepTestLocks,
 	makePartition,
@@ -37,12 +40,12 @@ import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 import { inspectAll } from "../inspect.js";
 
 describe.concurrent("FokosDBPartitionDO — promotion detection and queuing", () => {
-	it("detects a heavy key and cuts it over to 'promoting'", async () => {
+	it("detects a heavy key and cuts it over", async () => {
 		const partition = makePartition({ hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
 		await partition.put({ hashKey: kb("alice"), sortKey: kb("sk1"), data: PROMOTION_BIG_DATA, kind: "text" as const });
 
-		// The migration can complete in the same background pass as the cutover, so 'promoted' is also correct.
-		await partition.awaitPromotedKeyStatus("alice", ["promoting", "promoted"]);
+		// The migration can complete in the same background pass as the cutover, so a completed promotion is also correct.
+		await partition.awaitPromotion("alice", CUT_OVER);
 	});
 
 	it("does not detect a key when the database is well below the promotion threshold", async () => {
@@ -50,28 +53,28 @@ describe.concurrent("FokosDBPartitionDO — promotion detection and queuing", ()
 		await partition.put({ hashKey: kb("alice"), sortKey: kb("sk1"), data: "tiny", kind: "text" as const });
 
 		await partition.runAlarm(); // an alarm may not be set at all; running it is a no-op if so
-		expect(await partition.promotedKeyStatus("alice")).toBeUndefined();
+		expect(await partition.promotionState("alice")).toBeNull();
 	});
 
 	it("does not queue a hash split while a promotion is unfinished", async () => {
 		// The database grows past `hashSplitConditions.maxSizeMb`, so each write asks for a split. The
 		// queue refuses the split while a promotion is `queued`, `planned`, or `cutover`.
 		//
-		// The test holds the pages of the range root, so alice stays at 'promoting'. At 'promoted' no
+		// The test holds the pages of the range root, so alice stays at `cutover`. At `completed` no
 		// promotion is unfinished, and the assertion would pass for the wrong reason.
 		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
 		const rangeRoot = partition.rangeRoot("alice");
 		await partition.controlled.testHoldPulls({ stream: "items", target: rangeRoot.doName });
 		try {
 			await partition.triggerPromotion("alice");
-			await partition.awaitPromotedKeyStatus("alice", ["promoting"]);
+			await partition.awaitPromotion("alice", ["cutover"]);
 
 			const databaseSize = await partition.growPastSplitThreshold();
 
-			// The database is over the cap and alice is still 'promoting', and no split is queued.
+			// The database is over the cap and alice is still in `cutover`, and no split is queued.
 			expect(databaseSize).toBeGreaterThan(PROMOTION_TEST_MAX_SIZE_MB * 1024 * 1024);
-			expect(await partition.promotedKeyStatus("alice")).toBe("promoting");
-			expect((await partition.status()).splitStatus).toBeUndefined();
+			expect(await partition.promotionState("alice")).toBe("cutover");
+			expect((await partition.status()).split).toBeNull();
 		} finally {
 			await partition.controlled.testReleasePulls();
 		}
@@ -93,17 +96,17 @@ describe("FokosDBPartitionDO — TTL sweep during a promotion", () => {
 		await partition.controlled.testHoldPulls({ stream: "items", target: rangeRoot.doName });
 		try {
 			await partition.triggerPromotion("alice");
-			await partition.awaitPromotedKeyStatus("alice", ["promoting"]);
+			await partition.awaitPromotion("alice", ["cutover"]);
 			// Both rows expire after the cutover. The range root has not pulled the items of alice yet.
 			await runInDurableObject(partition.stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
 				state.storage.sql.exec(`UPDATE items SET ttl_epoch_utc_seconds = 1 WHERE ttl_epoch_utc_seconds IS NOT NULL`);
 			});
 
-			// Each status request arms the sweep. The source owns bob and deletes it, and it keeps the copy of alice.
+			// Each item request arms the sweep. The source owns bob and deletes it, and it keeps the copy of alice.
 			await drainUntil(
 				[partition],
 				async () => {
-					await partition.status();
+					await partition.get({ hashKey: kb("bob"), sortKey: kb("absent") });
 					return (await expiredRows(partition, "bob")) === 0;
 				},
 				"source sweep of bob",
@@ -117,7 +120,7 @@ describe("FokosDBPartitionDO — TTL sweep during a promotion", () => {
 		await drainUntil(
 			[root],
 			async () => {
-				await root.status();
+				await root.get({ hashKey: kb("alice"), sortKey: kb("absent") });
 				return (await expiredRows(root, "alice")) === 0;
 			},
 			"range root sweep of alice",
@@ -189,7 +192,7 @@ describe.concurrent("FokosDBPartitionDO — promotion cutover and routing", () =
 		await partition.put({ hashKey: kb("alice"), sortKey: kb("sk1"), data: PROMOTION_BIG_DATA, kind: "text" as const });
 
 		const rangeRoot = partition.rangeRoot("alice");
-		await partition.awaitPromotedKeyStatus("alice", ["promoted"], { drive: [rangeRoot] });
+		await partition.awaitPromotion("alice", FINISHED, { drive: [rangeRoot] });
 
 		const w = await partition.stub.apiPutItem(partition.ctx, {
 			hashKey: kb("alice"),
@@ -244,7 +247,10 @@ describe.concurrent("FokosDBPartitionDO — a hash split after a promotion", () 
 		const aliceChildren: TestPartition[] = [];
 		for (const child of children) {
 			expect(await child.localItemCount("alice"), `alice's data must not be migrated locally into hash child ${child.doName}`).toBe(0);
-			if ((await child.promotedKeyStatus("alice")) === "promoted") {
+			const override = await runInDurableObject(child.stub, (_i: FokosDBPartitionDO, state: DurableObjectState) =>
+				new FokosShardingStore(state.storage).routeOverrideFor(partition.routingHashOf("alice")),
+			);
+			if (override && FINISHED.includes(override.state)) {
 				aliceChildren.push(child);
 			}
 		}
@@ -271,20 +277,18 @@ describe.concurrent("FokosDBPartitionDO — a hash split after a promotion", () 
 	});
 });
 
-describe.concurrent("FokosDBPartitionDO — debugForcePromoteKey", () => {
+describe.concurrent("FokosDBPartitionDO — an admin promotion request", () => {
 	it("forwards to the owning child on a split parent", async () => {
 		const root = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
 		await root.splitHash();
 
-		const res = await root.rpc.debugForcePromoteKey(root.ctx, { hashKey: kb("alice") });
-		expect(res.queued).toBe(true);
 		// The child queues the promotion. A background pass can already have moved it to a later state.
-		expect(["queued", "promoting", "promoted"]).toContain(res.status);
+		const owner = await root.childOwning("alice");
+		expect(await root.promote("alice")).toMatchObject({ queued: true, ref: refOf(owner.ctx) });
 
 		// The parent queued nothing. The child that owns alice holds the entry.
-		expect(await root.promotedKeyStatus("alice")).toBeUndefined();
-		const owner = await root.childOwning("alice");
-		expect(await owner.promotedKeyStatus("alice")).toBeDefined();
+		expect((await callFokosRpc(root.stub, "promotions", { protocol: FOKOS_PROTOCOL_LEVEL, cursor: null })).entries).toEqual([]);
+		expect(await owner.promotionState("alice")).not.toBeNull();
 
 		await owner.awaitPromoted("alice");
 	}, 30_000);
@@ -292,12 +296,10 @@ describe.concurrent("FokosDBPartitionDO — debugForcePromoteKey", () => {
 	it("returns the existing status without queueing again", async () => {
 		const partition = makePartition();
 
-		const first = await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+		const first = await partition.promote("alice");
 		expect(first.queued).toBe(true);
 
-		const second = await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
-		expect(second.queued).toBe(false);
-		expect(second.status).toBeDefined();
+		expect(await partition.promote("alice")).toMatchObject({ queued: false, reason: "already_promoted", state: expect.any(String) });
 
 		await partition.awaitPromoted("alice");
 	}, 30_000);
@@ -310,9 +312,9 @@ describe.concurrent("FokosDBPartitionDO — debugForcePromoteKey", () => {
 		// the source waits inside that call, so it cannot set the alarm again between the two checks below.
 		await rangeRoot.controlled.testHoldInit();
 		try {
-			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+			await partition.promote("alice");
 			await vi.waitFor(async () => expect(await rangeRoot.controlled.testInitCalls()).toBeGreaterThan(0), { timeout: 5000, interval: 10 });
-			expect(await partition.promotedKeyStatus("alice")).toBe("queued");
+			expect(["queued", "planned"]).toContain(await partition.promotionState("alice"));
 
 			await runInDurableObject(partition.stub, async (_i: FokosDBPartitionDO, state: DurableObjectState) => {
 				state.storage.sql.exec(`UPDATE fokos_repartitions SET next_attempt_at = ?`, Date.now() + 60_000);
@@ -320,7 +322,7 @@ describe.concurrent("FokosDBPartitionDO — debugForcePromoteKey", () => {
 				expect(await state.storage.getAlarm()).toBeNull();
 			});
 
-			const again = await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+			const again = await partition.promote("alice");
 			expect(again.queued).toBe(false);
 
 			await runInDurableObject(partition.stub, async (_i: FokosDBPartitionDO, state: DurableObjectState) => {
@@ -346,7 +348,7 @@ describe.concurrent("FokosDBPartitionDO — a range root before its first page",
 		await useSmallBloom(partition, ...(await partition.children()));
 
 		// A read of bob through the root puts bob into the filter of the root and of the child that owns bob.
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("bob") });
+		await partition.promote("bob");
 		const bobOwner = await partition.childOwning("bob");
 		await bobOwner.awaitPromoted("bob");
 		const warm = await partition.get({ hashKey: kb("bob"), sortKey: kb("sk1") });
@@ -371,7 +373,7 @@ describe.concurrent("FokosDBPartitionDO — a range root before its first page",
 		const keyRangeRoot = partition.rangeRoot(key).controlled;
 		await keyRangeRoot.testHoldInit();
 		try {
-			await owner.rpc.debugForcePromoteKey(owner.ctx, { hashKey: kb(key) });
+			await owner.promote(key);
 			await vi.waitFor(async () => expect(await keyRangeRoot.testInitCalls()).toBeGreaterThan(0), { timeout: 5000, interval: 10 });
 
 			const g = await partition.get({ hashKey: kb(key), sortKey: kb("sk1") });
@@ -397,7 +399,7 @@ describe.concurrent("FokosDBPartitionDO — a range root before its first page",
 		// The source cuts over only after the range root answers the `init` action.
 		await rangeRoot.controlled.testHoldInit();
 		try {
-			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+			await partition.promote("alice");
 			await vi.waitFor(async () => expect(await rangeRoot.controlled.testInitCalls()).toBeGreaterThan(0), { timeout: 5000, interval: 10 });
 
 			await runInDurableObject(rangeRoot.stub, async (instance: FokosDBPartitionDO) => {
@@ -420,8 +422,8 @@ describe.concurrent("FokosDBPartitionDO — a range root before its first page",
 		// The first pull of the range root waits here, so the range root has no page after the cutover.
 		await partition.controlled.testHoldPulls({ stream: "overrides", target: rangeRoot.doName });
 		try {
-			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
-			await partition.awaitPromotedKeyStatus("alice", ["promoting"]);
+			await partition.promote("alice");
+			await partition.awaitPromotion("alice", ["cutover"]);
 
 			// The route override of the source names the range root now, so the source forwards the write
 			// and does not run it itself.
@@ -441,7 +443,7 @@ describe.concurrent("FokosDBPartitionDO — a range root before its first page",
 describe("FokosDBPartitionDO — transaction commit and promotion candidates", () => {
 	it("queues the promotion of a large local key when the forwarded part of the commit fails", async () => {
 		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+		await partition.promote("alice");
 		const rangeRoot = await partition.awaitPromoted("alice");
 
 		const txId = crypto.randomUUID();
@@ -473,7 +475,7 @@ describe("FokosDBPartitionDO — transaction commit and promotion candidates", (
 				await expect(instance.txCommit(partition.ctx, commit)).rejects.toThrow(fokosErrorWith("partition_fanout_failed"));
 			});
 
-			expect(await partition.promotedKeyStatus("hot"), "the local hot key must be queued for promotion").toBeDefined();
+			expect(await partition.promotionState("hot"), "the local hot key must be queued for promotion").not.toBeNull();
 		} finally {
 			await rangeRoot.controlled.testClearTxResponse("txCommit");
 		}
@@ -504,28 +506,11 @@ describe("FokosDBPartitionDO — transaction commit and promotion candidates", (
 	}, 30_000);
 });
 
-/**
- * The partition behind a context with the hash split cap raised to 100 MB. After a hash split, a child
- * is still above a 1 MB cap in SQLite pages, and it would split again during a test. The operator
- * raises the cap, and every later call carries the new policy: a call with the old context stores the
- * old cap again.
- */
-function raised(p: TestPartition): TestPartition {
-	return TestPartition.at({
-		...p.ctx,
-		policy: { ...p.ctx.policy, hashSplitConditions: { ...p.ctx.policy.hashSplitConditions, maxSizeMb: 100 } },
-	});
-}
-
-/** Splits the hash root once, then raises the cap on the root and on each child. Every later call uses the answer. */
+/** Splits the hash root once. */
 async function splitHashOnce(opts: Parameters<typeof makePartition>[0]): Promise<TestPartition> {
 	const split = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB }, ...opts });
 	await split.splitHash();
-	const partition = raised(split);
-	for (const child of await partition.children()) {
-		await raised(child).status();
-	}
-	return partition;
+	return split;
 }
 
 describe.concurrent("FokosDBPartitionDO — a transaction through a hash jump to a partition that does not exist", () => {
@@ -535,8 +520,8 @@ describe.concurrent("FokosDBPartitionDO — a transaction through a hash jump to
 		await useSmallBloom(partition);
 
 		// The root holds a Bloom filter only after it learns a promotion.
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("bob") });
-		await raised(await partition.childOwning("bob")).awaitPromoted("bob");
+		await partition.promote("bob");
+		await (await partition.childOwning("bob")).awaitPromoted("bob");
 		await partition.get({ hashKey: kb("bob"), sortKey: kb("sk1") });
 		const rootBloom = await storedBloom(partition);
 
@@ -616,7 +601,7 @@ describe.concurrent("FokosDBPartitionDO — a transaction through a hash jump to
 		expect(await owner.localItemCount(h1)).toBe(1);
 		expect(await owner.localItemCount(h2)).toBe(1);
 		// No split below the root runs during the test or after it.
-		expect((await raised(owner).status()).splitStatus).toBeUndefined();
+		expect((await owner.status()).split).toBeNull();
 	}, 30_000);
 });
 
@@ -627,7 +612,7 @@ describe.concurrent("FokosDBPartitionDO — the Bloom step of the transaction sh
 	 */
 	const learnOnePromotion = async (partition: TestPartition): Promise<PartialRangeTopology> => {
 		await useSmallBloom(partition);
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("bob") });
+		await partition.promote("bob");
 		await partition.awaitPromoted("bob");
 		await partition.get({ hashKey: kb("bob"), sortKey: kb("sk1") });
 		return await storedBloom(partition);
@@ -636,8 +621,8 @@ describe.concurrent("FokosDBPartitionDO — the Bloom step of the transaction sh
 	it("jumps from the hash root to the range owner of a promoted key in one forward", async () => {
 		const partition = await splitHashOnce({ rangeSplitN: 2, rangeSplitConditions: { maxSizeMb: 1 } });
 		// A depth-1 hash leaf promotes `alice`, and the range tree of `alice` grows to depth 2.
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
-		const rangeRoot = await raised(await partition.childOwning("alice")).awaitPromoted("alice");
+		await partition.promote("alice");
+		const rangeRoot = await (await partition.childOwning("alice")).awaitPromoted("alice");
 		await rangeRoot.triggerRangeSplit((i) => `sk${String(i).padStart(3, "0")}`);
 		await rangeRoot.awaitSplitCompleted();
 		const leftChild = (await rangeRoot.children()).find((c) => rangeOf(c.ctx).startBoundary === null)!;
@@ -775,7 +760,7 @@ describe.concurrent("FokosDBPartitionDO — the Bloom step of the transaction sh
 		try {
 			// The range root has its identity and no page yet, because the source cuts over only after
 			// the `init` action answers.
-			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb(hashKey) });
+			await partition.promote(hashKey);
 			await vi.waitFor(async () => expect(await rangeRoot.controlled.testInitCalls()).toBeGreaterThan(0), { timeout: 5000, interval: 10 });
 
 			// The range root answers `partition_migrating` with `awaiting_data`, and the source runs each
@@ -893,8 +878,8 @@ describe.concurrent("FokosDBPartitionDO — a query through a cache hint that na
 		const partition = await splitHashOnce({ ns: CONTROLLED_NS, hashSplitN: 2 });
 		await useSmallBloom(partition);
 		// The root holds a Bloom filter only after it learns a promotion.
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("bob") });
-		await raised(await partition.childOwning("bob")).awaitPromoted("bob");
+		await partition.promote("bob");
+		await (await partition.childOwning("bob")).awaitPromoted("bob");
 		await partition.get({ hashKey: kb("bob"), sortKey: kb("sk1") });
 		const rootBloom = await storedBloom(partition);
 

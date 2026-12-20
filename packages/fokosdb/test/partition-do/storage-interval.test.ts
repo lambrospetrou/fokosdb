@@ -12,7 +12,7 @@ import type { QueryItemsRpcRequest } from "../../src/protocol/fokosdb/items.js";
 import invariant from "../../src/shared/invariant.js";
 import { MAX_EVALUATED_BYTES_PER_PAGE, MAX_EVALUATED_ITEMS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { collidingHashKeys } from "../hash-digits.js";
-import { kb, makeStub } from "./helpers.js";
+import { kb, makeStub, requestPromotion } from "./helpers.js";
 import { drainUntil, makePartition, TestPartition } from "./partition-harness.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
@@ -123,7 +123,7 @@ describe("FokosDBPartitionDO — storage intervals", () => {
 
 	it("a range partition has the interval of the rows of its one routingHash", async () => {
 		const partition = makePartition();
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+		await partition.promote("alice");
 		const rangeRoot = await partition.awaitPromoted("alice");
 		const routingHash = routingHashOf(kb("alice"), partition.ctx.topology.shardGroup, testRoutingHashSeedResolver);
 		const interval = rangeStorageInterval(routingHash, null, null);
@@ -152,7 +152,7 @@ describe("FokosDBPartitionDO — storage intervals", () => {
 					await partition.put({ hashKey, sortKey: kb(sk), data: "d", kind: "text" });
 				}
 			}
-			await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: lower });
+			await requestPromotion(partition.stub, partition.ctx, lower);
 			const rangeRoot = TestPartition.at(resolveRangePartitionContext(partition.ctx, routingHash, null, null));
 			await drainUntil(
 				[partition, rangeRoot],
@@ -168,7 +168,7 @@ describe("FokosDBPartitionDO — storage intervals", () => {
 			// a little smaller, so the byte middle falls on the first row of the upper key, and the
 			// boundary is between the two keys.
 			const rows = { lower: 3, upper: 3 };
-			for (let i = 0; !(await rangeRoot.status()).splitStatus; i++) {
+			for (let i = 0; !(await rangeRoot.status()).split; i++) {
 				invariant(i < 100, "no range split");
 				const hashKey = i % 2 === 0 ? upper : lower;
 				const data = "x".repeat(i % 2 === 0 ? 50 * 1024 : 50 * 1024 - 100);

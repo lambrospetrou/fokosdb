@@ -16,6 +16,7 @@ import {
 	PROMOTION_TEST_MAX_SIZE_MB,
 	TestPartition,
 	drainUntil,
+	FINISHED,
 	findKey,
 	makePartition,
 	storedBloom,
@@ -82,8 +83,10 @@ async function locksAtLeaf(root: TestPartition, hashKey: string, transactionId: 
 		[root, ...(await root.children())],
 		async () => {
 			let leaf = root;
-			while ((await leaf.status()).splitStatus?.status === "split_completed") {
+			let split = (await leaf.status()).split;
+			while (split && FINISHED.includes(split.state)) {
 				leaf = await leaf.childOwning(hashKey);
+				split = (await leaf.status()).split;
 			}
 			rows = await locksOf(leaf, transactionId);
 			return rows.length > 0;
@@ -104,7 +107,7 @@ describe("FokosDBPartitionDO — the operations of one item reach one owner", ()
 	it("sends the equal keys of one txPrepare to one owner in one sub-request, with the Bloom filter on", async () => {
 		const partition = makePartition({ ns: CONTROLLED_NS, hashSplitConditions: { maxSizeMb: PROMOTION_TEST_MAX_SIZE_MB } });
 		await useSmallBloom(partition);
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("bob") });
+		await partition.promote("bob");
 		const rangeRoot = await partition.awaitPromoted("bob");
 		await partition.get({ hashKey: kb("bob"), sortKey: kb("sk1") });
 		expect((await storedBloom(partition)).maybePromoted(partition.routingHashOf("bob"))).toBe(true);

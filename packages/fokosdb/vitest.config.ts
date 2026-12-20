@@ -48,7 +48,6 @@ export default defineConfig({
 			miniflare: {
 				bindings: {
 					FOKOS_SHOULD_FETCH_COLO_INFO: false,
-					FOKOS_ENABLE_TEST_RPCS: true,
 					// The default backend of the fake snapshot API: memory, do or host.
 					// test/snapshot/fake-snapshots.ts describes them.
 					FOKOS_SNAPSHOT_BACKEND: process.env.FOKOS_SNAPSHOT_BACKEND || "memory",
