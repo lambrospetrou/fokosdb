@@ -42,8 +42,6 @@ import type {
 	TransactionItemKey,
 	TransactionPartitionsAnswer,
 } from "../protocol/fokosdb/transactions.js";
-import type { FokosPartitionIdentity } from "../sharding/route-context.js";
-import type { FokosPartitionRef } from "../protocol/sharding/route-context.js";
 import {
 	coordinatorShardGroup,
 	fokosDBRoutingHashSeedResolverOf,
@@ -55,11 +53,10 @@ import { identityDepth } from "../sharding/partition-id.js";
 import { KeyCodec } from "../sharding/key-codec.js";
 import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import type { RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
-import type { SplitType } from "../sharding/types.js";
 import invariant from "../shared/invariant.js";
 import { estimateItemBytes, estimateProjectedRowBytes, estimateReadItemBytes } from "../shared/partition/item-wire-bytes.js";
-import { PartitionStore, type PromotedKeyStatus } from "../shared/partition/partition-store.js";
-import type { FokosImportState, FokosShardingAction, FokosShardingActions, RepartitionState } from "../protocol/sharding/control.js";
+import { PartitionStore } from "../shared/partition/partition-store.js";
+import type { FokosShardingAction, FokosShardingActions } from "../protocol/sharding/control.js";
 import {
 	ownsByHashKey,
 	parseCoordinatorRef,
@@ -138,11 +135,9 @@ import {
 	FokosInternalError,
 	FokosUnavailableError,
 	FokosUnprocessableError,
-	FokosValidationError,
 	newErrorId,
 	UNAVAILABLE_CODES,
 	UNPROCESSABLE_CODES,
-	VALIDATION_CODES,
 } from "../shared/errors.js";
 import { CONDITION_CHECK_CODES } from "../shared/errors-operations.js";
 import type { ConditionEvaluationResult } from "../shared/expression/runtime.js";
@@ -163,38 +158,6 @@ type ConditionalWriteResult<W> =
 	| { outcome: "rejected"; conditionRes: ConditionEvaluationResult; image?: ItemImageRead }
 	| { outcome: "ok"; writeRes: W; conditionRes: ConditionEvaluationResult | null; old?: ItemImageRead; newImage?: ItemImageRead };
 
-// ─── the test view ────────────────────────────────────────────────────────────
-
-export type DebugForcePromoteKeyRequest = { hashKey: KeyBytes };
-
-export type DebugForcePromoteKeyResponse = {
-	/** False when the key already had a promotion entry, so this call changed nothing. */
-	queued: boolean;
-	/** The key's promotion status after the call. */
-	status: PromotedKeyStatus | undefined;
-};
-
-/** The split lifecycle as the partition suites read it. Derived from the runtime on every call, and never stored. */
-export type SplitStatusView =
-	| { status: "split_queued"; splitType: SplitType }
-	| {
-			status: "split_started" | "split_completed";
-			splitType: SplitType;
-			/** Built from THIS partition's current context, never from a snapshot taken at split time. */
-			childPartitionContexts: FokosDBRouteContext[];
-			migratedChildDoNames: string[];
-	  };
-
-export type PartitionStatusView = {
-	depth: number;
-	partitionContext: FokosDBRouteContext;
-	identityStored: FokosPartitionIdentity;
-	splitStatus: SplitStatusView | undefined;
-	migrationStatus: "migration_initialized" | "migration_migrating" | "migration_completed" | undefined;
-	parentPartitionContext: FokosPartitionRef | undefined;
-	parentSplitType: SplitType | undefined;
-};
-
 // ─── the operation spec ───────────────────────────────────────────────────────
 
 /** The one span of a query: the interval of its hash key. */
@@ -207,12 +170,6 @@ export type QueryItemsSpan = Extract<FokosSpan, { kind: "interval" }>;
  */
 export type PartitionOps = Omit<PartitionWireOps, "apiQueryItems"> & {
 	apiQueryItems: PartitionWireOps["apiQueryItems"] & { span: QueryItemsSpan };
-	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
-	debugForcePromoteKey: { req: DebugForcePromoteKeyRequest; res: DebugForcePromoteKeyResponse };
-	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
-	status: { req: null; res: PartitionStatusView };
-	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. The promotion status this partition holds for one hash key. */
-	promotedKeyStatus: { req: { hashKey: KeyBytes }; res: PromotedKeyStatus | null };
 };
 
 /**
@@ -475,26 +432,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	async adminForceResolveTransaction(ctx: FokosDBRouteContext, req: AdminForceResolveTransactionRequest) {
 		return await this.#api("adminForceResolveTransaction", ctx, req);
 	}
-	/**
-	 * INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true.
-	 *
-	 * Promotes `hashKey` to its own range structure now, instead of waiting for the key to grow past
-	 * `hashSplitConditions.maxSizeMb * promotionFraction`. It only queues the work: the same
-	 * background pass performs the cutover, the migration and the acknowledgement. Idempotent: a key
-	 * that already has a promotion entry comes back with `queued: false`.
-	 */
-	async debugForcePromoteKey(ctx: FokosDBRouteContext, req: DebugForcePromoteKeyRequest) {
-		return await this.#api("debugForcePromoteKey", ctx, req);
-	}
-	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
-	async status(ctx: FokosDBRouteContext) {
-		return await this.#api("status", ctx, null);
-	}
-	/** INTERNAL ONLY FOR TESTING. Refused unless `env.FOKOS_ENABLE_TEST_RPCS` is true. */
-	async promotedKeyStatus(ctx: FokosDBRouteContext, req: { hashKey: KeyBytes }) {
-		return await this.#api("promotedKeyStatus", ctx, req);
-	}
-
 	async fokosRpc<A extends FokosShardingAction>(action: A, req: FokosShardingActions[A]["req"]): Promise<FokosShardingActions[A]["res"]> {
 		checkProtocolLevel(req);
 		if (action === "destroy") {
@@ -812,19 +749,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 */
 	protected fokosPlatform(_ctx: DurableObjectState): FokosPlatform {
 		return systemPlatform;
-	}
-
-	/**
-	 * Refuses a test-only RPC unless `env.FOKOS_ENABLE_TEST_RPCS` is true. The variable is for test
-	 * deploys only, so a production deploy never serves these RPCs.
-	 */
-	#requireTestRpcs(operation: string): void {
-		if ((this.env as { FOKOS_ENABLE_TEST_RPCS?: unknown }).FOKOS_ENABLE_TEST_RPCS !== true) {
-			throw new FokosValidationError(VALIDATION_CODES.test_rpc_disabled, {
-				message: `${operation} is a test-only RPC, and env.FOKOS_ENABLE_TEST_RPCS is not true`,
-				attributes: { operation },
-			});
-		}
 	}
 
 	/**
@@ -1198,52 +1122,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 						throw e;
 					}
 				},
-			},
-			debugForcePromoteKey: {
-				execution: { kind: "local" },
-				whileMigrating: "throw",
-				local: async (req) => {
-					this.#requireTestRpcs("debugForcePromoteKey");
-					// A range partition holds only keys that have a promotion, and a promotion is permanent.
-					if (this.fokos.identity().kind === "range") {
-						return { queued: false, status: promotedKeyStatusOf("cleaned") };
-					}
-					const result = await this.fokos.fokosRpc("requestRepartition", {
-						protocol: FOKOS_PROTOCOL_LEVEL,
-						target: this.fokos.identity().ref,
-						repartition: "key_promotion",
-						at: { kind: "hash_leaf", hashKey: req.hashKey },
-						origin: "admin",
-					});
-					if (result.queued) {
-						return { queued: true, status: promotedKeyStatusOf(result.state) };
-					}
-					if (result.reason === "already_promoted") {
-						invariant(result.state, "fokos/partition.debugForcePromoteKey: an already_promoted refusal names its promotion");
-						return { queued: false, status: promotedKeyStatusOf(result.state) };
-					}
-					// The owner still holds the key and a split row refused the promotion: the key moves soon.
-					// This is the answer a queued split has always given.
-					throw errExceededDatabaseSize("debugForcePromoteKey");
-				},
-			},
-			status: {
-				execution: { kind: "local" },
-				local: async () => {
-					this.#requireTestRpcs("status");
-					return await this.statusView();
-				},
-				// A read-only test view stays available behind the destroy fence.
-				whileDestroying: "allow",
-			},
-			promotedKeyStatus: {
-				execution: { kind: "local" },
-				local: async (req) => {
-					this.#requireTestRpcs("promotedKeyStatus");
-					const state = this.fokos.promotionState(req.hashKey);
-					return state === undefined ? null : promotedKeyStatusOf(state);
-				},
-				whileDestroying: "allow",
 			},
 		};
 	}
@@ -1963,46 +1841,6 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		return { ...outcome, partitions: [this.selfPartition()] };
 	}
 
-	// ═══ the test view ═══════════════════════════════════════════════════════
-
-	/**
-	 * The view the partition suites read. Every field derives from the runtime's public surface on
-	 * each call, and nothing persists it. The suites read the promotion of one key with
-	 * `promotedKeyStatus`.
-	 */
-	private async statusView(): Promise<PartitionStatusView> {
-		const identity = this.fokos.identity();
-		const routeContext = this.fokos.routeContext();
-		const importInfo = this.fokos.lifecycle().import;
-		const entries = (await this.fokos.fokosRpc("status", { protocol: FOKOS_PROTOCOL_LEVEL })).split;
-
-		const split = entries[0]?.repartition;
-		let splitStatus: SplitStatusView | undefined;
-		if (split) {
-			const splitType: SplitType = split.kind === "hash_split" ? "hash" : "range";
-			if (split.state === "queued" || split.state === "planned") {
-				splitStatus = { status: "split_queued", splitType };
-			} else {
-				splitStatus = {
-					status: split.state === "cutover" ? "split_started" : "split_completed",
-					splitType,
-					childPartitionContexts: this.fokos.children().map((child) => ({ ...routeContext, ...child.ref })),
-					migratedChildDoNames: entries.filter((e) => e.target?.acknowledged).map((e) => e.target!.ref.doName),
-				};
-			}
-		}
-
-		return {
-			depth: identityDepth(identity),
-			partitionContext: routeContext,
-			identityStored: identity,
-			splitStatus,
-			migrationStatus: derivedMigrationStatus(importInfo?.state),
-			parentPartitionContext: importInfo?.source,
-			parentSplitType: importInfo ? (importInfo.slice.kind === "hash_child" ? "hash" : "range") : undefined,
-		};
-	}
-
 	// ═══ stale transaction recovery ══════════════════════════════════════════
 
 	/**
@@ -2392,31 +2230,6 @@ function mergePrepare(parts: Array<FokosPart<PrepareRequest, PrepareResponse>>):
 
 /** The sections of `fokosInspect` that a partition answers. */
 const PARTITION_INSPECT_SECTIONS: readonly FokosInspectSection[] = ["items", "locks", "repartition", "jobs", "selfCheck"];
-
-/** The migration status the partition suites read, taken from the import state. */
-function derivedMigrationStatus(state: FokosImportState | undefined): PartitionStatusView["migrationStatus"] {
-	switch (state) {
-		case undefined:
-			return undefined;
-		case "awaiting_data":
-			return "migration_initialized";
-		case "importing":
-			return "migration_migrating";
-		default:
-			return "migration_completed";
-	}
-}
-
-/** The promotion status the partition suites read, taken from the repartition state. */
-function promotedKeyStatusOf(state: RepartitionState): PromotedKeyStatus {
-	if (state === "queued" || state === "planned") {
-		return "queued";
-	}
-	if (state === "cutover") {
-		return "promoting";
-	}
-	return "promoted";
-}
 
 /** Transient: the partition is healthy but past its cap, and a split will bring it back under. */
 function errExceededDatabaseSize(operationName: string): FokosUnavailableError {

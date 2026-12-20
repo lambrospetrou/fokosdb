@@ -20,7 +20,7 @@ import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { childDigit } from "../hash-digits.js";
 import type { MigrationStream } from "../controlled-partition-do.js";
 import { kb } from "./helpers.js";
-import { CONTROLLED_NS, makePartition, TestPartition } from "./partition-harness.js";
+import { CONTROLLED_NS, imported, makePartition, TestPartition } from "./partition-harness.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
 import { inspectAll, selfCheckViolations } from "../inspect.js";
 
@@ -97,7 +97,7 @@ describe("FokosDBPartitionDO — a migration page that outlives its import recor
 
 		await parent.awaitSplitCompleted();
 		expect(await child.localItemCount(HELD_KEY)).toBe(0);
-		expect((await child.status()).migrationStatus).toBe("migration_completed");
+		expect(imported(await child.status())).toBe(true);
 	});
 
 	it("drops an items page built from a cursor that has already advanced", { timeout: 30_000 }, async ({ expect }) => {

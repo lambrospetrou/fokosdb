@@ -55,7 +55,7 @@ export {
 	resolveHashChildPartitionContexts,
 	resolveRangePartitionContext,
 } from "./partition-id.js";
-export type { PartitionNodeId, SplitStatus, SplitType } from "./types.js";
+export type { PartitionNodeId } from "./types.js";
 export type { RangeAncestorInfo } from "../protocol/sharding/route-context.js";
 
 // ─── Envelopes, routing, and operations ───────────────────────────────────────

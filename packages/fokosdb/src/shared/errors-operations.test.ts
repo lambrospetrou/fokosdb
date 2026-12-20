@@ -233,11 +233,7 @@ describe("FOKOS_DB_CODES", () => {
 	const fokosDBTables = [...FOKOS_CODE_TABLES, CONDITION_CHECK_CODES, TRANSACTION_CANCELLED_CODES];
 
 	it("holds each code of FokosDB that a caller can get, as the definition object of its source table", () => {
-		const notToCaller: FokosCodeDef[] = [
-			VALIDATION_CODES.test_rpc_disabled,
-			VALIDATION_CODES.inspect_request_invalid,
-			CONFLICT_CODES.producer_epoch_fenced,
-		];
+		const notToCaller: FokosCodeDef[] = [VALIDATION_CODES.inspect_request_invalid, CONFLICT_CODES.producer_epoch_fenced];
 		const expected = fokosDBTables
 			.flatMap((table) => Object.values(table))
 			.filter((def) => def.origin !== "internal" && !notToCaller.includes(def));

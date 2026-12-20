@@ -1774,14 +1774,6 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		void this.#applySignals([{ evaluateSplit: true }]);
 	}
 
-	/**
-	 * The state of the promotion that this partition holds for `hashKey`, or undefined if it holds none.
-	 * A hash child holds the promotions it inherited from its parent too. One primary-key read.
-	 */
-	promotionState(hashKey: KeyBytes): RepartitionState | undefined {
-		return this.#store.routeOverrideFor(this.#routingHash(hashKey))?.state;
-	}
-
 	/** Moves the next run of a host job earlier and arms the alarm for it when necessary. */
 	async scheduleJob(name: string, runAt: number): Promise<void> {
 		await this.#scheduler.scheduleJob(name, runAt);
@@ -3503,16 +3495,12 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		try {
 			// Before any gate and any read of the request, so a refused request had no effect.
 			const level = checkProtocolLevel(carrier);
-			const descriptor = this.#ops[name];
 			const passesDestroyFence =
 				name === RPC_OPERATION_NAMES.status ||
 				name === RPC_OPERATION_NAMES.promotions ||
 				name === RPC_OPERATION_NAMES.repartitionStatus ||
 				name === RPC_OPERATION_NAMES.prepareDestroy ||
-				name === RPC_OPERATION_NAMES.destroy ||
-				(descriptor !== undefined &&
-					descriptor.execution.kind === "local" &&
-					(descriptor as FokosLocalOperation<unknown, unknown>).whileDestroying === "allow");
+				name === RPC_OPERATION_NAMES.destroy;
 			if (this.#store.isDestroying() && !passesDestroyFence) {
 				throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
 					message: "partition destroy in progress, please retry later",

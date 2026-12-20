@@ -5,8 +5,13 @@ import { PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { fokosDBRoutingHashSeedResolver } from "../../src/shared/partition-context.js";
 import { sliceIncludesHashKey } from "../../src/sharding/repartition-slice.js";
 import { kb, makeStub } from "./helpers.js";
-import { makePartition } from "./partition-harness.js";
+import { makePartition, type TestPartition } from "./partition-harness.js";
 import { fokosOf } from "../fokos-of.js";
+
+/** The identity that the partition stored. */
+async function storedIdentity(partition: TestPartition) {
+	return await runInDurableObject(partition.stub, (instance: FokosDBPartitionDO) => fokosOf(instance).identity());
+}
 
 describe("FokosDBPartitionDO - partitionId encoding", () => {
 	it("encodes root and child partition IDs with correct byte layout and text doNames", ({ expect }) => {
@@ -52,8 +57,8 @@ describe("FokosDBPartitionDO - partitionId encoding", () => {
 		const partition = makePartition({ hashSplitN: 2, hashSplitConditions: { maxSizeMb: 1 } });
 		// The first request bootstraps the root: it stores the identity its route context decodes to.
 		await partition.put({ hashKey: kb("hk"), sortKey: kb("sk"), data: "v", kind: "text" as const });
-		const rootState = await partition.status();
-		expect(rootState.identityStored).toEqual({
+		const rootIdentity = await storedIdentity(partition);
+		expect(rootIdentity).toEqual({
 			schema: 1,
 			ref: { partitionId: partition.ctx.partitionId, doName: partition.ctx.doName },
 			kind: "hash",
@@ -68,10 +73,9 @@ describe("FokosDBPartitionDO - partitionId encoding", () => {
 		// migration work that outlives the test worker breaks its teardown.
 		const children = await partition.splitHash();
 		// The root is a router now, and keeps its interval, root index, path, and depth.
-		expect((await partition.status()).identityStored).toEqual(rootState.identityStored);
+		expect(await storedIdentity(partition)).toEqual(rootIdentity);
 		for (let i = 0; i < children.length; i++) {
-			const childState = await children[i].status();
-			expect(childState.identityStored).toMatchObject({
+			expect(await storedIdentity(children[i])).toMatchObject({
 				kind: "hash",
 				hash: {
 					rootIndex: 0,
@@ -81,7 +85,7 @@ describe("FokosDBPartitionDO - partitionId encoding", () => {
 				},
 				ref: { doName: children[i].doName },
 			});
-			expect(childState.depth).toBe(1);
+			expect((await children[i].status()).depth).toBe(1);
 		}
 	});
 });

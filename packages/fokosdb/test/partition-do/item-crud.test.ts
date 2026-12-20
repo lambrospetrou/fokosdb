@@ -249,7 +249,7 @@ describe.concurrent("FokosDBPartitionDO - putItem / getItem", () => {
 			await scheduler.wait(600);
 			expect(await itemCount(stub)).toBe(1);
 
-			await rpc.status(ctx);
+			await rpc.apiGetItem(ctx, { hashKey: kb("other"), sortKey: kb("sk") });
 			await scheduler.wait(600);
 			expect(await itemCount(stub)).toBe(0);
 		});

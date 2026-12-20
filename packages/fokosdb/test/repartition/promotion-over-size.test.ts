@@ -16,13 +16,13 @@ describe("Repartition - a range root that a promotion leaves over its cap", () =
 			const sortKey = `sk${String(i).padStart(2, "0")}`;
 			await partition.put({ hashKey: kb("alice"), sortKey: kb(sortKey), data: "x".repeat(16 * 1024), kind: "text" });
 		}
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+		await partition.promote("alice");
 		const root = await partition.awaitPromoted("alice");
-		expect((await root.status()).splitStatus).toBeUndefined();
+		expect((await root.status()).split).toBeNull();
 
 		const write = () => partition.put({ hashKey: kb("alice"), sortKey: kb("new"), data: "v", kind: "text" });
 		await expect(write()).rejects.toThrow(fokosErrorWith("partition_over_size"));
-		await vi.waitFor(async () => expect((await root.status()).splitStatus).toBeDefined(), { timeout: 5_000, interval: 10 });
+		await vi.waitFor(async () => expect((await root.status()).split).not.toBeNull(), { timeout: 5_000, interval: 10 });
 		await root.awaitSplitCompleted();
 
 		await write();

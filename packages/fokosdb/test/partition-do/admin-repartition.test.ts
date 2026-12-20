@@ -1,5 +1,3 @@
-import { listDurableObjectIds } from "cloudflare:test";
-import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { FokosAdminTarget, RepartitionKind } from "../../src/protocol/sharding/control.js";
 import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
@@ -11,7 +9,7 @@ import { refOf } from "../../src/sharding/route-context.js";
 import { fokosErrorWith } from "../errors-matchers.js";
 import { inspect } from "../inspect.js";
 import { testCoordinatorContext, testCoordinatorStubByName } from "../stub-helpers.js";
-import { kb } from "./helpers.js";
+import { kb, started } from "./helpers.js";
 import { CONTROLLED_NS, makePartition, TestPartition } from "./partition-harness.js";
 
 type Entry = { stub: { fokosRpc: (...args: never) => unknown }; ctx: FokosDBRouteContext };
@@ -30,12 +28,6 @@ async function repartition(entry: Entry, kind: RepartitionKind, at: FokosAdminTa
 
 async function status(entry: Entry, at: FokosAdminTarget) {
 	return await callFokosRpc(entry.stub, "repartitionStatus", { protocol: FOKOS_PROTOCOL_LEVEL, target: refOf(entry.ctx), at });
-}
-
-/** True when a request started the Durable Object of `ctx` in the default partition namespace. */
-async function started(ctx: FokosDBRouteContext): Promise<boolean> {
-	const id = env.PARTITION_DO.idFromName(ctx.doName);
-	return (await listDurableObjectIds(env.PARTITION_DO)).some((each) => each.equals(id));
 }
 
 const partitionAt = (ctx: FokosDBRouteContext | FokosPartitionRef): FokosAdminTarget => ({ kind: "partition", ref: refOf(ctx) });
@@ -84,8 +76,8 @@ describe("the requestRepartition and repartitionStatus actions", () => {
 			reason: "partition_not_found",
 		});
 		await expect(status(child, partitionAt(sibling.ctx))).rejects.toThrow(fokosErrorWith("partition_misrouted"));
-		expect(await started(child.ctx)).toBe(true);
-		expect(await started(deeper)).toBe(false);
+		expect(await started(child.ctx.doName)).toBe(true);
+		expect(await started(deeper.doName)).toBe(false);
 		// A target with no identity answers for itself.
 		expect(await status(TestPartition.at(deeper), partitionAt(deeper))).toBeNull();
 
@@ -190,9 +182,9 @@ describe("the requestRepartition and repartitionStatus actions", () => {
 		expect(await status(p, partitionAt(range(null, middle.ctx)))).toBeNull();
 		expect(await status(p, partitionAt(range(middle.ctx, null)))).toBeNull();
 		expect(await status(rangeRoot, partitionAt(range(middle.ctx, null)))).toBeNull();
-		expect(await started(middle.ctx)).toBe(true);
-		expect(await started(range(null, middle.ctx))).toBe(false);
-		expect(await started(range(middle.ctx, null))).toBe(false);
+		expect(await started(middle.ctx.doName)).toBe(true);
+		expect(await started(range(null, middle.ctx).doName)).toBe(false);
+		expect(await started(range(middle.ctx, null).doName)).toBe(false);
 	});
 
 	it("refuses a promotion while a split row exists, and answers the status of a child before its import ends", async () => {

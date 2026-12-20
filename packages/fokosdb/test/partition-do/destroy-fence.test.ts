@@ -96,7 +96,7 @@ describe.concurrent("FokosDBPartitionDO — the status action", () => {
 
 	it("reports the range root a promotion created, so destroy reaches a tree no context names", async ({ expect }) => {
 		const partition = makePartition({ hashSplitN: 2 });
-		await partition.rpc.debugForcePromoteKey(partition.ctx, { hashKey: kb("alice") });
+		await partition.promote("alice");
 		const rangeRoot = await partition.awaitPromoted("alice");
 
 		expect((await callFokosRpc(partition.stub, "status", { protocol: FOKOS_PROTOCOL_LEVEL })).split).toEqual([]);
@@ -175,7 +175,7 @@ describe("FokosDBPartitionDO — the prepareDestroy action", () => {
 			entries: [],
 			nextCursor: null,
 		});
-		expect(await partition.promotedKeyStatus("hk")).toBeUndefined();
+		expect(await partition.promotionState("hk")).toBeNull();
 	});
 
 	it("is idempotent, and a repeated call leaves no alarm behind", async ({ expect }) => {

@@ -1,11 +1,10 @@
-import { listDurableObjectIds } from "cloudflare:test";
-import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { FokosDB, type FokosDBOptions } from "../src/client/db.js";
 import { KeyCodec } from "../src/sharding/key-codec.js";
 import { encodeRangeComponent, PartitionIdHelper, resolveDescendantHashPartitionContext } from "../src/sharding/partition-id.js";
 import { fokosErrorWith } from "./errors-matchers.js";
 import { testNamespaces } from "./namespaces.js";
+import { started } from "./partition-do/helpers.js";
 import { makePartition, TestPartition } from "./partition-do/partition-harness.js";
 
 /** The options of a client of the table `tableName`, with the same policy as `makePartition`. */
@@ -22,12 +21,6 @@ function options(tableName: string): FokosDBOptions {
 function table(): { db: FokosDB; root: TestPartition } {
 	const tableName = `admin.${crypto.randomUUID()}`;
 	return { db: new FokosDB(options(tableName)), root: makePartition({ tableName }) };
-}
-
-/** True when a request started the Durable Object `doName` of the partition namespace. */
-async function started(doName: string): Promise<boolean> {
-	const id = env.PARTITION_DO.idFromName(doName);
-	return (await listDurableObjectIds(env.PARTITION_DO)).some((each) => each.equals(id));
 }
 
 describe("FokosDB.admin", () => {

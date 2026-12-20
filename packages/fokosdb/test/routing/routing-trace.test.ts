@@ -148,7 +148,7 @@ describe("the route of each operation through a partition tree", () => {
 		for (const sk of ["a1", "a2", "z1", "z2"]) {
 			await aliceLeaf.put({ hashKey: kb("alice"), sortKey: kb(sk), data: sk, kind: "text" });
 		}
-		await aliceLeaf.rpc.debugForcePromoteKey(aliceLeaf.ctx, { hashKey: kb("alice") });
+		await aliceLeaf.promote("alice");
 		const rangeRoot = await aliceLeaf.awaitPromoted("alice");
 		const [r0, r1] = await rangeRoot.splitRange("m");
 		nodes.push(rangeRoot, r0, r1);

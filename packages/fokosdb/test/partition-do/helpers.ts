@@ -1,9 +1,10 @@
 /**
  * Small primitives shared by the FokosDBPartitionDO suites: isolated partition setup, key encoding,
- * split-status narrowing, and log capture. Split, migration, and promotion drivers live in
+ * the admin actions, and log capture. Split, migration, and promotion drivers live in
  * `partition-harness.ts`.
  */
-import { runInDurableObject } from "cloudflare:test";
+import { listDurableObjectIds, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { vi } from "vitest";
 import invariant from "../../src/shared/invariant.js";
 import { testCoordinatorContext, testPartitionStub } from "../stub-helpers.js";
@@ -28,7 +29,13 @@ import {
 import type { FokosDBMaterializationDO } from "../../src/server/materialization/do-materialization.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
-import type { FokosDBPartitionDO, PartitionOps, SplitStatusView } from "../../src/server/do-partition.js";
+import type { FokosDBPartitionDO, PartitionOps } from "../../src/server/do-partition.js";
+import type { FokosAdminTarget } from "../../src/protocol/sharding/control.js";
+import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
+import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
+import { callFokosRpc } from "../../src/sharding/client.js";
+import { isHashPartition, PartitionIdHelper } from "../../src/sharding/partition-id.js";
+import { refOf } from "../../src/sharding/route-context.js";
 import type { ItemRpcPartitions, LeafMetrics } from "../../src/protocol/fokosdb/items.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import type { TransactionItem } from "../../src/protocol/fokosdb/transactions.js";
@@ -115,7 +122,41 @@ export async function lockKeys(stub: DurableObjectStub<FokosDBPartitionDO>, tran
 		.sort();
 }
 
-export type SplitStartedOrCompleted = Extract<SplitStatusView, { status: "split_started" | "split_completed" }>;
+// ─── the admin actions ────────────────────────────────────────────────────────
+
+/** True when a request started the Durable Object `doName` of the default partition namespace. */
+export async function started(doName: string): Promise<boolean> {
+	const id = env.PARTITION_DO.idFromName(doName);
+	return (await listDurableObjectIds(env.PARTITION_DO)).some((each) => each.equals(id));
+}
+
+/** A partition stub, or a partition instance in `runInDurableObject`. */
+type FokosRpcTarget = Parameters<typeof callFokosRpc>[0];
+
+/** The fields of an admin request to the partition of `ctx`. A root also sends `ctx`, so a root with no identity stores it. */
+function adminRequestTo(ctx: FokosDBRouteContext) {
+	const root = isHashPartition(ctx) && PartitionIdHelper.depth(ctx.partitionId) === 0;
+	return { protocol: FOKOS_PROTOCOL_LEVEL, target: refOf(ctx), ...(root ? { rootContext: ctx } : {}) };
+}
+
+/**
+ * The `repartitionStatus` answer of the partition that `at` names, sent to the partition of `ctx`. The
+ * default `at` is that partition. Null when a partition that is not a root has no identity.
+ */
+export async function repartitionStatus(stub: FokosRpcTarget, ctx: FokosDBRouteContext, at?: FokosAdminTarget) {
+	return await callFokosRpc(stub, "repartitionStatus", { ...adminRequestTo(ctx), at: at ?? { kind: "partition", ref: refOf(ctx) } });
+}
+
+/** Sends an admin `requestRepartition` for the promotion of `hashKey` to the partition of `ctx`. */
+export async function requestPromotion(stub: FokosRpcTarget, ctx: FokosDBRouteContext, hashKey: KeyBytes) {
+	return await callFokosRpc(stub, "requestRepartition", {
+		...adminRequestTo(ctx),
+		repartition: "key_promotion",
+		at: { kind: "hash_leaf", hashKey },
+		origin: "admin",
+	});
+}
+
 /**
  * The options of a test table. The fields of `table` are flat, next to the other options. `ns`, `nsTx`
  * and `nsMat` name the `env` bindings of the namespaces, when the options give no `namespaces`.
@@ -150,19 +191,6 @@ export function makeStub(opts?: PartitionOptions) {
 	);
 	const stub = testPartitionStub(ctx.doName, ns);
 	return { ctx, stub, rpc: openedRpc(stub) };
-}
-
-/**
- * Narrows an already-read split status to a started or completed split. Tests that reach for
- * `childPartitionContexts` need that narrowing; failing here reports the status the partition was
- * actually in, instead of surfacing an `undefined` several lines later.
- */
-export function expectSplitStatus(status: SplitStatusView | undefined, doName?: string): SplitStartedOrCompleted {
-	invariant(
-		status?.status === "split_started" || status?.status === "split_completed",
-		`${doName ?? "partition"}: expected a started or completed split, got ${status?.status ?? "none"}`,
-	);
-	return status;
 }
 
 /** A structured log entry as the partition DO writes it to console.error. */

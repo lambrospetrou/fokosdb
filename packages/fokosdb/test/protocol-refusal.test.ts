@@ -105,9 +105,6 @@ describe("the refusal of a request at a level outside the window", () => {
 			txReadSnapshot: (f) => stub.txReadSnapshot(at(f), req),
 			txExecuteSingleShot: (f) => stub.txExecuteSingleShot(at(f), req),
 			adminForceResolveTransaction: (f) => stub.adminForceResolveTransaction(at(f), req),
-			debugForcePromoteKey: (f) => stub.debugForcePromoteKey(at(f), req),
-			status: (f) => stub.status(at(f)),
-			promotedKeyStatus: (f) => stub.promotedKeyStatus(at(f), req),
 			...controlCalls(stub as never),
 		});
 		expect(await rpc.apiGetItem(ctx, { hashKey: kb("k"), sortKey: kb("s") })).toMatchObject({ found: true, item: { data: "v1" } });

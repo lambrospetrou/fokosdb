@@ -1791,7 +1791,7 @@ describe("FokosDB.callPartition", () => {
 		}
 
 		const leaf = await root.childOwning("alice");
-		await leaf.rpc.debugForcePromoteKey(leaf.ctx, { hashKey: KeyCodec.encode("alice") });
+		await leaf.promote("alice");
 		const rangeRoot = await leaf.awaitPromoted("alice");
 		const { value, meta } = await db.callPartition({
 			operation: "script",

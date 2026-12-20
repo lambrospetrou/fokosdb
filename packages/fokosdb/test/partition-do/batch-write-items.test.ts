@@ -156,7 +156,7 @@ describe.concurrent("FokosDBPartitionDO — apiBatchWriteItems", () => {
 		expect(value.appliedDeletes).toEqual([{ opIndex: 1, deleted: true, partitionIndex: 0 }]);
 		expect(value.appliedPuts).toEqual([]);
 		// A leaf with one hash key promotes that key.
-		expect(await low.promotedKeyStatus("big")).toBeDefined();
+		expect(await low.promotionState("big")).not.toBeNull();
 	});
 
 	it("applies a delete with a condition in an over-size partition", async () => {

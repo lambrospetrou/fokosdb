@@ -10,7 +10,6 @@ import type { GetItemRpcRequest, PutItemRpcRequest } from "../../src/protocol/fo
 import { DEFAULT_PARTITION_CONFIG } from "../../src/server/host-config.js";
 import invariant from "../../src/shared/invariant.js";
 import { FokosError, UNAVAILABLE_CODES } from "../../src/shared/errors.js";
-import type { PromotedKeyStatus } from "../../src/shared/partition/partition-store.js";
 import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import {
@@ -27,25 +26,27 @@ import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import type { RoutingHash } from "../../src/protocol/sharding/keys.js";
 import { PartialRangeTopology } from "../../src/sharding/partial-range-topology.js";
 import { FOKOS_KV_KEYS, FokosShardingStore } from "../../src/sharding/sharding-store.js";
-import type { SplitStatusView } from "../../src/server/do-partition.js";
+import type { FokosRepartitionStatus, RepartitionState } from "../../src/protocol/sharding/control.js";
 import { MAX_ITEM_BYTES, validateItemKeys } from "../../src/shared/transaction-limits.js";
-import {
-	type OpenedPartitionRpc,
-	type PartitionOptions,
-	type SplitStartedOrCompleted,
-	expectSplitStatus,
-	kb,
-	makeStub,
-	openedRpc,
-} from "./helpers.js";
+import { type OpenedPartitionRpc, type PartitionOptions, kb, makeStub, openedRpc, repartitionStatus, requestPromotion } from "./helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { fokosOf } from "../fokos-of.js";
 import { itemCount } from "../inspect.js";
 
 type PartitionWriter = {
-	apiPutItem(ctx: FokosDBRouteContext, req: PutItemRpcRequest): Promise<{ meta: { partitions: [{ databaseSize: number }] } }>;
-	status(ctx: FokosDBRouteContext): Promise<{ splitStatus?: SplitStatusView }>;
+	put(req: PutItemRpcRequest): Promise<{ meta: { partitions: [{ databaseSize: number }] } }>;
+	status(): Promise<FokosRepartitionStatus>;
 };
+
+/** The states of a repartition after its cutover. */
+export const CUT_OVER: readonly RepartitionState[] = ["cutover", "completed", "cleaned"];
+/** The states of a repartition after each target acknowledged. */
+export const FINISHED: readonly RepartitionState[] = ["completed", "cleaned"];
+
+/** True when the partition imports no data, or its import has all the data. */
+export function imported(status: FokosRepartitionStatus): boolean {
+	return status.import === null || status.import.state === "imported";
+}
 
 // Each hash filler is below the promotion threshold (a quarter of the cap), and the write that
 // crosses the cap leaves the stored size below the 1.1 write-reject band, so a test can still land
@@ -125,14 +126,11 @@ export class TestPartition {
 		return await this.rpc.apiGetItem(this.ctx, req);
 	}
 
-	async status() {
-		return await this.rpc.status(this.ctx);
-	}
-
-	/** This partition's split status, narrowed to a started or completed split. */
-	async splitStatus(): Promise<SplitStartedOrCompleted> {
-		const state = await this.status();
-		return expectSplitStatus(state.splitStatus, this.doName);
+	/** The repartition state of this partition. A root with no identity takes `ctx` as its identity. */
+	async status(): Promise<FokosRepartitionStatus> {
+		const status = await repartitionStatus(this.stub, this.ctx);
+		invariant(status, `${this.doName}: the partition has no identity`);
+		return status;
 	}
 
 	/** The id of the split repartition of this partition, which a read-through caller must name. */
@@ -146,9 +144,21 @@ export class TestPartition {
 		});
 	}
 
-	/** The promotion status this partition holds for `hashKey`, or undefined if it holds no entry. */
-	async promotedKeyStatus(hashKey: string): Promise<PromotedKeyStatus | undefined> {
-		return (await this.rpc.promotedKeyStatus(this.ctx, { hashKey: kb(hashKey) })) ?? undefined;
+	/** Queues the promotion of `hashKey` on its hash leaf, as an admin request to this partition. A promotion that exists is not an error. */
+	async promote(hashKey: string) {
+		const result = await requestPromotion(this.stub, this.ctx, kb(hashKey));
+		invariant(
+			result.queued || result.reason === "already_promoted",
+			() => `${this.doName}: promotion of "${hashKey}" refused: ${JSON.stringify(result)}`,
+		);
+		return result;
+	}
+
+	/** The state of the promotion of `hashKey` on its hash leaf, or null when the key has no promotion. */
+	async promotionState(hashKey: string): Promise<RepartitionState | null> {
+		const status = await repartitionStatus(this.stub, this.ctx, { kind: "hash_leaf", hashKey: kb(hashKey) });
+		invariant(status?.promotion !== undefined, `${this.doName}: no hash leaf status for "${hashKey}"`);
+		return status.promotion?.state ?? null;
 	}
 
 	/** Returns deterministic hash children, including before the split starts. */
@@ -157,9 +167,11 @@ export class TestPartition {
 		return resolveHashChildPartitionContexts(this.ctx).map((ctx) => TestPartition.at(ctx));
 	}
 
-	/** The children this partition reports after splitting, hash or range. */
+	/** The children of the split of this partition, hash or range. The split must be past its cutover. */
 	async children(): Promise<TestPartition[]> {
-		return (await this.splitStatus()).childPartitionContexts.map((ctx) => TestPartition.at(ctx, undefined, this.rangeHashKey));
+		const { split } = await this.status();
+		invariant(split && CUT_OVER.includes(split.state), `${this.doName}: no split past its cutover, got ${split?.state ?? "none"}`);
+		return split.children.map((child) => TestPartition.at({ ...this.ctx, ...child.ref }, undefined, this.rangeHashKey));
 	}
 
 	/** The hash child that owns `hashKey`, one level down. */
@@ -176,7 +188,7 @@ export class TestPartition {
 	/** Walks down the hash tree to the leaf that owns `hashKey` — this partition when it has not split. */
 	async leafOwning(hashKey: string): Promise<TestPartition> {
 		const findLeaf = async (node: TestPartition): Promise<TestPartition> => {
-			while ((await node.status()).splitStatus !== undefined) {
+			while ((await node.status()).split !== null) {
 				node = await node.childOwning(hashKey);
 			}
 			return node;
@@ -227,8 +239,7 @@ export class TestPartition {
 
 	/** This partition and each node below it that the split created. */
 	private async splitTree(): Promise<TestPartition[]> {
-		const state = await this.status();
-		if (!state.splitStatus || state.splitStatus.status === "split_queued") {
+		if ((await this.status()).role === "owner") {
 			return [this];
 		}
 		const nodes: TestPartition[] = [this];
@@ -239,9 +250,9 @@ export class TestPartition {
 	}
 
 	/** Writes distributed filler items until this partition starts a hash split. */
-	async triggerHashSplit(writer: PartitionWriter = this.rpc): Promise<PutItemRpcRequest[]> {
+	async triggerHashSplit(writer: PartitionWriter = this): Promise<PutItemRpcRequest[]> {
 		invariant(isHashPartition(this.ctx), `${this.doName}: not a hash partition`);
-		invariant(!(await writer.status(this.ctx)).splitStatus, `${this.doName}: already splitting`);
+		invariant(!(await writer.status()).split, `${this.doName}: already splitting`);
 		const data = fillerChunk(this.maxSizeMb("hash"));
 		const capBytes = this.maxSizeMb("hash") * 1024 * 1024;
 		const keys = this.fillerHashKeys();
@@ -249,7 +260,7 @@ export class TestPartition {
 		for (let i = 0; i < MAX_FILLER_WRITES; i++) {
 			const item: PutItemRpcRequest = { hashKey: kb(keys.next().value!), sortKey: kb("sk"), data, kind: "text" };
 			try {
-				const res = await writer.apiPutItem(this.ctx, item);
+				const res = await writer.put(item);
 				items.push(item);
 				// The split queues inside the write that carries the stored size past the cap, so only
 				// that write needs the status read below.
@@ -265,19 +276,19 @@ export class TestPartition {
 				if (!FokosError.isCode(e, UNAVAILABLE_CODES.partition_over_size)) {
 					throw e;
 				}
-				if (!(await writer.status(this.ctx)).splitStatus) {
+				if (!(await writer.status()).split) {
 					throw e;
 				}
 			}
 			// Stop on the exact write that queues the split: the stored size at that moment decides
 			// which further writes a test can still land under the overage band.
-			const state = await writer.status(this.ctx);
-			if (state.splitStatus) {
-				invariant(state.splitStatus.splitType === "hash", `${this.doName}: expected a hash split`);
+			const { split } = await writer.status();
+			if (split) {
+				invariant(split.kind === "hash_split", `${this.doName}: expected a hash split`);
 				return items;
 			}
 		}
-		throw new Error(`${this.doName}: no hash split after ${MAX_FILLER_WRITES} writes; ${JSON.stringify(await writer.status(this.ctx))}`);
+		throw new Error(`${this.doName}: no hash split after ${MAX_FILLER_WRITES} writes; ${JSON.stringify(await writer.status())}`);
 	}
 
 	/**
@@ -322,7 +333,7 @@ export class TestPartition {
 	/** Writes items until this range partition starts a split. */
 	async triggerRangeSplit(sortKey: (i: number) => string): Promise<string[]> {
 		invariant(isRangePartition(this.ctx), `${this.doName}: not a range partition`);
-		invariant(!(await this.status()).splitStatus, `${this.doName}: already splitting`);
+		invariant(!(await this.status()).split, `${this.doName}: already splitting`);
 		invariant(this.rangeHashKey !== null, `${this.doName}: the range hash key is not known`);
 		const hashKey = kb(this.rangeHashKey);
 		const { startBoundary, endBoundary } = rangeOf(this.ctx);
@@ -341,7 +352,7 @@ export class TestPartition {
 			sks.push(sk);
 			// Stop on the exact write that queues the split: the byte-quantile boundaries depend on
 			// the stored rows, so extra writes would move them.
-			if ((await this.status()).splitStatus) {
+			if ((await this.status()).split) {
 				return sks;
 			}
 		}
@@ -359,7 +370,7 @@ export class TestPartition {
 	async awaitSplitCompleted(): Promise<void> {
 		await driveUntil(
 			() => this.splitTree(),
-			async () => (await this.status()).splitStatus?.status === "split_completed" && (await isSplitTreeComplete(this)),
+			async () => (await this.status()).split !== null && (await isSplitTreeComplete(this)),
 			`${this.doName} split completion`,
 		);
 	}
@@ -379,31 +390,31 @@ export class TestPartition {
 		throw new Error(`${this.doName}: database never passed ${target} bytes`);
 	}
 
-	/** Waits for a promotion status and drives the partitions that own the next step. */
-	async awaitPromotedKeyStatus(hashKey: string, statuses: readonly PromotedKeyStatus[], opts?: { drive?: TestPartition[] }): Promise<void> {
+	/** Waits for the promotion of `hashKey` to reach one of `states`, and drives the partitions that own the next step. */
+	async awaitPromotion(hashKey: string, states: readonly RepartitionState[], opts?: { drive?: TestPartition[] }): Promise<void> {
 		await drainUntil(
 			opts?.drive ?? [this],
 			async () => {
-				const status = await this.promotedKeyStatus(hashKey);
-				return status !== undefined && statuses.includes(status);
+				const state = await this.promotionState(hashKey);
+				return state !== null && states.includes(state);
 			},
-			`"${hashKey}" to reach ${statuses.join(" or ")}`,
+			`"${hashKey}" to reach ${states.join(" or ")}`,
 		);
 	}
 
 	/** Waits for promotion and returns the serving range root. */
 	async awaitPromoted(hashKey: string): Promise<TestPartition> {
 		const root = this.rangeRoot(hashKey);
-		await this.awaitPromotedKeyStatus(hashKey, ["promoting", "promoted"]);
-		await this.awaitPromotedKeyStatus(hashKey, ["promoted"], { drive: [root] });
+		await this.awaitPromotion(hashKey, CUT_OVER);
+		await this.awaitPromotion(hashKey, FINISHED, { drive: [root] });
 		await root.awaitMigrationCompleted();
 		return root;
 	}
 
 	async triggerPromotion(hashKey: string, sortKeyAt?: (i: number) => string): Promise<PutItemRpcRequest[]> {
 		invariant(isHashPartition(this.ctx), `${this.doName}: not a hash partition`);
-		invariant(!(await this.status()).splitStatus, `${this.doName}: already splitting`);
-		invariant(!(await this.promotedKeyStatus(hashKey)), `${this.doName}: key already queued for promotion`);
+		invariant(!(await this.status()).split, `${this.doName}: already splitting`);
+		invariant(!(await this.promotionState(hashKey)), `${this.doName}: key already queued for promotion`);
 		const prefix = `_promotion_${crypto.randomUUID()}`;
 		const data = "x".repeat(Math.min(RANGE_ITEM_DATA.length, fillerChunk(this.maxSizeMb("hash")).length));
 		const items: PutItemRpcRequest[] = [];
@@ -414,7 +425,7 @@ export class TestPartition {
 			const item: PutItemRpcRequest = { hashKey: kb(hashKey), sortKey: kb(sortKey), data, kind: "text" };
 			await this.put(item);
 			items.push(item);
-			if (await this.promotedKeyStatus(hashKey)) {
+			if (await this.promotionState(hashKey)) {
 				return items;
 			}
 		}
@@ -422,7 +433,7 @@ export class TestPartition {
 	}
 
 	async awaitMigrationCompleted(): Promise<void> {
-		await drainUntil([this], async () => (await this.status()).migrationStatus === "migration_completed", `${this.doName} migration`);
+		await drainUntil([this], async () => imported(await this.status()), `${this.doName} migration`);
 	}
 
 	/** Waits until no split or migration is in flight anywhere in the tree rooted here. */
@@ -435,14 +446,7 @@ export class TestPartition {
 	}
 
 	async awaitSplitStarted(): Promise<void> {
-		await drainUntil(
-			[this],
-			async () => {
-				const status = (await this.status()).splitStatus?.status;
-				return status === "split_started" || status === "split_completed";
-			},
-			`${this.doName} split start`,
-		);
+		await drainUntil([this], async () => (await this.status()).role === "router", `${this.doName} split start`);
 	}
 
 	private maxSizeMb(kind: "hash" | "range"): number {
@@ -569,13 +573,13 @@ export function findKey(prefix: string, accept: (hashKey: string) => boolean): s
 /** True when each node of the split tree completed its split and its migration. */
 async function isSplitTreeComplete(node: TestPartition): Promise<boolean> {
 	const state = await node.status();
-	if (state.parentPartitionContext && state.migrationStatus !== "migration_completed") {
+	if (!imported(state)) {
 		return false;
 	}
-	if (!state.splitStatus) {
+	if (!state.split) {
 		return true;
 	}
-	if (state.splitStatus.status !== "split_completed") {
+	if (!FINISHED.includes(state.split.state)) {
 		return false;
 	}
 	for (const child of await node.children()) {
@@ -589,13 +593,11 @@ async function isSplitTreeComplete(node: TestPartition): Promise<boolean> {
 /** Asserts that a split tree is complete and returns its number of split nodes. */
 export async function assertSplitTreeComplete(node: TestPartition): Promise<number> {
 	const state = await node.status();
-	if (state.parentPartitionContext) {
-		expect(state.migrationStatus, `${node.doName}: migration incomplete`).toBe("migration_completed");
-	}
-	if (!state.splitStatus) {
+	expect(imported(state), `${node.doName}: migration incomplete`).toBe(true);
+	if (!state.split) {
 		return 0;
 	}
-	expect(state.splitStatus.status, `DO ${node.doName} should be split_completed`).toBe("split_completed");
+	expect(FINISHED, `DO ${node.doName} should have a completed split`).toContain(state.split.state);
 	let count = 1;
 	for (const child of await node.children()) {
 		count += await assertSplitTreeComplete(child);
@@ -615,7 +617,7 @@ export async function assertSplitTreeComplete(node: TestPartition): Promise<numb
  */
 async function migrationProbe(child: TestPartition): Promise<string> {
 	const probe = async () => {
-		const migration = (await child.status()).migrationStatus ?? "none";
+		const migration = (await child.status()).import?.state ?? "none";
 		const inner = await runInDurableObject(child.stub, async (instance: FokosDBPartitionDO, state: DurableObjectState) => {
 			const alarmAt = await state.storage.getAlarm();
 			return { import: fokosOf(instance).lifecycle().import, alarmInMs: alarmAt === null ? null : alarmAt - Date.now() };
@@ -660,7 +662,7 @@ export async function withMigrationHeld<T>(
 		});
 	} finally {
 		await source.testReleasePulls();
-		if ((await parent.status()).splitStatus) {
+		if ((await parent.status()).split) {
 			await parent.awaitSplitCompleted();
 		}
 	}
@@ -682,7 +684,7 @@ export async function makeRangeRoot(
 		rangeSplitConditions: { maxSizeMb: RANGE_SPLIT_MAX_SIZE_MB },
 		...overrides,
 	});
-	await hashPartition.rpc.debugForcePromoteKey(hashPartition.ctx, { hashKey: kb("alice") });
+	await hashPartition.promote("alice");
 	return { root: await hashPartition.awaitPromoted("alice"), sks: [], hashPartition };
 }
 

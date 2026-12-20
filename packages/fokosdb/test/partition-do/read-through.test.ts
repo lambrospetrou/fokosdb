@@ -23,6 +23,7 @@ import { kb, opened } from "./helpers.js";
 import {
 	CONTROLLED_NS,
 	drainUntil,
+	FINISHED,
 	makePartition,
 	makeTriggeredRangeRoot,
 	withMigrationHeld,
@@ -188,7 +189,7 @@ describe("FokosDBPartitionDO — the executeLocal action", () => {
 			// The overrides phase runs before any item page, so the child already holds the forward
 			// pointer here. That is the point of the case: the child must follow the pointer, and not
 			// read the rows of the source, which the promotion has reclaimed.
-			expect(await child.promotedKeyStatus("alice"), "the child inherits the override first").toBe("promoted");
+			expect(FINISHED, "the child inherits the override first").toContain(await child.promotionState("alice"));
 
 			const point = await child.get({ hashKey: kb("alice"), sortKey: kb("sk1") });
 			expect(point.found, "a promoted key must stay readable through an importing hash child").toBe(true);
