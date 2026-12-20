@@ -1,6 +1,6 @@
 # RFC — Admin repartition trigger and repartition status
 
-**State:** Draft
+**State:** Implemented
 **Date:** 2026-12-06
 **Author:** Lambros
 
