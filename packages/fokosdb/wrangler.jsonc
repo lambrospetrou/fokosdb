@@ -49,6 +49,10 @@
 			"new_sqlite_classes": ["KeyAlignedGsiMaterializationDO"],
 			"tag": "v6",
 		},
+		{
+			"new_sqlite_classes": ["ShortRefreshPartitionDO", "ShortRefreshGsiMaterializationDO"],
+			"tag": "v7",
+		},
 	],
 	"durable_objects": {
 		"bindings": [
@@ -119,6 +123,14 @@
 			{
 				"class_name": "KeyAlignedGsiMaterializationDO",
 				"name": "KEY_ALIGNED_GSI_MATERIALIZATION_DO",
+			},
+			{
+				"class_name": "ShortRefreshPartitionDO",
+				"name": "SHORT_REFRESH_PARTITION_DO",
+			},
+			{
+				"class_name": "ShortRefreshGsiMaterializationDO",
+				"name": "SHORT_REFRESH_GSI_MATERIALIZATION_DO",
 			},
 		],
 	},

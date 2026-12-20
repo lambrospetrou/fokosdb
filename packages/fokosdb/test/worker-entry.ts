@@ -7,6 +7,10 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { FokosDBPartitionDO } from "../src/server/do-partition.js";
+import { FokosDBAutoAdminDO as LibraryAutoAdminDO } from "../src/server/do-auto-admin.js";
+import { TEST_BUILD_DELAY_MS, TEST_TOPOLOGY_REFRESH_MS } from "./sharding/topology-admin.js";
+import { GsiMaterializationDO } from "./materialization-do/gsi-target-host.js";
+import type { MaterializationDOConfigOverrides } from "../src/server/host-config.js";
 import { FOKOS_ERROR_CATEGORIES, FokosError, FokosInternalError, type FokosCodeDef } from "../src/shared/errors.js";
 import { FOKOS_LIBRARY_CODE_TABLES, type FokosErrorCode } from "../src/shared/errors-operations.js";
 import { SHARDING_INTERNAL_CODES } from "../src/sharding/errors.js";
@@ -24,7 +28,12 @@ export { FokosDBMaterializationDO } from "../src/server/materialization/do-mater
 export { PushMaterializationDO, PushSinkDO } from "./materialization-do/push-target-host.js";
 // Materialization classes with GSI targets.
 export { GsiMaterializationDO, KeyAlignedGsiMaterializationDO } from "./materialization-do/gsi-target-host.js";
-export { FokosDBAutoAdminDO } from "../src/server/do-auto-admin.js";
+// The admin of the FokosDB tests. It builds soon after a report, so a test waits little for a new topology.
+export class FokosDBAutoAdminDO extends LibraryAutoAdminDO {
+	protected override keeperOptions() {
+		return { buildDelayMs: TEST_BUILD_DELAY_MS };
+	}
+}
 export { FokosDBTopologyCache } from "../src/server/topology-entrypoint.js";
 
 // db.test.ts runs its whole suite over CUSTOM_PARTITION_DO as well, so that a
@@ -40,6 +49,19 @@ export class CustomPartitionDO extends FokosDBPartitionDO {
 export class BaseSeedPartitionDO extends FokosDBPartitionDO {
 	protected override fokosConfig(): PartitionDOConfigOverrides {
 		return { routingHashBaseSeed: TEST_ROUTING_HASH_BASE_SEED };
+	}
+}
+
+// A partition and a GSI materialization with a short topology refresh time, for a test that waits until
+// the topology cache of a partition or a materialization knows a split.
+export class ShortRefreshPartitionDO extends FokosDBPartitionDO {
+	protected override fokosConfig(): PartitionDOConfigOverrides {
+		return { topologyRefreshMs: TEST_TOPOLOGY_REFRESH_MS };
+	}
+}
+export class ShortRefreshGsiMaterializationDO extends GsiMaterializationDO {
+	protected override fokosConfig(): MaterializationDOConfigOverrides {
+		return { topologyRefreshMs: TEST_TOPOLOGY_REFRESH_MS };
 	}
 }
 

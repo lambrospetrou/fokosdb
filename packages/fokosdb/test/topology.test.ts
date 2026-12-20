@@ -23,6 +23,8 @@ import { isPromotedRoutingHash, parseHashBody, parseRangeBody } from "../src/sha
 import { TOPOLOGY_BLOOM_MIN_CAPACITY } from "../src/sharding/topology-encode.js";
 import type { FokosTopologyRead } from "../src/protocol/sharding/topology.js";
 import { TARGET_WAIT } from "./partition-do/helpers.js";
+import { coordinatorRouter } from "./transactions/tx-helpers.js";
+import { TEST_TOPOLOGY_REFRESH_MS } from "./sharding/topology-admin.js";
 import { makeRangeRoot } from "./partition-do/partition-harness.js";
 import { untilAvailable } from "./property-based/harness.js";
 import { testRoutingHashSeedResolver } from "./routing-hash.js";
@@ -110,7 +112,18 @@ describe("FokosDB — encoded topology", () => {
 		await vi.waitFor(async () => expect(await servedBitCount(shardGroup)).toBeGreaterThanOrEqual(1 + 2), WAIT);
 
 		// The client reads no topology and has no fast path, so the coordinator resolves the participants.
-		const writer = new FokosDB(options(tableName, { useTopologyCache: false, singlePartitionFastPath: false }));
+		const writer = new FokosDB(
+			options(tableName, {
+				namespaces: testNamespaces("PARTITION_DO", "CONTROLLED_TRANSACTION_COORDINATOR_DO", undefined, true),
+				useTopologyCache: false,
+				singlePartitionFastPath: false,
+			}),
+		);
+		// The topology cache is shared by the isolate, and it can hold the topology from before the split.
+		// With a short refresh time, the coordinator soon reads the topology again.
+		for (const { doName } of coordinatorRouter(writer).allRoots()) {
+			await env.CONTROLLED_TRANSACTION_COORDINATOR_DO.getByName(doName).testConfig({ topologyRefreshMs: TEST_TOPOLOGY_REFRESH_MS });
+		}
 		const write = (n: number) =>
 			writer.transactWriteItems({ items: keys.slice(0, 3).map((hashKey) => ({ hashKey, operation: "put" as const, data: `v${n}` })) });
 		// The first transaction starts the topology fetch of the coordinator. A later one goes to the leaves.
@@ -150,7 +163,7 @@ describe("FokosDB — encoded topology", () => {
 		const gsiShardGroup = `fokos.gsiv1.${tableName.length}.${tableName}.byStatus`;
 		const db = new FokosDB(
 			options(tableName, {
-				namespaces: testNamespaces("CONTROLLED_PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
+				namespaces: testNamespaces("CONTROLLED_PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "SHORT_REFRESH_GSI_MATERIALIZATION_DO", true),
 				captureChanges: true,
 			}),
 		);
@@ -166,7 +179,7 @@ describe("FokosDB — encoded topology", () => {
 		const router = new FokosRouter(gsi.topology, gsi.rangeConfig, gsi.policy, gsi.policyVersion, testRoutingHashSeedResolver);
 		const root = env.CONTROLLED_PARTITION_DO.getByName(router.rootContext(KeyCodec.encode("s0")).doName);
 
-		// The materialization reads the topology again after its refresh time. A later write enters at
+		// The materialization reads the topology again after its short refresh time. A later write enters at
 		// the GSI leaf, so the GSI root gets no call.
 		let n = 10;
 		await vi.waitFor(
@@ -205,10 +218,10 @@ describe("FokosDB — encoded topology", () => {
 
 	it("an export enters at the materialization leaf that the cache of the source partition knows", async () => {
 		const tableName = `topotest.${crypto.randomUUID().replaceAll("-", "")}`;
-		const matShardGroup = `fokos.m.${tableName}.${namespaceFingerprint(env.PARTITION_DO, undefined)}`;
+		const matShardGroup = `fokos.m.${tableName}.${namespaceFingerprint(env.SHORT_REFRESH_PARTITION_DO, undefined)}`;
 		const db = new FokosDB(
 			options(tableName, {
-				namespaces: testNamespaces("PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
+				namespaces: testNamespaces("SHORT_REFRESH_PARTITION_DO", "TRANSACTION_COORDINATOR_DO", "GSI_MATERIALIZATION_DO", true),
 				captureChanges: true,
 			}),
 		);
@@ -225,7 +238,7 @@ describe("FokosDB — encoded topology", () => {
 		const router = new FokosRouter(mat.topology, mat.rangeConfig, mat.policy, mat.policyVersion, testRoutingHashSeedResolver);
 		const root = env.GSI_MATERIALIZATION_DO.getByName(router.rootContext(KeyCodec.encode("item-0")).doName);
 
-		// The source partition reads the topology again after its refresh time. A later export enters at
+		// The source partition reads the topology again after its short refresh time. A later export enters at
 		// the materialization leaf, so the materialization root gets no call.
 		let n = 10;
 		await vi.waitFor(
