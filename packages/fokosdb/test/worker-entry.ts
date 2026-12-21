@@ -113,3 +113,6 @@ export class ErrorProbeDO extends DurableObject<Env> {
 		throw new Error("the probe did not throw");
 	}
 }
+
+// The Durable Objects of the write batching benchmark (test/write-batching-bench).
+export { BenchRawWriteDO, GroupCommitPartitionDO } from "./write-batching-bench/bench-dos.js";

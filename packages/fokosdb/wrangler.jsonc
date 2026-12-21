@@ -53,6 +53,10 @@
 			"new_sqlite_classes": ["ShortRefreshPartitionDO", "ShortRefreshGsiMaterializationDO"],
 			"tag": "v7",
 		},
+		{
+			"new_sqlite_classes": ["BenchRawWriteDO", "GroupCommitPartitionDO"],
+			"tag": "v8",
+		},
 	],
 	"durable_objects": {
 		"bindings": [
@@ -131,6 +135,14 @@
 			{
 				"class_name": "ShortRefreshGsiMaterializationDO",
 				"name": "SHORT_REFRESH_GSI_MATERIALIZATION_DO",
+			},
+			{
+				"class_name": "BenchRawWriteDO",
+				"name": "BENCH_RAW_WRITE_DO",
+			},
+			{
+				"class_name": "GroupCommitPartitionDO",
+				"name": "GROUP_COMMIT_PARTITION_DO",
 			},
 		],
 	},
