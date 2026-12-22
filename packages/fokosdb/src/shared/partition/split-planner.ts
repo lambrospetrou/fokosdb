@@ -307,10 +307,19 @@ export type SliceRead = (from: FokosCompositeKey | null, to: FokosCompositeKey |
 
 /**
  * One gap: the item below it (`lower`), the item above it (`upper`), and `estBelow`, the estimate
- * below it. The planner has no item numbers, so the two items identify the gap. A null item is not
- * read yet, and the planner reads it only when it needs the gap.
+ * below it. The planner has no item numbers, so the two items identify the gap.
  */
-type Gap = { lower: ItemSizeFacts | null; upper: ItemSizeFacts | null; estBelow: number };
+type Gap = { lower: ItemSizeFacts; upper: ItemSizeFacts; estBelow: number };
+
+/**
+ * One gap from the scan of a bucket. The scan does not read the item below the first gap or the item
+ * above the end gap, so that item is null. The planner reads it only when it needs the gap. `next` is
+ * the bound of the next bucket, or null when the bucket is the last one.
+ */
+type ScannedGap =
+	| Gap
+	| { lower: null; upper: ItemSizeFacts; estBelow: number }
+	| { lower: ItemSizeFacts; upper: null; estBelow: number; next: FokosCompositeKey | null };
 
 /** The boundaries of a range split, and the start of the family that each cutting boundary cuts, in key order. */
 type RangePlan = { boundaries: FokosCompositeKey[]; cutFamilies: FokosCompositeKey[] };
@@ -424,19 +433,13 @@ export function planBucketBoundaries(
 	// The smallest composite key above `(hk, sk)` is `(hk, sk || 0x00)`, so this read starts at the next item.
 	const itemAfter = (item: ItemSizeFacts) =>
 		firstOf(read({ hk: item.hk, sk: KeyCodec.asKeyBytes(new Uint8Array([...item.sk, 0])) }, null, "asc"));
-	// Reads the unknown item of a gap. It returns false when no such item exists, so the gap does not exist.
-	const resolve = (gap: Gap & { next?: FokosCompositeKey | null }) => {
-		gap.lower ??= itemBefore(gap.upper!);
-		if (gap.upper === null) {
-			// The end gap of a bucket: its upper item is the first item at or above the next bucket bound.
-			gap.upper = gap.next === null ? null : firstOf(read(gap.next!, null, "asc"));
-		}
-		return gap.lower !== null && gap.upper !== null;
+	// Reads the unknown item of a scanned gap. It returns undefined when no such item exists, so the gap does not exist.
+	const resolve = (gap: ScannedGap): Gap | undefined => {
+		const lower = gap.lower === null ? itemBefore(gap.upper) : gap.lower;
+		const upper = gap.upper !== null ? gap.upper : gap.next === null ? null : firstOf(read(gap.next, null, "asc"));
+		return lower !== null && upper !== null ? { lower, upper, estBelow: gap.estBelow } : undefined;
 	};
-	const isAfter = (gap: Gap, previous: Gap) =>
-		gap.lower !== null
-			? KeyCodec.compareComposite(gap.lower, previous.lower!) > 0
-			: KeyCodec.compareComposite(gap.upper!, previous.upper!) > 0;
+	const isAfter = (gap: Gap, previous: Gap) => KeyCodec.compareComposite(gap.lower, previous.lower) > 0;
 
 	// The estimate below the start and below the end of each bucket. Both arrays never decrease.
 	const estBelowStart: number[] = [];
@@ -458,8 +461,8 @@ export function planBucketBoundaries(
 	// The gaps of each bucket that the planner read. It reads each bucket at most one time. In the gaps
 	// of a bucket, `estBelow` increases, except at the end gap: its `estBelow` comes from the bucket
 	// facts, and wrong facts can make it smaller.
-	const scanned = new Map<number, Gap[]>();
-	const gapsOf = (b: number): Gap[] => {
+	const scanned = new Map<number, ScannedGap[]>();
+	const gapsOf = (b: number): ScannedGap[] => {
 		let gaps = scanned.get(b);
 		if (gaps === undefined) {
 			const items = [...read(buckets[b].bound, buckets[b + 1]?.bound ?? null, "asc")];
@@ -471,13 +474,12 @@ export function planBucketBoundaries(
 					estBelow += weight(items[i]);
 					gaps.push({ lower: items[i], upper: items[i + 1], estBelow });
 				}
-				const end: Gap & { next: FokosCompositeKey | null } = {
+				gaps.push({
 					lower: items[items.length - 1],
 					upper: null,
 					estBelow: estBelowStart[b] + estimate(model, buckets[b].facts),
 					next: buckets[b + 1]?.bound ?? null,
-				};
-				gaps.push(end);
+				});
 			}
 			scanned.set(b, gaps);
 		}
@@ -486,8 +488,8 @@ export function planBucketBoundaries(
 
 	// The family that has items on the two sides of `gap`, if there is one.
 	const familyCutAt = (gap: Gap): KeyFamily | undefined => {
-		const family = familyOf?.(gap.upper!);
-		return family !== undefined && KeyCodec.compareComposite(gap.lower!, family.start) >= 0 ? family : undefined;
+		const family = familyOf?.(gap.upper);
+		return family !== undefined && KeyCodec.compareComposite(gap.lower, family.start) >= 0 ? family : undefined;
 	};
 	// The gap below the first item at or above `key`, or undefined when a boundary cannot move from
 	// `target` to it: it does not exist, it is too far, or it is not after the previous boundary.
@@ -501,13 +503,17 @@ export function planBucketBoundaries(
 		}
 		// The end gap when each item of the bucket is below `key`, and undefined when the bucket has no items.
 		const gaps = gapsOf(b);
-		const gap = gaps.at(firstIndex(gaps.length - 1, (i) => KeyCodec.compareComposite(gaps[i].upper!, key) >= 0));
-		return gap !== undefined &&
-			Math.abs(gap.estBelow - target) <= tolerance &&
-			resolve(gap) &&
-			(previous === undefined || isAfter(gap, previous))
-			? gap
-			: undefined;
+		const edge = gaps.at(
+			firstIndex(gaps.length, (i) => {
+				const { upper } = gaps[i];
+				return upper === null || KeyCodec.compareComposite(upper, key) >= 0;
+			}),
+		);
+		if (edge === undefined || Math.abs(edge.estBelow - target) > tolerance) {
+			return undefined;
+		}
+		const gap = resolve(edge);
+		return gap !== undefined && (previous === undefined || isAfter(gap, previous)) ? gap : undefined;
 	};
 	// Each gap inside a family has the same two edges, so the nearer edge is the nearest gap between two families.
 	const keepFamily = (pick: Gap, target: number, previous: Gap | undefined): Gap => {
@@ -536,16 +542,10 @@ export function planBucketBoundaries(
 		// order, and the end gap gets its own check.
 		const end = gaps.length - 1;
 		const firstAtOrAbove = firstIndex(end, (i) => gaps[i].estBelow >= target);
-		let nearBelow: Gap | undefined =
-			end >= 0 && gaps[end].estBelow < target ? gaps[end] : firstAtOrAbove > 0 ? gaps[firstAtOrAbove - 1] : undefined;
-		let nearAbove: Gap | undefined =
-			firstAtOrAbove < end ? gaps[firstAtOrAbove] : end >= 0 && gaps[end].estBelow >= target ? gaps[end] : undefined;
-		if (nearBelow !== undefined && !resolve(nearBelow)) {
-			nearBelow = undefined;
-		}
-		if (nearAbove !== undefined && !resolve(nearAbove)) {
-			nearAbove = undefined;
-		}
+		const scannedBelow = end >= 0 && gaps[end].estBelow < target ? gaps[end] : firstAtOrAbove > 0 ? gaps[firstAtOrAbove - 1] : undefined;
+		const scannedAbove = firstAtOrAbove < end ? gaps[firstAtOrAbove] : end >= 0 && gaps[end].estBelow >= target ? gaps[end] : undefined;
+		let nearBelow = scannedBelow && resolve(scannedBelow);
+		const nearAbove = scannedAbove && resolve(scannedAbove);
 		const previous = chosen.at(-1);
 		if (nearBelow !== undefined && previous !== undefined && !isAfter(nearBelow, previous)) {
 			nearBelow = undefined;
@@ -553,7 +553,7 @@ export function planBucketBoundaries(
 		let pick: Gap | undefined;
 		if (nearAbove !== undefined && previous !== undefined && !isAfter(nearAbove, previous)) {
 			// Each gap near the target is at or before the previous boundary.
-			const upper = itemAfter(previous.upper!);
+			const upper = itemAfter(previous.upper);
 			pick = upper === null ? undefined : { lower: previous.upper, upper, estBelow: Number.NaN };
 		} else if (nearAbove !== undefined) {
 			pick = nearBelow !== undefined && target - nearBelow.estBelow <= nearAbove.estBelow - target ? nearBelow : nearAbove;
@@ -575,7 +575,7 @@ export function planBucketBoundaries(
 		}
 		last.reverse();
 		invariant(last.length === N, `fokos/split-planner: the slice holds fewer than ${N} items`);
-		const kept = chosen.filter((gap) => KeyCodec.compareComposite(gap.lower!, last[0]) < 0);
+		const kept = chosen.filter((gap) => KeyCodec.compareComposite(gap.lower, last[0]) < 0);
 		const missing = N - 1 - kept.length;
 		for (let i = N - 1 - missing; i < N - 1; i++) {
 			kept.push({ lower: last[i], upper: last[i + 1], estBelow: Number.NaN });
@@ -584,7 +584,7 @@ export function planBucketBoundaries(
 	}
 	return {
 		boundaries: checkedBoundaries(
-			chosen.map((gap) => KeyCodec.shortestCompositeSeparator(gap.lower!, gap.upper!)),
+			chosen.map((gap) => KeyCodec.shortestCompositeSeparator(gap.lower, gap.upper)),
 			start,
 		),
 		cutFamilies: chosen.flatMap((gap) => familyCutAt(gap)?.start ?? []),

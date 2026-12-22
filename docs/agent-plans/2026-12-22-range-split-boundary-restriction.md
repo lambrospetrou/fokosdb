@@ -82,7 +82,8 @@ No operation merges partitions, so the cut is permanent.
 - **R2.** Each split must give `rangeSplitN - 1` boundaries that strictly increase, and each child must get an item.
 - **R3.** A split must not cut a family whose estimate is at most half a share. With the defaults (500 MB, 4 children),
   that is about 62 MB. This applies when the bucket facts are exact and no item is larger than one share.
-- **R4.** A table with no restriction must get the same boundaries, read the same rows, and send the same bytes as now.
+- **R4.** A table with no restriction must get the same boundaries, scan the same buckets, and send the same bytes as now.
+  The planner can read a single item at the end of a bucket again, at most two for each target.
 - **R5.** A partition must not fail when it receives a kind that it does not know.
 - **R6.** A wrong restriction must only change the balance and the locality. It must not lose or hide data.
 - **R7.** The sharding library must not change.
@@ -388,7 +389,7 @@ boundary does not depend on the restriction after the split, so existing boundar
 
 **`planBucketBoundaries`, property tests:**
 
-- With no `familyOf`, the boundaries and the read rows do not change (R4).
+- With no `familyOf`, the boundaries and the scanned buckets do not change (R4).
 - With random families and bucket layouts, the boundaries are equal to those of a reference rule that reads every item.
 - R2 holds with wrong bucket facts, and with a `familyOf` that gives random intervals (R6).
 - R3 holds, and the read rows stay in the limit of section 4.2.8.
