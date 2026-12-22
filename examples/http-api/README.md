@@ -69,6 +69,27 @@ the sharding demo uses. `src/demo2/` holds them.
 `public/demo/` and `public/demo2/` are the two demo UIs. Wrangler serves them as static assets at
 `/demo/` and `/demo2/`.
 
+The body of an `/api/rpc` request can have `partitionOptions`, with `rootTreesN`, `hashSplitN`, `rangeSplitN`,
+`hashSplitConditions`, and `rangeSplitConditions` of the table. For example, this one keeps an order and its lines on one
+partition when it can:
+
+```json
+{
+	"hashKey": "customer#1",
+	"sortKey": "order#7#line#1",
+	"data": "2 rockets",
+	"partitionOptions": {
+		"rangeSplitConditions": {
+			"maxSizeMb": 500,
+			"boundaryRestriction": { "kind": "delimiter", "delimiter": "#", "depth": 2 }
+		}
+	}
+}
+```
+
+Send the same `partitionOptions` with each request of a table. The example gives no `policyVersion`, so a partition keeps
+the split options that it already stores. Thus give `boundaryRestriction` from the first request of a table.
+
 Every request needs an `x-fokos-secret-token` header matching one of `FOKOS_API_TOKENS`.
 
 `test/hurl/` holds end-to-end suites that run against a live deployment; see the `test:hurl` scripts
