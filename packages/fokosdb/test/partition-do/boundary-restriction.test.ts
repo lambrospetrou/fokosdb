@@ -54,6 +54,15 @@ describe("FokosDBPartitionDO — the boundary restriction of a range split", () 
 		expect(warnings).toEqual([]);
 	});
 
+	it("uses a delimiter of bytes, and a later request with the same policy gives no warning", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const root = await rangeRoot({ kind: "delimiter", delimiter: Uint8Array.of(0x23), depth: 1 });
+		await fill(root, 10, 3);
+		await root.requestSplit();
+		expect(await boundaryOf(root)).toBe("f02");
+		expect(warn).not.toHaveBeenCalled();
+	});
+
 	it("puts the boundary of a size split between two families", async () => {
 		const root = await rangeRoot(BY_FAMILY);
 		const warnings = await familyWarnings(async () => {
