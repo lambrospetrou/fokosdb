@@ -29,6 +29,15 @@ export type RangeBoundaryRestriction = {
 	depth: number;
 };
 
+export type RangeSplitConditions = SplitConditions & {
+	/**
+	 * Keeps related sort keys together, for example an order and its lines. A range split puts a boundary
+	 * between two families when it can keep the children balanced, and cuts a family when it cannot. So
+	 * do not use it for correctness. It does not apply to a GSI.
+	 */
+	boundaryRestriction?: RangeBoundaryRestriction;
+};
+
 /** One table configuration: what `FokosRouter` is built from. */
 export type FokosDBTableConfig = {
 	topology: FokosTopology;
@@ -56,7 +65,7 @@ export type FokosDBPolicy = {
 	 */
 	locationHint?: DurableObjectLocationHint;
 	hashSplitConditions: SplitConditions;
-	rangeSplitConditions: SplitConditions;
+	rangeSplitConditions: RangeSplitConditions;
 	/**
 	 * The key size limits that the table overrides. Absent when the table uses the defaults, so a table
 	 * with no overrides sends no extra bytes. Only the client reads it, through `resolveLimits`.

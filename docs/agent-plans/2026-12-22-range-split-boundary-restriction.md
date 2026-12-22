@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-12-22
 **Author:** Lambros
-**Status:** M1 is built. M2 and M3 are not built.
+**Status:** M1 and M2 are built. M3 is not built.
 
 ## Table of contents
 
@@ -40,13 +40,13 @@ No operation merges partitions, so the cut is permanent.
 
 ### 1.2 Glossary
 
-| Term | Meaning in this document |
-| --- | --- |
+| Term   | Meaning in this document                                                                                    |
+| ------ | ----------------------------------------------------------------------------------------------------------- |
 | family | The items of one hash key whose sort keys belong together, as the table declares. It is not a column family |
-| gap | The position between two adjacent items of a slice, in `(hk, sk)` order. A boundary is always at a gap |
-| edge | The gap before the first item of a family, or the gap after its last item |
-| share | The target size of one child: the estimate of the slice in bytes, divided by `rangeSplitN` |
-| target | The ideal position of a boundary. Target `i` is `i` shares from the start of the slice |
+| gap    | The position between two adjacent items of a slice, in `(hk, sk)` order. A boundary is always at a gap      |
+| edge   | The gap before the first item of a family, or the gap after its last item                                   |
+| share  | The target size of one child: the estimate of the slice in bytes, divided by `rangeSplitN`                  |
+| target | The ideal position of a boundary. Target `i` is `i` shares from the start of the slice                      |
 
 ### 1.3 What the reader must know about the current system
 
@@ -137,11 +137,11 @@ A move takes bytes from one child and gives them to its neighbour. The limit of 
 A family up to half a share is always kept whole, because its nearer edge is never farther than 25% of a share from the
 target. A larger family is kept whole only when the target is near one of its edges:
 
-| Size of the family | Position of the target | Distance to the edges | Result |
-| --- | --- | --- | --- |
-| 40% of a share | In the middle | 20% and 20% | Kept whole |
-| 75% of a share | Near the start | 10% and 65% | Kept whole |
-| 75% of a share | In the middle | 37.5% and 37.5% | Cut |
+| Size of the family | Position of the target | Distance to the edges | Result     |
+| ------------------ | ---------------------- | --------------------- | ---------- |
+| 40% of a share     | In the middle          | 20% and 20%           | Kept whole |
+| 75% of a share     | Near the start         | 10% and 65%           | Kept whole |
+| 75% of a share     | In the middle          | 37.5% and 37.5%       | Cut        |
 
 An application must not use the restriction for correctness. A family can always be on more than one partition.
 
@@ -168,13 +168,16 @@ export type RangeSplitConditions = SplitConditions & { boundaryRestriction?: Ran
 `SplitConditions`, because a hash split never separates the sort keys of one hash key. With no restriction, the field is
 absent from the policy.
 
+The default `{ maxSizeMb: 500 }` applies only when the table gives no `rangeSplitConditions`. A table that gives only
+`boundaryRestriction` has no size limit, so its range partitions do not split by size.
+
 `createTableConfig` throws `partition_context_options_invalid` when a check fails:
 
-| Field | Check |
-| --- | --- |
-| `kind` | `"delimiter"` |
+| Field       | Check                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------- |
+| `kind`      | `"delimiter"`                                                                                                       |
 | `delimiter` | A well-formed string or a `Uint8Array`, of 1 to 16 bytes. The policy travels in each request, so it must stay small |
-| `depth` | An integer from 1 to 255 |
+| `depth`     | An integer from 1 to 255                                                                                            |
 
 #### 4.2.2 The family of a sort key
 
@@ -203,13 +206,13 @@ in the family, because it sorts after each key that starts with `order#7#`.
 
 `depth` counts delimiters, and not characters. For example, with `{ kind: "delimiter", delimiter: "#", depth: 1 }`:
 
-| Sort key | Family prefix `P` |
-| --- | --- |
-| `t1` | `t1`: the sort key has no delimiter, so `P` is the complete sort key |
-| `t1#` | `t1` |
-| `t1#meta`, `t1#src`, `t1#src2` | `t1` |
-| `t1#a#b` | `t1`: only the first delimiter counts |
-| `t10`, `t10#meta` | `t10`: another family |
+| Sort key                       | Family prefix `P`                                                    |
+| ------------------------------ | -------------------------------------------------------------------- |
+| `t1`                           | `t1`: the sort key has no delimiter, so `P` is the complete sort key |
+| `t1#`                          | `t1`                                                                 |
+| `t1#meta`, `t1#src`, `t1#src2` | `t1`                                                                 |
+| `t1#a#b`                       | `t1`: only the first delimiter counts                                |
+| `t10`, `t10#meta`              | `t10`: another family                                                |
 
 The parent can be `t1` or `t1#`. With `t1#`, a query with `begins_with: "t1#"` returns the parent and its children.
 
@@ -263,11 +266,11 @@ Let `t` be the largest move, as a part of the share `S`. The limit is the consta
 
 With 500 MB and 4 children, `S` is 125 MB:
 
-| `t` | Each family is kept whole up to | Size of a child | Largest to smallest |
-| --- | --- | --- | --- |
-| **0.25** | 62 MB | 62 to 188 MB | 3 to 1 |
-| 0.375 | 94 MB | 31 to 219 MB | 7 to 1 |
-| 0.5 | 125 MB | 0 to 250 MB | No limit |
+| `t`      | Each family is kept whole up to | Size of a child | Largest to smallest |
+| -------- | ------------------------------- | --------------- | ------------------- |
+| **0.25** | 62 MB                           | 62 to 188 MB    | 3 to 1              |
+| 0.375    | 94 MB                           | 31 to 219 MB    | 7 to 1              |
+| 0.5      | 125 MB                          | 0 to 250 MB     | No limit            |
 
 `0.375` is also correct. `0.25` was chosen because a larger value makes small partitions next to large ones, and the
 large ones split again sooner. The limit is not an option. No stored data depends on it, so a later release can change
@@ -287,12 +290,12 @@ together with the boundaries.
 
 When a split cuts a family, `SplitPlanner.rangeBoundaries` logs one `console.warn` for the plan:
 
-| Field | Value |
-| --- | --- |
-| `message` | `<logName>: a range split cuts a key family, because no edge of the family is near enough` |
-| `cutBoundaries` | The number of boundaries inside a family |
-| `families` | The start of each cut family, at most 5, in the form of `KeyCodec.compositeForLog` |
-| The fields of `logParams` | As in the other warnings of the planner |
+| Field                     | Value                                                                                      |
+| ------------------------- | ------------------------------------------------------------------------------------------ |
+| `message`                 | `<logName>: a range split cuts a key family, because no edge of the family is near enough` |
+| `cutBoundaries`           | The number of boundaries inside a family                                                   |
+| `families`                | The start of each cut family, at most 5, in the form of `KeyCodec.compositeForLog`         |
+| The fields of `logParams` | As in the other warnings of the planner                                                    |
 
 The warning tells an operator that a family is too large for the partition, or that `depth` is too small. The split
 continues. With no restriction, the planner logs nothing.
@@ -341,12 +344,12 @@ smaller than a bucket, the edges are usually in the bucket of the target, and th
 leaf with 300,000 small items in buckets of 2,048 items. A production run is not necessary, because the planner is
 synchronous code over local SQLite.
 
-| Families | `N` | Time, now | With the restriction | Items read, now | With the restriction | Cuts, now | With the restriction |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 37 items | 4 | 17 ms | 14 ms | 6,144 | 6,144 | 3 of 3 | 0 |
-| 37 items | 255 | 796 ms | 767 ms | 299,008 | 299,008 | 247 of 254 | 0 |
-| 12,000 items | 4 | 17 ms | 45 ms | 6,144 | 18,432 | 3 of 3 | 0 |
-| 12,000 items | 255 | 804 ms | 823 ms | 299,008 | 300,000 | 250 of 254 | 240 |
+| Families     | `N` | Time, now | With the restriction | Items read, now | With the restriction | Cuts, now  | With the restriction |
+| ------------ | --- | --------- | -------------------- | --------------- | -------------------- | ---------- | -------------------- |
+| 37 items     | 4   | 17 ms     | 14 ms                | 6,144           | 6,144                | 3 of 3     | 0                    |
+| 37 items     | 255 | 796 ms    | 767 ms               | 299,008         | 299,008              | 247 of 254 | 0                    |
+| 12,000 items | 4   | 17 ms     | 45 ms                | 6,144           | 18,432               | 3 of 3     | 0                    |
+| 12,000 items | 255 | 804 ms    | 823 ms               | 299,008         | 300,000              | 250 of 254 | 240                  |
 
 The times change by some milliseconds from run to run, so a small difference has no meaning. In the last row, a share is
 about 1,180 items. A family of 12,000 items is then larger than 10 shares, so most cuts are necessary.
@@ -354,18 +357,18 @@ about 1,180 items. A family of 12,000 items is then larger than 10 shares, so mo
 The time is about 2.7 µs for each item read. This gives an estimate of the largest time, when each edge is in a bucket
 of its own and each bucket holds `2K` items:
 
-| Case | Now | Largest with the restriction |
-| --- | --- | --- |
-| `N = 4` | about 33 ms | about 100 ms |
-| `N = 255`, with 762 buckets or more | about 2.8 s | about 8.4 s |
+| Case                                | Now         | Largest with the restriction |
+| ----------------------------------- | ----------- | ---------------------------- |
+| `N = 4`                             | about 33 ms | about 100 ms                 |
+| `N = 255`, with 762 buckets or more | about 2.8 s | about 8.4 s                  |
 
 A prototype in Node, with items in memory, `N = 4`, and `K = 2,048`, gave these results:
 
-| Case | Boundaries that cut a family, now | With the restriction | Items read, now | With the restriction |
-| --- | --- | --- | --- | --- |
-| 12,000 families of 1 to 60 children | 3 of 3 | 0 | 7,861 | 7,861 |
-| 30 families of 12,000 children | 2 of 3 | 0 | 10,525 | 22,989 |
-| One family of 80% of the slice | 3 of 3 | 3 | 10,780 | 10,780 |
+| Case                                | Boundaries that cut a family, now | With the restriction | Items read, now | With the restriction |
+| ----------------------------------- | --------------------------------- | -------------------- | --------------- | -------------------- |
+| 12,000 families of 1 to 60 children | 3 of 3                            | 0                    | 7,861           | 7,861                |
+| 30 families of 12,000 children      | 2 of 3                            | 0                    | 10,525          | 22,989               |
+| One family of 80% of the slice      | 3 of 3                            | 3                    | 10,780          | 10,780               |
 
 With small random slices and 2 to 5 children, the cuts went from 9,633 to 1,966 of 10,415 boundaries. Each family that
 was still cut was larger than half a share.
@@ -434,13 +437,13 @@ crosses the end of the bucket. R3 is then not true.
 
 ### Do other databases do this?
 
-| System | Behavior |
-| --- | --- |
-| HBase | A split restriction for each table: a prefix length or a delimiter. Only the first delimiter counts |
-| Spanner | Interleaved child rows stay with the parent row while they are below the split size limit and have no hotspot |
-| CockroachDB | A split must not separate the column families of one SQL row. This is a correctness rule |
-| DynamoDB | A local secondary index stops each split of an item collection. Without one, a sort-key split is possible |
-| FoundationDB | A shard splits near its middle |
+| System       | Behavior                                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------------------- |
+| HBase        | A split restriction for each table: a prefix length or a delimiter. Only the first delimiter counts           |
+| Spanner      | Interleaved child rows stay with the parent row while they are below the split size limit and have no hotspot |
+| CockroachDB  | A split must not separate the column families of one SQL row. This is a correctness rule                      |
+| DynamoDB     | A local secondary index stops each split of an item collection. Without one, a sort-key split is possible     |
+| FoundationDB | A shard splits near its middle                                                                                |
 
 This RFC takes the declaration from HBase and the best-effort rule from Spanner.
 

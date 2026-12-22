@@ -19,7 +19,7 @@ export type KeyFamilyOf = (item: FokosCompositeKey) => KeyFamily;
  * or has no delimiter. It does not throw for these, because the split of the partition would then never finish.
  */
 export function keyFamilyOf(restriction: RangeBoundaryRestriction | undefined): KeyFamilyOf | undefined {
-	if (restriction === undefined) {
+	if (!restriction) {
 		return undefined;
 	}
 	const { kind, depth } = restriction;

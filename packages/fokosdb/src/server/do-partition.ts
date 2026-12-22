@@ -55,6 +55,7 @@ import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sh
 import type { RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import invariant from "../shared/invariant.js";
 import { estimateItemBytes, estimateProjectedRowBytes, estimateReadItemBytes } from "../shared/partition/item-wire-bytes.js";
+import { keyFamilyOf } from "../shared/partition/key-family.js";
 import { PartitionStore } from "../shared/partition/partition-store.js";
 import type { FokosShardingAction, FokosShardingActions } from "../protocol/sharding/control.js";
 import {
@@ -1131,8 +1132,14 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	private hooks(): FokosShardingHooks<FokosDBPolicy> {
 		return {
 			evaluateSplit: (input) => this.#splitPlanner.evaluateSplit(input),
-			computeRangeBoundaries: ({ routingHash, start, end, childCount }) =>
-				this.#splitPlanner.rangeBoundaries(routingHash, start, end, childCount),
+			computeRangeBoundaries: ({ routingHash, start, end, childCount, policy }) =>
+				this.#splitPlanner.rangeBoundaries(
+					routingHash,
+					start,
+					end,
+					childCount,
+					keyFamilyOf(policy.rangeSplitConditions?.boundaryRestriction),
+				),
 			canRepartition: (input) => this.#splitPlanner.canRepartition(input),
 			maxSizeBytes: ({ identity, policy }) => maxSplitBytes(identity, policy),
 			migration: new FokosMigrationHost({

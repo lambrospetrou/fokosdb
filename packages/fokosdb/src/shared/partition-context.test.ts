@@ -382,6 +382,62 @@ describe("createTableConfig — defaults", () => {
 		}
 	});
 
+	it("keeps a valid boundaryRestriction, and has no field without one", () => {
+		const restrictions = [
+			{ kind: "delimiter", delimiter: "#", depth: 1 },
+			{ kind: "delimiter", delimiter: "é".repeat(8), depth: 255 },
+			{ kind: "delimiter", delimiter: Uint8Array.of(0, 0), depth: 2 },
+		] as const;
+		for (const boundaryRestriction of restrictions) {
+			const cfg = createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: 200, boundaryRestriction } }));
+			expect(cfg.policy.rangeSplitConditions).toEqual({ maxSizeMb: 200, boundaryRestriction });
+		}
+		expect(createTableConfig(makeOpts()).policy.rangeSplitConditions).not.toHaveProperty("boundaryRestriction");
+	});
+
+	it.each([
+		["kind", null],
+		["kind", { kind: "prefix", delimiter: "#", depth: 1 }],
+		["delimiter", { kind: "delimiter", depth: 1 }],
+		["delimiter", { kind: "delimiter", delimiter: "", depth: 1 }],
+		["delimiter", { kind: "delimiter", delimiter: new Uint8Array(), depth: 1 }],
+		["delimiter", { kind: "delimiter", delimiter: "\ud800", depth: 1 }],
+		["delimiter", { kind: "delimiter", delimiter: "é".repeat(9), depth: 1 }],
+		["delimiter", { kind: "delimiter", delimiter: new Uint8Array(17), depth: 1 }],
+		["delimiter", { kind: "delimiter", delimiter: ["#"], depth: 1 }],
+		["depth", { kind: "delimiter", delimiter: "#" }],
+		["depth", { kind: "delimiter", delimiter: "#", depth: 0 }],
+		["depth", { kind: "delimiter", delimiter: "#", depth: 1.5 }],
+		["depth", { kind: "delimiter", delimiter: "#", depth: 256 }],
+		["depth", { kind: "delimiter", delimiter: "#", depth: "1" }],
+	])("rejects a boundaryRestriction with an invalid %s: %j", (field, boundaryRestriction) => {
+		expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction: boundaryRestriction as never } }))).toThrow(
+			expect.objectContaining({
+				code: "partition_context_options_invalid",
+				attributes: expect.objectContaining({ option: `rangeSplitConditions.boundaryRestriction.${field}` }),
+			}),
+		);
+	});
+
+	it("copies a delimiter that is a view of a large buffer, so a request does not carry the buffer", () => {
+		const delimiter = new Uint8Array(64 * 1024).fill(7).subarray(100, 102);
+		const cfg = createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction: { kind: "delimiter", delimiter, depth: 1 } } }));
+		const stored = cfg.policy.rangeSplitConditions.boundaryRestriction!.delimiter as Uint8Array;
+		expect(stored).toEqual(Uint8Array.of(7, 7));
+		expect(stored.buffer.byteLength).toBe(2);
+	});
+
+	it("gives the boundaryRestriction to the base table only", () => {
+		const boundaryRestriction = { kind: "delimiter", delimiter: "#", depth: 1 } as const;
+		const cfg = createTableConfig(makeOpts({ nsMat: "MATERIALIZATION_DO", rangeSplitConditions: { maxSizeMb: 200, boundaryRestriction } }));
+		const mat = materializationTableConfig(cfg, "f".repeat(43));
+		// The client makes the GSI configuration from the base table, and a materialization partition makes it from its own.
+		for (const derived of [mat, gsiTableConfig(cfg, "byStatus"), gsiTableConfig(mat, "byStatus")]) {
+			expect(derived.policy.rangeSplitConditions).toStrictEqual({ maxSizeMb: 200 });
+		}
+		expect(cfg.policy.rangeSplitConditions).toEqual({ maxSizeMb: 200, boundaryRestriction });
+	});
+
 	it("does not change the options object of the caller", () => {
 		const opts = makeOpts({ hashSplitN: 8 });
 		// A namespace cannot be cloned, so the copy keeps the same namespace objects.
