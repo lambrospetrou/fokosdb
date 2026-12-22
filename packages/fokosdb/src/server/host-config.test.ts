@@ -41,7 +41,6 @@ describe("resolvePartitionConfig", () => {
 		[{ staleTransactionMs: 0 }, /staleTransactionMs must be an integer of at least 1/],
 		[{ promotionFraction: 0 }, /promotionFraction must be in \(0, 1\)/],
 		[{ promotionFraction: 1 }, /promotionFraction must be in \(0, 1\)/],
-		[{ promotionFraction: Number.NaN }, /promotionFraction must be in \(0, 1\)/],
 		[{ maxClockSkewMs: -1 }, /maxClockSkewMs must be an integer of at least 0/],
 		[{ staleLockScanRows: 0 }, /staleLockScanRows must be an integer of at least 1/],
 		[{ cleanupPromotedKeyRows: 2.5 }, /cleanupPromotedKeyRows must be an integer/],
@@ -103,5 +102,28 @@ describe("routingHashBaseSeed", () => {
 		expect(() => resolveMaterializationConfig({ routingHashBaseSeed: "" })).toThrow(
 			invariantFailure(/routingHashBaseSeed must be a string that is not empty/),
 		);
+	});
+});
+
+describe("NaN", () => {
+	/** One override for each number of `defaults`, one level deep: the same object with NaN for that number only. */
+	const nanOverrides = (defaults: object): object[] =>
+		Object.entries(defaults).flatMap(([key, value]: [string, unknown]): object[] => {
+			if (typeof value === "object" && value !== null) {
+				return nanOverrides(value).map((nested) => ({ [key]: nested }));
+			}
+			return typeof value === "number" ? [{ [key]: Number.NaN }] : [];
+		});
+
+	it.each([
+		["partition", DEFAULT_PARTITION_CONFIG, resolvePartitionConfig],
+		["coordinator", DEFAULT_COORDINATOR_CONFIG, resolveCoordinatorConfig],
+		["materialization", DEFAULT_MATERIALIZATION_CONFIG, resolveMaterializationConfig],
+	])("is refused for each number of the %s settings", (_name, defaults, resolve: (overrides: object) => unknown) => {
+		const overrides = nanOverrides(defaults);
+		expect(overrides.length).toBeGreaterThan(0);
+		for (const override of overrides) {
+			expect(() => resolve(override), JSON.stringify(override)).toThrow();
+		}
 	});
 });

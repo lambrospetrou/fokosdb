@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FokosInternalError } from "../shared/errors.js";
+import { systemPlatform } from "../shared/platform.js";
 import { FokosShardingClient } from "./client.js";
 import { SHARDING_ROUTING_CODES } from "./errors.js";
 import { KeyCodec } from "./key-codec.js";
@@ -81,14 +82,17 @@ function setup(
 	const sent: string[] = [];
 	/** The DO name and the request of each `fokosRpc` call. */
 	const actions: { doName: string; req: { target: { doName: string }; rootContext?: { doName: string } } }[] = [];
+	let now = Date.now();
 	const cache: FokosTopologyCacheOptions = {
+		// Each read of the clock is later than the last one, so `refreshMs: 0` makes an entry old at once.
+		platform: { ...systemPlatform, now: () => ++now },
 		fetch: async (path) => {
 			fetched.push(path);
 			const body = bodies.get(path.replace(shardGroupB64(shardGroup), shardGroupB64("SG")));
 			return body ? new Response(body()) : new Response(null, { status: 503 });
 		},
 		waitUntil: (p) => pending.push(p),
-		refreshMs: -1,
+		refreshMs: 0,
 		...overrides,
 	};
 	const client = new FokosShardingClient<null, Ops>({
@@ -160,7 +164,7 @@ describe("topology cache — hash entries", () => {
 		expect(t.pending).toHaveLength(1);
 		await t.settle();
 		expect(t.client.entryOf(itemSpan(key)).doName).toBe(PartitionIdHelper.hashId(t.shardGroup, root, [child]).doName);
-		// The entry is old at once (refreshMs -1), so each read starts a new fetch.
+		// The entry is old at once (refreshMs 0), so each read starts a new fetch.
 		t.client.entryOf(itemSpan(key));
 		expect(t.pending).toHaveLength(1);
 		await t.settle();
@@ -210,6 +214,14 @@ describe("topology cache — hash entries", () => {
 		// From the start of the root to its end, the interval crosses both children: only the root holds it.
 		const acrossChildren = { start: { routingHash: rootInterval.start }, end: at(rootInterval.end) };
 		expect(t.client.entryOf({ kind: "interval", interval: acrossChildren }).doName).toBe(PartitionIdHelper.hashId(shardGroup, root).doName);
+	});
+
+	it.each(["refreshMs", "refreshTimeoutMs", "fetchTimeoutMs"])("refuses NaN for %s", (option) => {
+		const t = setup(new Map(), undefined, { [option]: Number.NaN });
+		expect(() => t.client.entryOf(itemSpan({ hashKey: KeyCodec.encode("nan"), sortKey: NO_SORT_KEY }))).toThrow(
+			expect.objectContaining({ attributes: { option: `topologyCache.${option}`, value: Number.NaN } }),
+		);
+		expect(t.pending).toHaveLength(0);
 	});
 
 	it("stops waiting for a fetch that does not end, aborts its signal, and can refresh again", async () => {

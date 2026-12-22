@@ -16,7 +16,7 @@ export type FokosDBLimits = Readonly<{
 export type FokosDBLimitOverrides = Partial<FokosDBLimits>;
 
 export type SplitConditions = {
-	/** The size in megabytes that makes the partition split. */
+	/** The size in megabytes that makes the partition split. `0` or absent is no limit. */
 	maxSizeMb?: number;
 };
 

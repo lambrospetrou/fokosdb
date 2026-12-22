@@ -26,7 +26,7 @@ import {
 import { routingHashPromotionReport, hashSplitReport, promotionReport, rangeSplitReport } from "./topology-events.js";
 import { asRoutingHash, compareRoutingHashes, routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { INIT_RETRY_ALARM_MS } from "../../src/sharding/scheduler.js";
-import { fokosErrorWith, invariantFailure } from "../errors-matchers.js";
+import { fokosErrorWith } from "../errors-matchers.js";
 import { promotedSectionRoutingHashes } from "../../src/sharding/topology-encode.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { hashKeyCompositeInterval } from "../../src/sharding/storage-position.js";
@@ -290,12 +290,16 @@ describe("topology keeper — reports", () => {
 		);
 	});
 
-	it.each([-1, Number.NaN, 1.5])("refuses promotedListMax %s", async (promotedListMax) => {
+	it("refuses a numeric option that is not valid", async () => {
 		const stub = env.TOPOLOGY_ADMIN_DO.getByName(`keeper-${crypto.randomUUID()}`);
 		await runInDurableObject(stub, async (_instance: FokosDBAutoAdminDO, state) => {
-			expect(() => new FokosTopologyKeeper(state.storage, { promotedListMax, scheduleBuild: () => {} })).toThrow(
-				invariantFailure(/promotedListMax must be an integer of at least 0/),
-			);
+			for (const option of ["buildDelayMs", "buildErrorRetryMs", "maxRangeBodyBytes", "promotedListMax", "buildStepRows"]) {
+				for (const value of [-1, Number.NaN, 1.5]) {
+					expect(() => new FokosTopologyKeeper(state.storage, { [option]: value, scheduleBuild: () => {} })).toThrow(
+						expect.objectContaining({ code: "partition_context_options_invalid", attributes: { option, value } }),
+					);
+				}
+			}
 		});
 	});
 });
@@ -640,6 +644,13 @@ describe("topology entrypoint", () => {
 	const ok = async (): Promise<FokosTopologyRead> => ({ status: 200, etag: '"1.4"', body: new Uint8Array([1, 2, 3]) });
 	const opts = { admin: admin(ok), maxAgeS: 10, staleWhileRevalidateS: 600 };
 	const sg = new TextEncoder().encode("fokos.p.t").toBase64({ alphabet: "base64url", omitPadding: true });
+
+	it.each(["maxAgeS", "staleWhileRevalidateS"])("refuses NaN for %s", async (option) => {
+		const request = new Request(`http://topology/internal/v1/topology.Get?sg=${sg}`);
+		await expect(fokosTopologyEntrypointFetch(request, { ...opts, [option]: Number.NaN })).rejects.toMatchObject({
+			attributes: { option },
+		});
+	});
 
 	it("answers the body with the cache headers, and 304 for a matching If-None-Match", async () => {
 		const res = await fokosTopologyEntrypointFetch(new Request(`http://topology/internal/v1/topology.Get?sg=${sg}`), opts);

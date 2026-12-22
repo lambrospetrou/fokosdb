@@ -36,6 +36,12 @@ describe("FokosDB — client options", () => {
 		[{ retry: { baseDelayMs: 2_000 } }, "retry.baseDelayMs"],
 		[{ partitionMigratingRetryDeadlineMs: 0 }, "partitionMigratingRetryDeadlineMs"],
 		[{ routingHashBaseSeed: "" }, "routingHashBaseSeed"],
+		[{ retry: { maxAttempts: Number.NaN } }, "retry.maxAttempts"],
+		[{ retry: { baseDelayMs: Number.NaN } }, "retry.baseDelayMs"],
+		[{ retry: { maxDelayMs: Number.NaN } }, "retry.maxDelayMs"],
+		[{ partitionMigratingRetryDeadlineMs: Number.NaN }, "partitionMigratingRetryDeadlineMs"],
+		[{ topologyRefreshMs: Number.NaN }, "topologyRefreshMs"],
+		[{ topologyRefreshTimeoutMs: Number.NaN }, "topologyRefreshTimeoutMs"],
 	])("rejects %o", (options, option) => {
 		expect(() => makeDB(options)).toThrow(fokosErrorWith("fokosdb_options_invalid", { option }));
 	});

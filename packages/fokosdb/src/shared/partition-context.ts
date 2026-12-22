@@ -14,9 +14,13 @@ import type { FokosDBAutoAdminDO } from "../server/do-auto-admin.js";
 import type { FokosRangeConfig, FokosTopology } from "../protocol/sharding/route-context.js";
 import { GOLDEN_RATIO_BIGINT, hash64, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import type { RoutingHash } from "../protocol/sharding/keys.js";
-import { validatePolicyVersion, validateRangeConfig, validateTopology } from "../sharding/route-context.js";
+import {
+	invalidPartitionContextOption as invalid,
+	validatePolicyVersion,
+	validateRangeConfig,
+	validateTopology,
+} from "../sharding/route-context.js";
 import { FokosValidationError, VALIDATION_CODES } from "./errors.js";
-import { SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
 import invariant from "./invariant.js";
 import { isDurableObjectNamespace, NAMESPACE_FINGERPRINT_LENGTH, namespaceFingerprint, type FokosNamespaceRole } from "./namespaces.js";
 import { resolveLimits } from "./transaction-limits.js";
@@ -448,8 +452,6 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	const rangeSplitN = opts.rangeSplitN ?? 4;
 	let rangeSplitConditions: RangeSplitConditions = opts.rangeSplitConditions ?? { maxSizeMb: 500 };
 	const rangeAncestors = opts.rangeAncestorsConfig ?? { fromRoot: 0, fromLeaf: 3 };
-	const invalid = (option: string, value: unknown, message: string) =>
-		new FokosValidationError(SHARDING_VALIDATION_CODES.partition_context_options_invalid, { message, attributes: { option, value } });
 
 	// No default: `hashSplitN` is part of the topology and must never change, so the caller states it.
 	if (!table.hashSplitN) {
@@ -491,18 +493,18 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	const rangeConfig: FokosRangeConfig = { rangeSplitN, rangeAncestors };
 	validateRangeConfig(rangeConfig);
 
-	validateSplitConditions("hashSplitConditions", hashSplitConditions, invalid);
-	validateSplitConditions("rangeSplitConditions", rangeSplitConditions, invalid);
+	validateSplitConditions("hashSplitConditions", hashSplitConditions);
+	validateSplitConditions("rangeSplitConditions", rangeSplitConditions);
 	if (rangeSplitConditions.boundaryRestriction !== undefined) {
-		// Without it, the range partitions have no size limit, which is easy to miss. The value 0 selects no limit.
-		if (!Number.isFinite(rangeSplitConditions.maxSizeMb)) {
+		// With no `maxSizeMb`, the range partitions have no size limit, which is easy to miss. The value 0 selects no limit.
+		if (rangeSplitConditions.maxSizeMb === undefined) {
 			throw invalid(
 				"rangeSplitConditions.maxSizeMb",
-				rangeSplitConditions.maxSizeMb,
-				"rangeSplitConditions.maxSizeMb must be a finite number with boundaryRestriction",
+				undefined,
+				"rangeSplitConditions.maxSizeMb must be provided with boundaryRestriction",
 			);
 		}
-		const boundaryRestriction = checkedBoundaryRestriction(rangeSplitConditions.boundaryRestriction, invalid);
+		const boundaryRestriction = checkedBoundaryRestriction(rangeSplitConditions.boundaryRestriction);
 		rangeSplitConditions = { ...rangeSplitConditions, boundaryRestriction };
 	}
 
@@ -546,9 +548,7 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 const BOUNDARY_DELIMITER_MAX_BYTES = 16;
 const BOUNDARY_DEPTH_MAX = 255;
 
-type InvalidOption = (option: string, value: unknown, message: string) => FokosValidationError;
-
-function checkedBoundaryRestriction(restriction: RangeBoundaryRestriction | null, invalid: InvalidOption): RangeBoundaryRestriction {
+function checkedBoundaryRestriction(restriction: RangeBoundaryRestriction | null): RangeBoundaryRestriction {
 	const name = "rangeSplitConditions.boundaryRestriction";
 	if (restriction?.kind !== "delimiter") {
 		throw invalid(`${name}.kind`, restriction?.kind, `${name}.kind must be "delimiter"`);
@@ -572,8 +572,9 @@ function checkedBoundaryRestriction(restriction: RangeBoundaryRestriction | null
 	return { kind, delimiter: typeof delimiter === "string" ? delimiter : new Uint8Array(delimiter), depth };
 }
 
-function validateSplitConditions(name: string, conditions: SplitConditions, invalid: InvalidOption): void {
-	if (conditions.maxSizeMb && conditions.maxSizeMb <= 0) {
-		throw invalid(`${name}.maxSizeMb`, conditions.maxSizeMb, `${name}.maxSizeMb must be greater than 0`);
+function validateSplitConditions(name: string, { maxSizeMb }: SplitConditions): void {
+	// With NaN, a partition would split at each check, because no size is at or below NaN.
+	if (maxSizeMb !== undefined && (!Number.isFinite(maxSizeMb) || maxSizeMb < 0)) {
+		throw invalid(`${name}.maxSizeMb`, maxSizeMb, `${name}.maxSizeMb must be a finite number of at least 0`);
 	}
 }

@@ -26,6 +26,7 @@ import type { KeyBytes } from "../protocol/sharding/keys.js";
 import { FokosValidationError, VALIDATION_CODES } from "./errors.js";
 import { withExpressionErrors } from "./errors-operations.js";
 import { SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
+import { validateIntegerOption } from "../sharding/route-context.js";
 import invariant from "./invariant.js";
 import { WORKERS_RPC_MAX_BYTES } from "../sharding/rpc-limits.js";
 import type { FokosDBLimitOverrides, FokosDBLimits } from "../protocol/fokosdb/policy.js";
@@ -102,8 +103,8 @@ export function resolveLimits(overrides: FokosDBLimitOverrides | undefined): Fok
 	}
 	const { maxHashKeyBytes, maxSortKeyBytes } = overrides;
 	// The token of a transaction is a hash key of its coordinator.
-	checkLimit("maxHashKeyBytes", maxHashKeyBytes, MAX_CLIENT_REQUEST_TOKEN_BYTES);
-	checkLimit("maxSortKeyBytes", maxSortKeyBytes, 1);
+	validateIntegerOption("limits.maxHashKeyBytes", maxHashKeyBytes, MAX_CLIENT_REQUEST_TOKEN_BYTES);
+	validateIntegerOption("limits.maxSortKeyBytes", maxSortKeyBytes, 1);
 	const resolved =
 		maxHashKeyBytes === undefined && maxSortKeyBytes === undefined
 			? DEFAULT_LIMITS
@@ -118,16 +119,6 @@ export function resolveLimits(overrides: FokosDBLimitOverrides | undefined): Fok
 		});
 	}
 	return resolved;
-}
-
-/** Throws when an override is present and is not an integer of at least `min`. */
-function checkLimit(key: keyof FokosDBLimits, value: number | undefined, min: number): void {
-	if (value !== undefined && (!Number.isSafeInteger(value) || value < min)) {
-		throw new FokosValidationError(SHARDING_VALIDATION_CODES.partition_context_options_invalid, {
-			message: `limits.${key} must be an integer of at least ${min}`,
-			attributes: { option: `limits.${key}`, value },
-		});
-	}
 }
 
 export const IDEMPOTENCY_WINDOW_MS = 10 * 60 * 1000;

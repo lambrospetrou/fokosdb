@@ -423,18 +423,8 @@ describe("createTableConfig — defaults", () => {
 
 	it("needs maxSizeMb with boundaryRestriction, and accepts 0 for no size limit", () => {
 		const boundaryRestriction = { kind: "delimiter", delimiter: "#", depth: 1 } as const;
-		for (const maxSizeMb of [undefined, null, Number.NaN]) {
-			expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: maxSizeMb as never, boundaryRestriction } }))).toThrow(
-				expect.objectContaining({
-					code: "partition_context_options_invalid",
-					attributes: expect.objectContaining({ option: "rangeSplitConditions.maxSizeMb" }),
-				}),
-			);
-		}
 		// @ts-expect-error The type also needs maxSizeMb.
-		expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction } }))).toThrow(
-			/maxSizeMb must be a finite number/,
-		);
+		expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction } }))).toThrow(/maxSizeMb must be provided/);
 		const cfg = createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: 0, boundaryRestriction } }));
 		expect(cfg.policy.rangeSplitConditions).toEqual({ maxSizeMb: 0, boundaryRestriction });
 		expect(createTableConfig(makeOpts({ rangeSplitConditions: {} })).policy.rangeSplitConditions).toEqual({});
@@ -505,6 +495,15 @@ describe("createTableConfig option errors", () => {
 		["table.name", { tableName: "" }, ""],
 		["shardGroup", { tableName: "a~b" }, "fokos.p.a~b"],
 		["hashSplitConditions.maxSizeMb", { hashSplitConditions: { maxSizeMb: -1 } }, -1],
+		["hashSplitConditions.maxSizeMb", { hashSplitConditions: { maxSizeMb: Number.NaN } }, Number.NaN],
+		["rangeSplitConditions.maxSizeMb", { rangeSplitConditions: { maxSizeMb: Number.NaN } }, Number.NaN],
+		["rangeSplitConditions.maxSizeMb", { rangeSplitConditions: { maxSizeMb: Number.POSITIVE_INFINITY } }, Number.POSITIVE_INFINITY],
+		["rangeSplitConditions.maxSizeMb", { rangeSplitConditions: { maxSizeMb: "500" as never } }, "500"],
+		["rootTreesN", { rootTreesN: Number.NaN }, Number.NaN],
+		["rangeSplitN", { rangeSplitN: Number.NaN }, Number.NaN],
+		["rangeAncestors.fromRoot", { rangeAncestorsConfig: { fromRoot: Number.NaN, fromLeaf: 3 } }, Number.NaN],
+		["policyVersion", { policyVersion: Number.NaN }, Number.NaN],
+		["limits.maxHashKeyBytes", { limits: { maxHashKeyBytes: Number.NaN } }, Number.NaN],
 		["rangeAncestors.fromLeaf", { rangeAncestorsConfig: { fromRoot: 0, fromLeaf: 11 } }, 11],
 	])("reports an invalid %s as partition_context_options_invalid", (option, overrides, value) => {
 		expect(() => createTableConfig(makeOpts(overrides))).toThrow(

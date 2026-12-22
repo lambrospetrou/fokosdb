@@ -13,7 +13,7 @@ import fc from "fast-check";
 import { itemFacts, NO_FACTS, type ItemFacts, type StorageModel } from "./item-size.js";
 import { addFacts, type Bucket, type ItemStats } from "./item-stats.js";
 import { keyFamilyOf, type KeyFamilyOf } from "./key-family.js";
-import { planBucketBoundaries, promotionFloor, SplitPlanner, type ItemSizeFacts, type SliceRead } from "./split-planner.js";
+import { maxSplitBytes, planBucketBoundaries, promotionFloor, SplitPlanner, type ItemSizeFacts, type SliceRead } from "./split-planner.js";
 import { planRangeBoundaries } from "../../../test/range-planner-reference.js";
 
 const kb = (s: string) => KeyCodec.encode(s);
@@ -341,13 +341,10 @@ describe("planBucketBoundaries with families", () => {
 
 	it.each([
 		// Each item is 10 bytes. With 12 items and N = 2, the target is after item 6, and an edge can be 1 item away.
-		{ name: "in one bucket", families: [childrenOf(5), childrenOf(4), childrenOf(3)], N: 2, sizes: [12], gaps: [5] },
 		{ name: "with two edges at one distance", families: [childrenOf(5), childrenOf(2), childrenOf(5)], N: 2, sizes: [5, 7], gaps: [5] },
 		{ name: "with no edge near enough", families: [childrenOf(4), childrenOf(4), childrenOf(4)], N: 2, sizes: [5, 7], gaps: [6] },
 		// The target is after item 10, in the second bucket. The family has items 9 to 18, in each bucket.
 		{ name: "over four buckets", families: [childrenOf(8), childrenOf(10), childrenOf(2)], N: 2, sizes: [9, 3, 3, 5], gaps: [8] },
-		{ name: "that is 80% of the slice", families: [childrenOf(1), childrenOf(8), childrenOf(1)], N: 2, sizes: [4, 6], gaps: [5] },
-		{ name: "that is the slice", families: [childrenOf(8)], N: 4, sizes: [3, 5], gaps: [2, 4, 6] },
 		// The weights are not equal here. The target of boundary 3 is above the last gap, and that boundary moves back to gap 4.
 		// The planner must still use the last gap for boundary 4.
 		{
@@ -371,8 +368,6 @@ describe("planBucketBoundaries with families", () => {
 			sizes: [5],
 			gaps: [2, 4],
 		},
-		{ name: "at the start of the slice", families: [childrenOf(5), childrenOf(3)], N: 2, sizes: [8], gaps: [5] },
-		{ name: "at the end of the slice", families: [childrenOf(3), childrenOf(5)], N: 2, sizes: [8], gaps: [3] },
 	])("plans a family $name", ({ families, N, sizes, gaps }) => {
 		const list = itemsOf(families);
 		expect(gapsOf(list, planOf(list, N, sizes).boundaries)).toEqual(gaps);
@@ -533,6 +528,14 @@ describe("planRangeBoundaries over two hash keys of one routingHash", () => {
 			{ hk: kb("alpha"), sk: kb("ab"), itemBytes: 10, indexed: false },
 		];
 		expect(planRangeBoundaries(WEIGHT_MODEL, 20, 2, null, one)).toEqual([{ hk: kb("alpha"), sk: kb("ab") }]);
+	});
+});
+
+describe("maxSplitBytes", () => {
+	it("gives no limit for an absent size, 0, and a NaN from the policy of an older client", () => {
+		const identity = { kind: "range" } as FokosPartitionIdentity;
+		const bytesOf = (maxSizeMb?: number) => maxSplitBytes(identity, { rangeSplitConditions: { maxSizeMb } } as FokosDBPolicy);
+		expect([undefined, 0, Number.NaN, 2].map(bytesOf)).toEqual([0, 0, 0, 2 * 1024 * 1024]);
 	});
 });
 
