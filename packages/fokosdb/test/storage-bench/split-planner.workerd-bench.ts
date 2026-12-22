@@ -1,7 +1,6 @@
 /**
- * Measures the range planner of `docs/agent-plans/2026-12-22-range-split-boundary-restriction.md` over
- * the real store of a partition, with no families, with families smaller than a bucket, and with families
- * larger than a bucket. The slice is one range leaf with `ITEMS` small items.
+ * Measures the range planner over the real store of a partition, with no families, with families smaller
+ * than a bucket, and with families larger than a bucket. The slice is one range leaf with `ITEMS` small items.
  *
  * The clock of the runtime does not advance in synchronous code, so each value is the time of an RPC that
  * plans `PLANS` times, minus the time of an RPC that plans zero times, divided by `PLANS`. Run it with

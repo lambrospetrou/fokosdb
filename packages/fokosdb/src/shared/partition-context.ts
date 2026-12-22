@@ -495,11 +495,11 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	validateSplitConditions("rangeSplitConditions", rangeSplitConditions, invalid);
 	if (rangeSplitConditions.boundaryRestriction !== undefined) {
 		// Without it, the range partitions have no size limit, which is easy to miss. The value 0 selects no limit.
-		if (typeof rangeSplitConditions.maxSizeMb !== "number") {
+		if (!Number.isFinite(rangeSplitConditions.maxSizeMb)) {
 			throw invalid(
 				"rangeSplitConditions.maxSizeMb",
 				rangeSplitConditions.maxSizeMb,
-				"rangeSplitConditions.maxSizeMb must be provided with boundaryRestriction",
+				"rangeSplitConditions.maxSizeMb must be a finite number with boundaryRestriction",
 			);
 		}
 		const boundaryRestriction = checkedBoundaryRestriction(rangeSplitConditions.boundaryRestriction, invalid);

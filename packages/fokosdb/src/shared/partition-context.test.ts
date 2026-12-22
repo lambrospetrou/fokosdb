@@ -423,7 +423,7 @@ describe("createTableConfig — defaults", () => {
 
 	it("needs maxSizeMb with boundaryRestriction, and accepts 0 for no size limit", () => {
 		const boundaryRestriction = { kind: "delimiter", delimiter: "#", depth: 1 } as const;
-		for (const maxSizeMb of [undefined, null]) {
+		for (const maxSizeMb of [undefined, null, Number.NaN]) {
 			expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: maxSizeMb as never, boundaryRestriction } }))).toThrow(
 				expect.objectContaining({
 					code: "partition_context_options_invalid",
@@ -432,7 +432,9 @@ describe("createTableConfig — defaults", () => {
 			);
 		}
 		// @ts-expect-error The type also needs maxSizeMb.
-		expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction } }))).toThrow(/maxSizeMb must be provided/);
+		expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction } }))).toThrow(
+			/maxSizeMb must be a finite number/,
+		);
 		const cfg = createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: 0, boundaryRestriction } }));
 		expect(cfg.policy.rangeSplitConditions).toEqual({ maxSizeMb: 0, boundaryRestriction });
 		expect(createTableConfig(makeOpts({ rangeSplitConditions: {} })).policy.rangeSplitConditions).toEqual({});

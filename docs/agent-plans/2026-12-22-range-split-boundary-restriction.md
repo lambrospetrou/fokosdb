@@ -178,7 +178,7 @@ partitions do not split by size. The value `0` selects no limit.
 
 | Field | Check |
 | --- | --- |
-| `maxSizeMb` | A number, when `boundaryRestriction` is present |
+| `maxSizeMb` | A finite number, when `boundaryRestriction` is present |
 | `kind` | `"delimiter"` |
 | `delimiter` | A well-formed string or a `Uint8Array`, of 1 to 16 bytes. The policy travels in each request, so it must stay small |
 | `depth` | An integer from 1 to 255 |
