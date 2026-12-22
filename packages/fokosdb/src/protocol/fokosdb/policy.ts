@@ -20,6 +20,15 @@ export type SplitConditions = {
 	maxSizeMb?: number;
 };
 
+/** The families of sort keys that a range split tries to keep on one partition. Each kind has its own fields. */
+export type RangeBoundaryRestriction = {
+	kind: "delimiter";
+	/** The bytes that separate the parts of a sort key. A string is its UTF-8 bytes. */
+	delimiter: string | Uint8Array;
+	/** The family of a sort key is the part before delimiter number `depth`, counted from 1. */
+	depth: number;
+};
+
 /** One table configuration: what `FokosRouter` is built from. */
 export type FokosDBTableConfig = {
 	topology: FokosTopology;

@@ -7,12 +7,25 @@ import invariant from "../invariant.js";
 import type { FokosDBPolicy } from "../../protocol/fokosdb/policy.js";
 import { estimate, itemFacts, type StorageModel } from "./item-size.js";
 import type { Bucket, ItemStats } from "./item-stats.js";
+import type { KeyFamily, KeyFamilyOf } from "./key-family.js";
 
 /**
  * The most routingHashes that one split decision asks to promote. When this many all have
  * promotions that cannot finish, the next large one waits until one of them finishes.
  */
 const PROMOTION_CANDIDATES_MAX = 5;
+
+/**
+ * The largest distance between a target and an edge of a family at which a boundary can move to the
+ * edge, as a part of the target size of one child. A family up to two times this size has an edge near
+ * enough, so a split does not cut it, when the bucket facts are exact and no item is larger than the
+ * target size. A larger value makes the children less equal. At 0.5 or more, two boundaries could move
+ * to the same edge.
+ */
+const FAMILY_TOLERANCE = 0.25;
+
+/** The most families that the warning of one split names. */
+const LOGGED_FAMILIES_MAX = 5;
 
 /** One item of a slice, with the facts that the storage model prices. */
 export type ItemSizeFacts = { hk: KeyBytes; sk: KeyBytes; itemBytes: number; indexed: boolean };
@@ -156,13 +169,16 @@ export class SplitPlanner {
 
 	/**
 	 * The answer of the `computeRangeBoundaries` hook: the `N - 1` boundaries of the slice, or null when
-	 * the slice holds fewer than `N` items. All reads run in one storage transaction.
+	 * the slice holds fewer than `N` items. All reads run in one storage transaction. With `familyOf`,
+	 * the boundaries keep the items of a family together when the balance of the children permits it, and
+	 * a warning names the families that they cut.
 	 */
 	rangeBoundaries(
 		routingHash: RoutingHash,
 		start: FokosCompositeKey | null,
 		end: FokosCompositeKey | null,
 		N: number,
+		familyOf?: KeyFamilyOf,
 	): FokosCompositeKey[] | null {
 		const { itemStats, source } = this.#opts;
 		if (source.countItems(routingHash, start, end, N) < N) {
@@ -170,7 +186,23 @@ export class SplitPlanner {
 		}
 		// Each read stays inside the slice: a bucket bound can be below `start`.
 		const read: SliceRead = (from, to, order) => source.compositeKeyFacts(routingHash, laterKey(start, from), earlierKey(end, to), order);
-		return planBucketBoundaries(itemStats.model, N, start, itemStats.buckets(routingHash, end), read);
+		const { boundaries, cutFamilies } = planBucketBoundaries(
+			itemStats.model,
+			N,
+			start,
+			itemStats.buckets(routingHash, end),
+			read,
+			familyOf,
+		);
+		if (cutFamilies.length > 0) {
+			console.warn({
+				...this.#opts.logParams(),
+				message: `${this.#opts.logName}: a range split cuts a key family, because no edge of the family is near enough`,
+				cutBoundaries: cutFamilies.length,
+				families: [...new Set(cutFamilies.map(KeyCodec.compositeForLog))].slice(0, LOGGED_FAMILIES_MAX),
+			});
+		}
+		return boundaries;
 	}
 
 	/**
@@ -280,6 +312,9 @@ export type SliceRead = (from: FokosCompositeKey | null, to: FokosCompositeKey |
  */
 type Gap = { lower: ItemSizeFacts | null; upper: ItemSizeFacts | null; estBelow: number };
 
+/** The boundaries of a range split, and the start of the family that each cutting boundary cuts, in key order. */
+type RangePlan = { boundaries: FokosCompositeKey[]; cutFamilies: FokosCompositeKey[] };
+
 /**
  * Computes the `N - 1` boundaries of a range split of a slice, from the buckets of the slice. The
  * caller checks before that the slice holds at least `N` items.
@@ -305,6 +340,10 @@ type Gap = { lower: ItemSizeFacts | null; upper: ItemSizeFacts | null; estBelow:
  * 4. Selects the gap with the smaller distance to the target. When the distances are equal, it
  *    selects the lower gap. When both gaps are at or below the previous boundary, the boundary is the
  *    first gap after the previous boundary: one more item read.
+ * 5. With `familyOf`, when the selected gap is inside a family, selects the edge of the family that is
+ *    nearer to the target. An edge is the gap before the first item of the family, or the gap after its
+ *    last item. When no edge is in `FAMILY_TOLERANCE` and after the previous boundary, it keeps the gap,
+ *    and the boundary cuts the family.
  *
  * Example: a range split into `N = 3` children, of a slice with four buckets. The numbers are
  * estimates in bytes. `B` is 120, so the targets are 40 and 80.
@@ -351,7 +390,7 @@ type Gap = { lower: ItemSizeFacts | null; upper: ItemSizeFacts | null; estBelow:
  *
  * Cost: it reads the items of at most `min(N - 1, buckets)` buckets (each at most `2K` items), and
  * about `2N` single items. The work in JavaScript is linear in the items read, plus O(log) for each
- * target.
+ * target. With `familyOf`, each target reads at most two more buckets and two more single items.
  *
  * Wrong bucket facts give a worse balance, but the boundaries stay valid, because the planner
  * identifies a gap by its items. An item cannot cross a boundary, so a dominant item makes equal
@@ -367,7 +406,8 @@ export function planBucketBoundaries(
 	start: FokosCompositeKey | null,
 	buckets: readonly Bucket[],
 	read: SliceRead,
-): FokosCompositeKey[] {
+	familyOf?: KeyFamilyOf,
+): RangePlan {
 	invariant(N >= 2, `fokos/split-planner: a range split needs at least 2 children, got ${N}`);
 	const weight = (item: ItemSizeFacts) =>
 		estimate(
@@ -444,6 +484,45 @@ export function planBucketBoundaries(
 		return gaps;
 	};
 
+	// The family that has items on the two sides of `gap`, if there is one.
+	const familyCutAt = (gap: Gap): KeyFamily | undefined => {
+		const family = familyOf?.(gap.upper!);
+		return family !== undefined && KeyCodec.compareComposite(gap.lower!, family.start) >= 0 ? family : undefined;
+	};
+	// The gap below the first item at or above `key`, or undefined when a boundary cannot move from
+	// `target` to it: it does not exist, it is too far, or it is not after the previous boundary.
+	const tolerance = step * FAMILY_TOLERANCE;
+	const edgeAt = (key: FokosCompositeKey, target: number, previous: Gap | undefined): Gap | undefined => {
+		const b = firstIndex(buckets.length, (i) => KeyCodec.compareComposite(buckets[i].bound, key) > 0) - 1;
+		// The estimates of the bucket are enough to refuse a far edge, so its items are not read. After a
+		// defect, the first bucket can be absent, and `key` then has no bucket.
+		if (b < 0 || estBelowEnd[b] < target - tolerance || estBelowStart[b] > target + tolerance) {
+			return undefined;
+		}
+		// The end gap when each item of the bucket is below `key`, and undefined when the bucket has no items.
+		const gaps = gapsOf(b);
+		const gap = gaps.at(firstIndex(gaps.length - 1, (i) => KeyCodec.compareComposite(gaps[i].upper!, key) >= 0));
+		return gap !== undefined &&
+			Math.abs(gap.estBelow - target) <= tolerance &&
+			resolve(gap) &&
+			(previous === undefined || isAfter(gap, previous))
+			? gap
+			: undefined;
+	};
+	// Each gap inside a family has the same two edges, so the nearer edge is the nearest gap between two families.
+	const keepFamily = (pick: Gap, target: number, previous: Gap | undefined): Gap => {
+		const family = familyCutAt(pick);
+		if (family === undefined) {
+			return pick;
+		}
+		const lower = edgeAt(family.start, target, previous);
+		const upper = edgeAt(family.end, target, previous);
+		if (lower === undefined || upper === undefined) {
+			return lower ?? upper ?? pick;
+		}
+		return Math.abs(lower.estBelow - target) <= Math.abs(upper.estBelow - target) ? lower : upper;
+	};
+
 	let chosen: Gap[] = [];
 	for (let k = 1; k < N; k++) {
 		const target = step * k;
@@ -484,10 +563,7 @@ export function planBucketBoundaries(
 		if (pick === undefined) {
 			break;
 		}
-		chosen.push(pick);
-		if (nearAbove === undefined) {
-			break;
-		}
+		chosen.push(keepFamily(pick, target, previous));
 	}
 	if (chosen.length < N - 1) {
 		const last: ItemSizeFacts[] = [];
@@ -506,10 +582,13 @@ export function planBucketBoundaries(
 		}
 		chosen = kept;
 	}
-	return checkedBoundaries(
-		chosen.map((gap) => KeyCodec.shortestCompositeSeparator(gap.lower!, gap.upper!)),
-		start,
-	);
+	return {
+		boundaries: checkedBoundaries(
+			chosen.map((gap) => KeyCodec.shortestCompositeSeparator(gap.lower!, gap.upper!)),
+			start,
+		),
+		cutFamilies: chosen.flatMap((gap) => familyCutAt(gap)?.start ?? []),
+	};
 }
 
 /** The first index in `[0, length)` where `test` is true, or `length`. `test` must be false and then true. */

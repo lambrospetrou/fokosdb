@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-12-22
 **Author:** Lambros
-**Status:** Nothing is built.
+**Status:** M1 is built. M2 and M3 are not built.
 
 ## Table of contents
 
@@ -89,10 +89,9 @@ No operation merges partitions, so the cut is permanent.
 
 ## 3. Milestones
 
-1. **M1 — The planner.** `keyFamilyOf`, the new step of `planBucketBoundaries`, the tests, and the benchmark of section
-   4.2.8 in local workerd. Production code gives no restriction to the planner yet, so the behavior does not change.
-2. **M2 — The option.** The policy type, the validation, the hook and the warning of `FokosDBPartitionDO`, and the
-   partition tests. After M2, a table can use the option.
+1. **M1 — The planner.** `RangeBoundaryRestriction`, `keyFamilyOf`, the new step of `planBucketBoundaries`, the warning of
+   `SplitPlanner`, the tests, and the benchmark of section 4.2.8 in local workerd. Production code gives no restriction to the planner yet, so the behavior does not change.
+2. **M2 — The option.** The field of the policy, the validation, the hook of `FokosDBPartitionDO`, and the partition tests. After M2, a table can use the option.
 3. **M3 — The surfaces.** The README and the options of the HTTP example.
 
 ## 4. Proposed solution
@@ -181,11 +180,11 @@ absent from the policy.
 A new module, `packages/fokosdb/src/shared/partition/key-family.ts`, converts a restriction to a function:
 
 ```ts
-/** The interval `[start, end)` of the family of an item. `end` is null when no key can be above the family. */
-export type KeyFamily = { start: FokosCompositeKey; end: FokosCompositeKey | null };
+/** The interval `[start, end)` of the family of an item. */
+export type KeyFamily = { start: FokosCompositeKey; end: FokosCompositeKey };
 export type KeyFamilyOf = (item: FokosCompositeKey) => KeyFamily;
 
-/** The function of a restriction, or undefined when it is absent or its kind is unknown. */
+/** The function of a restriction, or undefined when it is absent, its kind is unknown, or it has no delimiter. */
 export function keyFamilyOf(restriction: RangeBoundaryRestriction | undefined): KeyFamilyOf | undefined;
 ```
 
@@ -195,7 +194,8 @@ For the kind `delimiter`:
    after the tag byte `0xFF` of `KeyCodec.encode`.
 2. The family prefix `P` is the part of the sort key before match number `depth`. With fewer matches, `P` is the
    complete sort key.
-3. The family is `[(hk, P), (hk, KeyCodec.successor(P + delimiter)))`.
+3. The family is `[(hk, P), (hk, KeyCodec.successor(P + delimiter)))`. When each byte of `P + delimiter` is `0xFF`, it
+   has no successor. The family then ends at the smallest key of the next hash key.
 
 `P` does not hold the delimiter, so a parent item such as `order#7` is in the family of its children. `order#70` is not
 in the family, because it sorts after each key that starts with `order#7#`.
@@ -226,7 +226,7 @@ restriction. For each target, the planner selects the gap `pick` as it does now.
 
 1. Calculate the family of the upper item of `pick`. When the lower item is below `family.start`, `pick` is between two
    families. Keep it.
-2. For `family.start`, and for `family.end` when it is not null, find the gap below the first item at or above that key:
+2. For `family.start` and for `family.end`, find the gap below the first item at or above that key:
    1. Find the bucket of the key with a binary search over the bucket bounds.
    2. When the estimates of the bucket show that the edge is more than 25% of a share from the target, skip the edge.
       This reads no item.
@@ -306,7 +306,7 @@ continues. With no restriction, the planner logs nothing.
 
 **Unknown kinds.** For a kind that it does not know, `keyFamilyOf` returns undefined and logs a warning, and the split
 has no restriction. It must not throw, because the split would then never finish. The first release that has the option
-must have this rule. Then a later release can add a kind, and a rollback is safe.
+must have this rule. The same rule applies to an absent or empty delimiter. Then a later release can add a kind, and a rollback is safe.
 
 **The protocol level does not change.** An older partition stores the field, ignores it, and makes valid boundaries with
 less locality. Thus the field is a hint, as section 4.2.7 of `docs/agent-plans/2026-12-09-wire-protocol-version.md`
@@ -336,19 +336,27 @@ A target scans its own bucket and at most two more, one for each edge. The plann
 `min(3 * (N - 1), buckets) * 2K + 4N` items. Now it reads at most `min(N - 1, buckets) * 2K + 2N`. When families are
 smaller than a bucket, the edges are usually in the bucket of the target, and the planner reads no more items.
 
-An estimate, with 7.45 ms for each bucket scan (appendix E.3 of
-`docs/agent-plans/2026-10-31-item-size-facts-and-range-split.md`):
+`packages/fokosdb/test/storage-bench/split-planner.workerd-bench.ts` measures the planner in local workerd, over a range
+leaf with 300,000 small items in buckets of 2,048 items. A production run is not necessary, because the planner is
+synchronous code over local SQLite.
+
+| Families | `N` | Time, now | With the restriction | Items read, now | With the restriction | Cuts, now | With the restriction |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 37 items | 4 | 17 ms | 14 ms | 6,144 | 6,144 | 3 of 3 | 0 |
+| 37 items | 255 | 796 ms | 767 ms | 299,008 | 299,008 | 247 of 254 | 0 |
+| 12,000 items | 4 | 17 ms | 45 ms | 6,144 | 18,432 | 3 of 3 | 0 |
+| 12,000 items | 255 | 804 ms | 823 ms | 299,008 | 300,000 | 250 of 254 | 240 |
+
+The times change by some milliseconds from run to run, so a small difference has no meaning. In the last row, a share is
+about 1,180 items. A family of 12,000 items is then larger than 10 shares, so most cuts are necessary.
+
+The time is about 2.7 µs for each item read. This gives an estimate of the largest time, when each edge is in a bucket
+of its own and each bucket holds `2K` items:
 
 | Case | Now | Largest with the restriction |
 | --- | --- | --- |
-| 500 MiB, `N = 4` | 28 ms | about 73 ms |
-| 8 GiB, `N = 4` | 121 ms | about 166 ms |
-| 8 GiB, `N = 255` | 1.99 s | about 5.8 s |
-
-M1 must measure the planner in local workerd, with a `*.workerd-bench.ts` file that `pnpm bench:workerd` runs. It must
-measure `N = 4` and `N = 255`, with no restriction, with families smaller than a bucket, and with families larger than a
-bucket. The measured values then replace this table. A production run is not necessary, because the planner is
-synchronous code over local SQLite.
+| `N = 4` | about 33 ms | about 100 ms |
+| `N = 255`, with 762 buckets or more | about 2.8 s | about 8.4 s |
 
 A prototype in Node, with items in memory, `N = 4`, and `K = 2,048`, gave these results:
 
@@ -375,14 +383,13 @@ boundary does not depend on the restriction after the split, so existing boundar
 **`keyFamilyOf`:**
 
 - A parent and its children, `order#7` with `order#70`, and a sort key with fewer matches than `depth`.
-- An empty sort key, a binary sort key, a delimiter of two bytes, and a delimiter that gives a null end.
-- An unknown kind gives undefined and a warning.
+- An empty sort key, a binary sort key, a delimiter of two bytes, and a family with no successor.
+- An unknown kind and an empty delimiter give undefined and a warning.
 
 **`planBucketBoundaries`, property tests:**
 
 - With no `familyOf`, the boundaries and the read rows do not change (R4).
-- With random families and bucket layouts, the boundaries are equal to those of a reference planner that reads every
-  item (`test/range-planner-reference.ts`).
+- With random families and bucket layouts, the boundaries are equal to those of a reference rule that reads every item.
 - R2 holds with wrong bucket facts, and with a `familyOf` that gives random intervals (R6).
 - R3 holds, and the read rows stay in the limit of section 4.2.8.
 - With no key byte below the delimiter: a new random item of a family is on the same side of an edge as the family, and
