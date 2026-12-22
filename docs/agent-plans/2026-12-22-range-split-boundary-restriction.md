@@ -1,9 +1,9 @@
 # RFC — `boundaryRestriction`: range splits that keep related sort keys together
 
-**State:** Draft
+**State:** Implemented
 **Date:** 2026-12-22
 **Author:** Lambros
-**Status:** M1 and M2 are built. M3 is not built.
+**Status:** All milestones are built.
 
 ## Table of contents
 
