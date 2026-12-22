@@ -17,6 +17,7 @@ import {
 	type TopologyVersion,
 } from "./topology-codec.js";
 import type { FokosTopology } from "../protocol/sharding/route-context.js";
+import { validateIntegerOption } from "./route-context.js";
 import type { RoutingHash } from "../protocol/sharding/keys.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 
@@ -157,6 +158,9 @@ export function cutTopologyHint(entry: AnyEntry, position: number): void {
  * `refreshTimeoutMs`. A true answer records the start of the refresh.
  */
 function shouldRefresh(opts: FokosTopologyCacheOptions, key: string, entry: AnyEntry | undefined): boolean {
+	validateIntegerOption("topologyCache.refreshMs", opts.refreshMs, 0);
+	validateIntegerOption("topologyCache.refreshTimeoutMs", opts.refreshTimeoutMs, 1);
+	validateIntegerOption("topologyCache.fetchTimeoutMs", opts.fetchTimeoutMs, 1);
 	const now = (opts.platform ?? systemPlatform).now();
 	if (entry && now - entry.fetchedAt <= (opts.refreshMs ?? DEFAULT_REFRESH_MS)) {
 		return false;

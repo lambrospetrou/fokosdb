@@ -55,8 +55,15 @@ export function refOf(ctx: FokosPartitionRef): FokosPartitionRef {
 	return { partitionId: ctx.partitionId, doName: ctx.doName };
 }
 
-function invalid(option: string, value: unknown, message: string): FokosValidationError {
+export function invalidPartitionContextOption(option: string, value: unknown, message: string): FokosValidationError {
 	return new FokosValidationError(SHARDING_VALIDATION_CODES.partition_context_options_invalid, { message, attributes: { option, value } });
+}
+
+/** Throws when an option is present and is not an integer of at least `min`. */
+export function validateIntegerOption(option: string, value: number | undefined, min: number): void {
+	if (value !== undefined && (!Number.isSafeInteger(value) || value < min)) {
+		throw invalidPartitionContextOption(option, value, `${option} must be an integer of at least ${min}`);
+	}
 }
 
 /**
@@ -67,35 +74,35 @@ export const FOKOS_HASH_PARTITIONS_MAX = 65_000;
 
 export function validateTopology(topology: FokosTopology): void {
 	if (typeof topology.shardGroup !== "string" || topology.shardGroup.length === 0) {
-		throw invalid("shardGroup", topology.shardGroup, "shardGroup must be a non-empty string");
+		throw invalidPartitionContextOption("shardGroup", topology.shardGroup, "shardGroup must be a non-empty string");
 	}
 	if (topology.shardGroup.includes(SHARD_GROUP_SEPARATOR)) {
-		throw invalid("shardGroup", topology.shardGroup, `shardGroup must not contain "${SHARD_GROUP_SEPARATOR}"`);
+		throw invalidPartitionContextOption("shardGroup", topology.shardGroup, `shardGroup must not contain "${SHARD_GROUP_SEPARATOR}"`);
 	}
 	if (!Number.isInteger(topology.rootTreesN) || topology.rootTreesN < 1 || topology.rootTreesN > FOKOS_HASH_PARTITIONS_MAX) {
-		throw invalid("rootTreesN", topology.rootTreesN, `rootTreesN must be between 1 and ${FOKOS_HASH_PARTITIONS_MAX}`);
+		throw invalidPartitionContextOption("rootTreesN", topology.rootTreesN, `rootTreesN must be between 1 and ${FOKOS_HASH_PARTITIONS_MAX}`);
 	}
 	if (!Number.isInteger(topology.hashSplitN) || topology.hashSplitN < 2 || topology.hashSplitN > 255) {
-		throw invalid("hashSplitN", topology.hashSplitN, "hashSplitN must be between 2 and 255");
+		throw invalidPartitionContextOption("hashSplitN", topology.hashSplitN, "hashSplitN must be between 2 and 255");
 	}
 }
 
 export function validateRangeConfig(rangeConfig: FokosRangeConfig): void {
 	if (!Number.isInteger(rangeConfig.rangeSplitN) || rangeConfig.rangeSplitN < 2 || rangeConfig.rangeSplitN > 255) {
-		throw invalid("rangeSplitN", rangeConfig.rangeSplitN, "rangeSplitN must be between 2 and 255");
+		throw invalidPartitionContextOption("rangeSplitN", rangeConfig.rangeSplitN, "rangeSplitN must be between 2 and 255");
 	}
 	const { fromRoot, fromLeaf } = rangeConfig.rangeAncestors;
 	if (!Number.isInteger(fromRoot) || fromRoot < 0 || fromRoot > 10) {
-		throw invalid("rangeAncestors.fromRoot", fromRoot, "rangeAncestors.fromRoot must be between 0 and 10");
+		throw invalidPartitionContextOption("rangeAncestors.fromRoot", fromRoot, "rangeAncestors.fromRoot must be between 0 and 10");
 	}
 	if (!Number.isInteger(fromLeaf) || fromLeaf < 0 || fromLeaf > 10) {
-		throw invalid("rangeAncestors.fromLeaf", fromLeaf, "rangeAncestors.fromLeaf must be between 0 and 10");
+		throw invalidPartitionContextOption("rangeAncestors.fromLeaf", fromLeaf, "rangeAncestors.fromLeaf must be between 0 and 10");
 	}
 }
 
 export function validatePolicyVersion(policyVersion: number): void {
 	if (!Number.isSafeInteger(policyVersion) || policyVersion < 0) {
-		throw invalid("policyVersion", policyVersion, "policyVersion must be a non-negative integer");
+		throw invalidPartitionContextOption("policyVersion", policyVersion, "policyVersion must be a non-negative integer");
 	}
 }
 

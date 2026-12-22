@@ -503,19 +503,20 @@ export function resolveRetryOptions(retry: FokosDBRetryOptions | undefined): Rea
 const invalidOption = (option: string, value: number | string, message: string) =>
 	new FokosValidationError(VALIDATION_CODES.fokosdb_options_invalid, { message, attributes: { option, value } });
 
+/** Throws when an option is present and is not an integer of at least `min`. */
+function checkIntegerOption(option: string, value: number | undefined, min: number): void {
+	if (value !== undefined && (!Number.isSafeInteger(value) || value < min)) {
+		throw invalidOption(option, value, `${option} must be an integer of at least ${min}`);
+	}
+}
+
 function validateRetryOptions(retry: Required<FokosDBRetryOptions>): void {
-	if (!Number.isSafeInteger(retry.baseDelayMs) || retry.baseDelayMs < 1) {
-		throw invalidOption("retry.baseDelayMs", retry.baseDelayMs, "retry.baseDelayMs must be an integer of at least 1");
-	}
-	if (!Number.isSafeInteger(retry.maxDelayMs) || retry.maxDelayMs < 1) {
-		throw invalidOption("retry.maxDelayMs", retry.maxDelayMs, "retry.maxDelayMs must be an integer of at least 1");
-	}
+	checkIntegerOption("retry.baseDelayMs", retry.baseDelayMs, 1);
+	checkIntegerOption("retry.maxDelayMs", retry.maxDelayMs, 1);
 	if (retry.baseDelayMs >= retry.maxDelayMs) {
 		throw invalidOption("retry.baseDelayMs", retry.baseDelayMs, "retry.baseDelayMs must be less than retry.maxDelayMs");
 	}
-	if (retry.maxAttempts !== undefined && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
-		throw invalidOption("retry.maxAttempts", retry.maxAttempts, "retry.maxAttempts must be an integer of at least 1");
-	}
+	checkIntegerOption("retry.maxAttempts", retry.maxAttempts, 1);
 }
 
 /** An explicit target, or a key target with the sort key of an item. */
@@ -607,14 +608,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 			retry: resolveRetryOptions(options.retry),
 			partitionMigratingRetryDeadlineMs: options.partitionMigratingRetryDeadlineMs ?? PARTITION_MIGRATING_RETRY_DEADLINE_MS,
 		});
-		const deadlineMs = this.#options.partitionMigratingRetryDeadlineMs;
-		if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1) {
-			throw invalidOption(
-				"partitionMigratingRetryDeadlineMs",
-				deadlineMs,
-				"partitionMigratingRetryDeadlineMs must be an integer of at least 1",
-			);
-		}
+		checkIntegerOption("partitionMigratingRetryDeadlineMs", options.partitionMigratingRetryDeadlineMs, 1);
 		this.#limits = resolveLimits(policy.limits);
 		const { coordinatorRootsN } = this.#options.table;
 		if (!Number.isInteger(coordinatorRootsN) || coordinatorRootsN < 1 || coordinatorRootsN > FOKOS_HASH_PARTITIONS_MAX) {
@@ -631,13 +625,8 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 			);
 		}
 		this.#seedResolver = fokosDBRoutingHashSeedResolverOf(options.routingHashBaseSeed);
-		for (const option of ["topologyRefreshMs", "topologyRefreshTimeoutMs"] as const) {
-			const value = options[option];
-			const min = option === "topologyRefreshMs" ? 0 : 1;
-			if (value !== undefined && (!Number.isSafeInteger(value) || value < min)) {
-				throw invalidOption(option, value, `${option} must be an integer of at least ${min}`);
-			}
-		}
+		checkIntegerOption("topologyRefreshMs", options.topologyRefreshMs, 0);
+		checkIntegerOption("topologyRefreshTimeoutMs", options.topologyRefreshTimeoutMs, 1);
 		// The policy holds the fingerprint of the namespace of each role, from the frozen copy of the
 		// namespaces. A later change to the options object of the caller does not change a namespace.
 		const { namespaces } = this.#options;

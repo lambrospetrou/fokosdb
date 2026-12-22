@@ -10,7 +10,6 @@ const encoder = new TextEncoder();
  */
 export type KeyFamily = { start: FokosCompositeKey; end: FokosCompositeKey };
 
-/** Gives the family of an item. */
 export type KeyFamilyOf = (item: FokosCompositeKey) => KeyFamily;
 
 /**

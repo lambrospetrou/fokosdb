@@ -28,7 +28,6 @@ describe("resolveRuntimeConfig", () => {
 		[{ fallbackAlarmMs: 0 }, /fallbackAlarmMs must be an integer of at least 1/],
 		[{ fastPathDelayMs: -1 }, /fastPathDelayMs must be an integer of at least 0/],
 		[{ importPagesPerPass: 1.5 }, /importPagesPerPass must be an integer/],
-		[{ importPagesPerPass: Number.NaN }, /importPagesPerPass must be an integer/],
 		[{ hashArenaBytes: 1_019 }, /hashArenaBytes must be an integer of at least 1020/],
 		[{ rangeHierarchyMaxRows: 0 }, /rangeHierarchyMaxRows must be an integer of at least 1/],
 		[{ maxForwardRetries: -1 }, /maxForwardRetries must be an integer of at least 0/],
@@ -39,7 +38,11 @@ describe("resolveRuntimeConfig", () => {
 		expect(() => resolveRuntimeConfig(overrides)).toThrow(invariantFailure(detail));
 	});
 
-	it.each([0, 1, -0.1, 1.5, Number.NaN])("rejects a promotion Bloom false positive rate of %d", (rate) => {
+	it.each(Object.keys(DEFAULT_RUNTIME_CONFIG))("rejects NaN for %s", (key) => {
+		expect(() => resolveRuntimeConfig({ [key]: Number.NaN })).toThrow(invariantFailure(new RegExp(`${key} must be`)));
+	});
+
+	it.each([0, 1, -0.1, 1.5])("rejects a promotion Bloom false positive rate of %d", (rate) => {
 		expect(() => resolveRuntimeConfig({ promotionBloomFalsePositiveRate: rate })).toThrow(
 			invariantFailure(/promotionBloomFalsePositiveRate must be in \(0, 1\)/),
 		);

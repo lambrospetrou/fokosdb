@@ -87,7 +87,8 @@ export type SplitPlannerOptions = {
 /** The size above which a partition must split, from the policy of its kind, or 0 when it has no limit. */
 export function maxSplitBytes(identity: FokosPartitionIdentity, policy: FokosDBPolicy): number {
 	const maxSizeMb = (identity.kind === "hash" ? policy.hashSplitConditions : policy.rangeSplitConditions)?.maxSizeMb;
-	return (maxSizeMb ?? 0) * 1024 * 1024;
+	// A client of an older release can send NaN.
+	return (maxSizeMb || 0) * 1024 * 1024;
 }
 
 /**
@@ -435,8 +436,8 @@ export function planBucketBoundaries(
 		firstOf(read({ hk: item.hk, sk: KeyCodec.asKeyBytes(new Uint8Array([...item.sk, 0])) }, null, "asc"));
 	// Reads the unknown item of a scanned gap. It returns undefined when no such item exists, so the gap does not exist.
 	const resolve = (gap: ScannedGap): Gap | undefined => {
-		const lower = gap.lower === null ? itemBefore(gap.upper) : gap.lower;
-		const upper = gap.upper !== null ? gap.upper : gap.next === null ? null : firstOf(read(gap.next, null, "asc"));
+		const lower = gap.lower || itemBefore(gap.upper);
+		const upper = gap.upper || (gap.next && firstOf(read(gap.next, null, "asc")));
 		return lower !== null && upper !== null ? { lower, upper, estBelow: gap.estBelow } : undefined;
 	};
 	const isAfter = (gap: Gap, previous: Gap) => KeyCodec.compareComposite(gap.lower, previous.lower) > 0;
@@ -458,6 +459,7 @@ export function planBucketBoundaries(
 		return b < estBelowEnd.length && estBelowStart[b] < target ? b : -1;
 	};
 	const step = total / N;
+	const tolerance = step * FAMILY_TOLERANCE;
 	// The gaps of each bucket that the planner read. It reads each bucket at most one time. In the gaps
 	// of a bucket, `estBelow` increases, except at the end gap: its `estBelow` comes from the bucket
 	// facts, and wrong facts can make it smaller.
@@ -493,7 +495,6 @@ export function planBucketBoundaries(
 	};
 	// The gap below the first item at or above `key`, or undefined when a boundary cannot move from
 	// `target` to it: it does not exist, it is too far, or it is not after the previous boundary.
-	const tolerance = step * FAMILY_TOLERANCE;
 	const edgeAt = (key: FokosCompositeKey, target: number, previous: Gap | undefined): Gap | undefined => {
 		const b = firstIndex(buckets.length, (i) => KeyCodec.compareComposite(buckets[i].bound, key) > 0) - 1;
 		// The estimates of the bucket are enough to refuse a far edge, so its items are not read. After a

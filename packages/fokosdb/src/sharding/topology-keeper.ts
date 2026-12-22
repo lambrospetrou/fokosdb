@@ -24,7 +24,7 @@ import { FOKOS_PROTOCOL_LEVEL, type FokosProtocolField } from "../protocol/shard
 import { checkProtocolLevel } from "./protocol-level.js";
 import { asRoutingHash, compareRoutingHashes } from "./hash-primitives.js";
 import { PartitionIdHelper } from "./partition-id.js";
-import { validateTopology } from "./route-context.js";
+import { validateIntegerOption, validateTopology } from "./route-context.js";
 import { parseHashBody, RANGE_BODY_MAGIC, readBodyVersion, type HashTopologyView } from "./topology-codec.js";
 import type {
 	FokosTopologyAdminMethods,
@@ -265,16 +265,16 @@ export class FokosTopologyKeeper {
 	readonly #hashBodies = new Map<string, { etag: string; body: Uint8Array }>();
 
 	constructor(storage: DurableObjectStorage, opts: FokosTopologyKeeperOptions) {
+		validateIntegerOption("buildDelayMs", opts.buildDelayMs, 0);
+		validateIntegerOption("buildErrorRetryMs", opts.buildErrorRetryMs, 1);
+		validateIntegerOption("maxRangeBodyBytes", opts.maxRangeBodyBytes, 1);
+		validateIntegerOption("promotedListMax", opts.promotedListMax, 0);
+		validateIntegerOption("buildStepRows", opts.buildStepRows, 1);
 		this.#storage = storage;
 		this.#buildDelayMs = opts.buildDelayMs ?? DEFAULT_BUILD_DELAY_MS;
-		this.buildErrorRetryMs = Math.max(1, opts.buildErrorRetryMs ?? DEFAULT_BUILD_ERROR_RETRY_MS);
+		this.buildErrorRetryMs = opts.buildErrorRetryMs ?? DEFAULT_BUILD_ERROR_RETRY_MS;
 		this.#maxRangeBodyBytes = opts.maxRangeBodyBytes ?? DEFAULT_MAX_RANGE_BODY_BYTES;
 		this.#promotedListMax = opts.promotedListMax ?? DEFAULT_PROMOTED_LIST_MAX;
-		// A negative value or NaN makes each body a Bloom filter, and no error shows the bad option.
-		invariant(
-			Number.isSafeInteger(this.#promotedListMax) && this.#promotedListMax >= 0,
-			() => `fokos/topology-keeper: promotedListMax must be an integer of at least 0, got ${this.#promotedListMax}`,
-		);
 		this.#buildStepRows = opts.buildStepRows ?? DEFAULT_BUILD_STEP_ROWS;
 		this.#scheduleBuild = opts.scheduleBuild;
 		this.#platform = opts.platform ?? systemPlatform;
@@ -1122,6 +1122,8 @@ function noStore(status: number): Response {
  * a 304. Every other answer has `Cache-Control: no-store`.
  */
 export async function fokosTopologyEntrypointFetch(request: Request, opts: FokosTopologyEntrypointOptions): Promise<Response> {
+	validateIntegerOption("maxAgeS", opts.maxAgeS, 0);
+	validateIntegerOption("staleWhileRevalidateS", opts.staleWhileRevalidateS, 0);
 	const url = new URL(request.url);
 	const get = url.pathname === "/internal/v1/topology.Get";
 	if (!get && url.pathname !== "/internal/v1/topology.GetForRange") {

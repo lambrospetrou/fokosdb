@@ -178,7 +178,7 @@ partitions do not split by size. The value `0` selects no limit.
 
 | Field | Check |
 | --- | --- |
-| `maxSizeMb` | A finite number, when `boundaryRestriction` is present |
+| `maxSizeMb` | A finite number of at least 0. Required when `boundaryRestriction` is present |
 | `kind` | `"delimiter"` |
 | `delimiter` | A well-formed string or a `Uint8Array`, of 1 to 16 bytes. The policy travels in each request, so it must stay small |
 | `depth` | An integer from 1 to 255 |
@@ -366,17 +366,6 @@ of its own and each bucket holds `2K` items:
 | `N = 4` | about 33 ms | about 100 ms |
 | `N = 255`, with 762 buckets or more | about 2.8 s | about 8.4 s |
 
-A prototype in Node, with items in memory, `N = 4`, and `K = 2,048`, gave these results:
-
-| Case | Boundaries that cut a family, now | With the restriction | Items read, now | With the restriction |
-| --- | --- | --- | --- | --- |
-| 12,000 families of 1 to 60 children | 3 of 3 | 0 | 7,861 | 7,861 |
-| 30 families of 12,000 children | 2 of 3 | 0 | 10,525 | 22,989 |
-| One family of 80% of the slice | 3 of 3 | 3 | 10,780 | 10,780 |
-
-With small random slices and 2 to 5 children, the cuts went from 9,633 to 1,966 of 10,415 boundaries. Each family that
-was still cut was larger than half a share.
-
 #### 4.2.9 Deployment and rollback
 
 1. Deploy the release that has the option.
@@ -400,8 +389,8 @@ boundary does not depend on the restriction after the split, so existing boundar
 - With random families and bucket layouts, the boundaries are equal to those of a reference rule that reads every item.
 - R2 holds with wrong bucket facts, and with a `familyOf` that gives random intervals (R6).
 - R3 holds, and the read rows stay in the limit of section 4.2.8.
-- With no key byte below the delimiter: a new random item of a family is on the same side of an edge as the family, and
-  the returned cut families are exactly the families with items on two sides of a boundary.
+- No boundary is inside the interval of a family that it does not cut, so a later item stays with its family. The
+  returned cut families are exactly the families with items on two sides of a boundary.
 
 **Partitions:**
 

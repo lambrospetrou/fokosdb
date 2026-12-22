@@ -35,7 +35,7 @@ import {
 	resolveDescendantHashPartitionContext,
 	resolveRangePartitionContext,
 } from "./partition-id.js";
-import { refOf } from "./route-context.js";
+import { refOf, validateIntegerOption } from "./route-context.js";
 import type { FokosPartitionRef, FokosRangeConfig, FokosRouteContext, FokosTopology } from "../protocol/sharding/route-context.js";
 import { nextRoutingHash, storagePositionOf } from "./storage-position.js";
 import { FokosRouter, publicRouting } from "./router.js";
@@ -57,9 +57,9 @@ import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
 export type FokosRetryPolicy = {
 	/** Called after each failed attempt. `nextAttempt` is 2 for the first retry. */
 	shouldRetry(this: void, err: unknown, nextAttempt: number): boolean;
-	/** Default 100. Must be less than `maxDelayMs`, as `tryWhile` requires. */
+	/** An integer of at least 1. Default 100. Must be less than `maxDelayMs`, as `tryWhile` requires. */
 	baseDelayMs?: number;
-	/** Default 2_000. */
+	/** An integer of at least 1. Default 2_000. */
 	maxDelayMs?: number;
 };
 
@@ -562,6 +562,8 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 		// policy starts at the entry that the last miss gave.
 		let target = entry;
 		let fallbacks = 0;
+		validateIntegerOption("retry.baseDelayMs", policy?.baseDelayMs, 1);
+		validateIntegerOption("retry.maxDelayMs", policy?.maxDelayMs, 1);
 		const attempt = async (): Promise<T> => {
 			for (;;) {
 				try {
