@@ -62,6 +62,7 @@ describe("keyFamilyOf", () => {
 	it("gives no function for an absent restriction, and also warns for an unknown kind and for no delimiter", () => {
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 		expect(keyFamilyOf(undefined)).toBeUndefined();
+		expect(keyFamilyOf(null as never)).toBeUndefined();
 		expect(warn).not.toHaveBeenCalled();
 		expect(keyFamilyOf({ kind: "later" } as unknown as RangeBoundaryRestriction)).toBeUndefined();
 		expect(warn).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "later" }));
