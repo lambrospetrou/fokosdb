@@ -400,7 +400,7 @@ export type FokosTableOptions = {
 	hashSplitConditions?: SplitConditions;
 	/** The number of children of the next range split, from 2 to 255. It applies to later splits only. Default: 4. */
 	rangeSplitN?: number;
-	/** Default: `{ maxSizeMb: 500 }`. The default applies only when you give no object, so give `maxSizeMb` with `boundaryRestriction`. */
+	/** Default: `{ maxSizeMb: 500 }`. `boundaryRestriction` needs `maxSizeMb`. */
 	rangeSplitConditions?: RangeSplitConditions;
 	/**
 	 * The ancestors that a new range child keeps, part of responses too for ancestors to learn about splits.
@@ -494,6 +494,14 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	validateSplitConditions("hashSplitConditions", hashSplitConditions, invalid);
 	validateSplitConditions("rangeSplitConditions", rangeSplitConditions, invalid);
 	if (rangeSplitConditions.boundaryRestriction !== undefined) {
+		// Without it, the range partitions have no size limit, which is easy to miss. The value 0 selects no limit.
+		if (typeof rangeSplitConditions.maxSizeMb !== "number") {
+			throw invalid(
+				"rangeSplitConditions.maxSizeMb",
+				rangeSplitConditions.maxSizeMb,
+				"rangeSplitConditions.maxSizeMb must be provided with boundaryRestriction",
+			);
+		}
 		const boundaryRestriction = checkedBoundaryRestriction(rangeSplitConditions.boundaryRestriction, invalid);
 		rangeSplitConditions = { ...rangeSplitConditions, boundaryRestriction };
 	}

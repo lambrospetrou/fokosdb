@@ -411,7 +411,9 @@ describe("createTableConfig — defaults", () => {
 		["depth", { kind: "delimiter", delimiter: "#", depth: 256 }],
 		["depth", { kind: "delimiter", delimiter: "#", depth: "1" }],
 	])("rejects a boundaryRestriction with an invalid %s: %j", (field, boundaryRestriction) => {
-		expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction: boundaryRestriction as never } }))).toThrow(
+		expect(() =>
+			createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: 200, boundaryRestriction: boundaryRestriction as never } })),
+		).toThrow(
 			expect.objectContaining({
 				code: "partition_context_options_invalid",
 				attributes: expect.objectContaining({ option: `rangeSplitConditions.boundaryRestriction.${field}` }),
@@ -419,9 +421,28 @@ describe("createTableConfig — defaults", () => {
 		);
 	});
 
+	it("needs maxSizeMb with boundaryRestriction, and accepts 0 for no size limit", () => {
+		const boundaryRestriction = { kind: "delimiter", delimiter: "#", depth: 1 } as const;
+		for (const maxSizeMb of [undefined, null]) {
+			expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: maxSizeMb as never, boundaryRestriction } }))).toThrow(
+				expect.objectContaining({
+					code: "partition_context_options_invalid",
+					attributes: expect.objectContaining({ option: "rangeSplitConditions.maxSizeMb" }),
+				}),
+			);
+		}
+		// @ts-expect-error The type also needs maxSizeMb.
+		expect(() => createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction } }))).toThrow(/maxSizeMb must be provided/);
+		const cfg = createTableConfig(makeOpts({ rangeSplitConditions: { maxSizeMb: 0, boundaryRestriction } }));
+		expect(cfg.policy.rangeSplitConditions).toEqual({ maxSizeMb: 0, boundaryRestriction });
+		expect(createTableConfig(makeOpts({ rangeSplitConditions: {} })).policy.rangeSplitConditions).toEqual({});
+	});
+
 	it("copies a delimiter that is a view of a large buffer, so a request does not carry the buffer", () => {
 		const delimiter = new Uint8Array(64 * 1024).fill(7).subarray(100, 102);
-		const cfg = createTableConfig(makeOpts({ rangeSplitConditions: { boundaryRestriction: { kind: "delimiter", delimiter, depth: 1 } } }));
+		const cfg = createTableConfig(
+			makeOpts({ rangeSplitConditions: { maxSizeMb: 200, boundaryRestriction: { kind: "delimiter", delimiter, depth: 1 } } }),
+		);
 		const stored = cfg.policy.rangeSplitConditions.boundaryRestriction!.delimiter as Uint8Array;
 		expect(stored).toEqual(Uint8Array.of(7, 7));
 		expect(stored.buffer.byteLength).toBe(2);

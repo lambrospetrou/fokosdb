@@ -29,14 +29,18 @@ export type RangeBoundaryRestriction = {
 	depth: number;
 };
 
-export type RangeSplitConditions = SplitConditions & {
-	/**
-	 * Keeps related sort keys together, for example an order and its lines. A range split puts a boundary
-	 * between two families when it can keep the children balanced, and cuts a family when it cannot. So
-	 * do not use it for correctness. It does not apply to a GSI.
-	 */
-	boundaryRestriction?: RangeBoundaryRestriction;
-};
+export type RangeSplitConditions =
+	| (SplitConditions & { boundaryRestriction?: undefined })
+	| {
+			/** The size in megabytes that makes the partition split. `0` is no limit. */
+			maxSizeMb: number;
+			/**
+			 * Keeps related sort keys together, for example an order and its lines. A range split puts a boundary
+			 * between two families when it can keep the children balanced, and cuts a family when it cannot. So
+			 * do not use it for correctness. It does not apply to a GSI.
+			 */
+			boundaryRestriction: RangeBoundaryRestriction;
+	  };
 
 /** One table configuration: what `FokosRouter` is built from. */
 export type FokosDBTableConfig = {

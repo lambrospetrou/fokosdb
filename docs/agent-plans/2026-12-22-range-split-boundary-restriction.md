@@ -161,20 +161,24 @@ export type RangeBoundaryRestriction = {
 	depth: number;
 };
 
-export type RangeSplitConditions = SplitConditions & { boundaryRestriction?: RangeBoundaryRestriction };
+export type RangeSplitConditions =
+	| (SplitConditions & { boundaryRestriction?: undefined })
+	| { maxSizeMb: number; boundaryRestriction: RangeBoundaryRestriction };
 ```
 
 `rangeSplitConditions` of the policy and of the table options uses `RangeSplitConditions`. `hashSplitConditions` keeps
 `SplitConditions`, because a hash split never separates the sort keys of one hash key. With no restriction, the field is
 absent from the policy.
 
-The default `{ maxSizeMb: 500 }` applies only when the table gives no `rangeSplitConditions`. A table that gives only
-`boundaryRestriction` has no size limit, so its range partitions do not split by size.
+The default `{ maxSizeMb: 500 }` applies only when the table gives no `rangeSplitConditions`. Thus `boundaryRestriction`
+needs `maxSizeMb`. Without this rule, a table that gives only `boundaryRestriction` has no size limit, and its range
+partitions do not split by size. The value `0` selects no limit.
 
 `createTableConfig` throws `partition_context_options_invalid` when a check fails:
 
 | Field | Check |
 | --- | --- |
+| `maxSizeMb` | A number, when `boundaryRestriction` is present |
 | `kind` | `"delimiter"` |
 | `delimiter` | A well-formed string or a `Uint8Array`, of 1 to 16 bytes. The policy travels in each request, so it must stay small |
 | `depth` | An integer from 1 to 255 |
