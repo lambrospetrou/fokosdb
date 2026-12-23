@@ -1,46 +1,20 @@
 /**
  * A `FokosDBPartitionDO` that uses the fake snapshot API of `fake-snapshots.ts`, with the custom operations
- * of the tests. It applies a scheduled restore before the production constructor runs, and its test
- * controls call the same `ctx.storage` methods that the production code calls.
+ * of the tests. Its test controls call the same `ctx.storage` methods that the production code calls.
  */
 import { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { FokosShardingAction, FokosShardingActions } from "../../src/protocol/sharding/control.js";
 import type { FokosRuntimeConfigOverrides } from "../../src/sharding/runtime-config.js";
 import { testCustomOperations } from "../custom-ops.js";
-import { installFakeSnapshots, type FakeSnapshotHandle } from "./fake-snapshots.js";
-
-type SnapshotStorage = {
-	snapshot(): Promise<FakeSnapshotHandle>;
-	onNextSessionRestore(target: FakeSnapshotHandle, options?: { kvData?: Record<string, unknown> }): Promise<string>;
-};
-
-/**
- * The test settings of one partition, by DO name. They are in the module, because a restart makes a new
- * instance. `snapshot`, `restore`, and `fokosRpc` run in the place of `snapshot()`, `onNextSessionRestore()`, and
- * the control RPC. Each one gets the call that it replaces.
- */
-export type SnapshotTestSettings = {
-	runtimeConfig?: FokosRuntimeConfigOverrides;
-	snapshot?: (take: () => Promise<FakeSnapshotHandle>) => Promise<FakeSnapshotHandle>;
-	restore?: (schedule: () => Promise<string>) => Promise<string>;
-	fokosRpc?: (action: FokosShardingAction, run: () => Promise<unknown>) => Promise<unknown>;
-};
-export const snapshotTestSettings = new Map<string, SnapshotTestSettings>();
+import type { FakeSnapshotHandle } from "./fake-snapshots.js";
+import { installSnapshotControls, snapshotTestSettings, type SnapshotStorage } from "./snapshot-controls.js";
 
 export class SnapshotPartitionDO extends FokosDBPartitionDO {
 	/** Tells a restarted instance from the earlier one. */
 	readonly instanceId = crypto.randomUUID();
 
 	constructor(ctx: DurableObjectState, env: Env) {
-		installFakeSnapshots(ctx);
-		const { storage } = ctx as unknown as { storage: SnapshotStorage };
-		const take = storage.snapshot.bind(storage);
-		storage.snapshot = () => snapshotTestSettings.get(ctx.id.name!)?.snapshot?.(take) ?? take();
-		const restore = storage.onNextSessionRestore.bind(storage);
-		storage.onNextSessionRestore = (target, options) => {
-			const schedule = () => restore(target, options);
-			return snapshotTestSettings.get(ctx.id.name!)?.restore?.(schedule) ?? schedule();
-		};
+		installSnapshotControls(ctx);
 		super(ctx, env);
 	}
 

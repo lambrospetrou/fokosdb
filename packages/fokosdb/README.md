@@ -365,8 +365,8 @@ The `copy` field of `db.admin.repartition` replaces this setting for one reparti
 
 > [!NOTE]
 > Snapshots of Durable Objects are experimental, and Cloudflare does not yet accept a deploy with their
-> compatibility flag. A partition that has no snapshots uses `pages` for each setting. A transaction
-> coordinator and a materialization Durable Object always use `pages`.
+> compatibility flag. A partition that has no snapshots uses `pages` for each setting. Transaction
+> coordinators have the same setting. A materialization Durable Object always uses `pages`.
 >
 > A snapshot copies the whole database. If your subclass has tables of its own, each new partition gets
 > a full copy of them, and FokosDB does not delete those rows.
