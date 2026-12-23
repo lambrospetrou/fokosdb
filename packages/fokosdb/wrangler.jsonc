@@ -57,6 +57,10 @@
 			"new_sqlite_classes": ["BenchRawWriteDO", "GroupCommitPartitionDO"],
 			"tag": "v8",
 		},
+		{
+			"new_sqlite_classes": ["SnapshotTransactionCoordinatorDO"],
+			"tag": "v9",
+		},
 	],
 	"durable_objects": {
 		"bindings": [
@@ -143,6 +147,10 @@
 			{
 				"class_name": "GroupCommitPartitionDO",
 				"name": "GROUP_COMMIT_PARTITION_DO",
+			},
+			{
+				"class_name": "SnapshotTransactionCoordinatorDO",
+				"name": "SNAPSHOT_TRANSACTION_COORDINATOR_DO",
 			},
 		],
 	},

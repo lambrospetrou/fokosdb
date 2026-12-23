@@ -381,8 +381,8 @@ await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName:
 
 > [!NOTE]
 > Snapshots of Durable Objects are experimental, and Cloudflare accepts a deploy with their
-> compatibility flag from some users only. A partition that has no snapshots uses `pages` for each setting. A transaction
-> coordinator and a materialization Durable Object always use `pages`.
+> compatibility flag from some users only. A partition that has no snapshots uses `pages` for each setting. Transaction
+> coordinators have the same setting. A materialization Durable Object always uses `pages`.
 >
 > A snapshot copies the whole database. If your subclass has tables of its own, each new partition gets
 > a full copy of them, and FokosDB does not delete those rows.

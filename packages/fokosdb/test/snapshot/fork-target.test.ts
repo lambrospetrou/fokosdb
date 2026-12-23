@@ -6,7 +6,6 @@ import { afterEach, describe, it, vi } from "vitest";
 import type { RepartitionKind } from "../../src/protocol/sharding/control.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 import { PartitionStore, type ItemLinkId } from "../../src/shared/partition/partition-store.js";
-import type { FokosRuntimeConfigOverrides } from "../../src/sharding/runtime-config.js";
 import { FOKOS_KV_KEYS, FokosShardingStore } from "../../src/sharding/sharding-store.js";
 import { refOf } from "../../src/sharding/route-context.js";
 import { selfCheckViolations } from "../inspect.js";
@@ -16,17 +15,13 @@ import { HOT, makeCase, makeSource, put } from "./cases.js";
 import { Fork, on, type ForkTarget } from "./fork-harness.js";
 import { errorOf, restart, snapshotStub } from "./helpers.js";
 import { fokosOf } from "../fokos-of.js";
-import { snapshotTestSettings } from "./snapshot-partition-do.js";
+import { configure, snapshotTestSettings } from "./snapshot-controls.js";
 
 const FAR_MS = 4_000_000_000_000;
 
 afterEach(() => {
 	snapshotTestSettings.clear();
 });
-
-function configure(target: ForkTarget, runtimeConfig: FokosRuntimeConfigOverrides): void {
-	snapshotTestSettings.set(target.ctx.doName, { ...snapshotTestSettings.get(target.ctx.doName), runtimeConfig });
-}
 
 describe.each<RepartitionKind>(["hash_split", "range_split", "key_promotion"])("a target of a %s by snapshot", (kind) => {
 	it("has the same rows as after a page copy, and serves its slice after the cutover", async ({ expect }) => {
@@ -37,7 +32,7 @@ describe.each<RepartitionKind>(["hash_split", "range_split", "key_promotion"])("
 
 		for (const [i, target] of fork.targets.entries()) {
 			// Small steps, and no headroom, so the background trim deletes each foreign row.
-			configure(target, { prepareTrimMaxBytes: 0, prepareStepRows: 7, trimStepRows: 5, fastPathDelayMs: 1 });
+			configure(target.ctx, { runtimeConfig: { prepareTrimMaxBytes: 0, prepareStepRows: 7, trimStepRows: 5, fastPathDelayMs: 1 } });
 			expect(await target.schedule(snapshot)).toBe("restarted");
 			expect(await target.status()).toBe("restored");
 			await target.awaitPrepared();
@@ -108,7 +103,7 @@ async function startHashSplit(count = 12, opts?: PartitionOptions) {
 describe("the prepare steps and the trim", () => {
 	it("deletes no item before the cutover when the target is far below its size limit", async ({ expect }) => {
 		const { fork, target } = await startHashSplit();
-		configure(target, { prepareTrimMaxBytes: 1e9, prepareTrimPercent: 20 });
+		configure(target.ctx, { runtimeConfig: { prepareTrimMaxBytes: 1e9, prepareTrimPercent: 20 } });
 		await target.schedule(await fork.snapshot());
 		await target.awaitPrepared();
 		expect(await on(target.ctx.doName, (_i, s) => [...s.storage.sql.exec(`SELECT 1 FROM items`)].length)).toBe(12);
@@ -121,7 +116,7 @@ describe("the prepare steps and the trim", () => {
 			storage.sql.exec(`CREATE TABLE ballast (data BLOB)`);
 			storage.sql.exec(`INSERT INTO ballast VALUES (zeroblob(2100000))`);
 		});
-		configure(target, { prepareTrimMaxBytes: 20_000, prepareStepRows: 10, trimStepRows: 10 });
+		configure(target.ctx, { runtimeConfig: { prepareTrimMaxBytes: 20_000, prepareStepRows: 10, trimStepRows: 10, fastPathDelayMs: 50 } });
 		await target.schedule(await fork.snapshot());
 		await target.awaitPrepared();
 		const { trim } = await target.records();
@@ -276,7 +271,7 @@ describe("the prepare steps and the trim", () => {
 		});
 		const fork = await Fork.start(source, "key_promotion", HOT);
 		const [target] = fork.targets;
-		configure(target, { prepareTrimMaxBytes: 0, trimStepRows: 2_048, fastPathDelayMs: 1 });
+		configure(target.ctx, { runtimeConfig: { prepareTrimMaxBytes: 0, trimStepRows: 2_048, fastPathDelayMs: 1 } });
 		await target.schedule(await fork.snapshot());
 		await target.awaitPrepared();
 		const buckets = async () =>
@@ -319,7 +314,7 @@ describe("the fork action", () => {
 		const { fork, target } = await startHashSplit();
 		const snapshot = await fork.snapshot();
 		const lost = fork.targets[1];
-		configure(lost, { notCutOverRetryMs: 1 });
+		configure(lost.ctx, { runtimeConfig: { notCutOverRetryMs: 1 } });
 		await lost.schedule(snapshot);
 		await lost.awaitPrepared();
 		await target.schedule(snapshot);
@@ -378,10 +373,10 @@ describe("the fork action", () => {
 		const { fork, target } = await startHashSplit();
 		const snapshot = await fork.snapshot();
 		const lost = new Error("Network connection lost.");
-		snapshotTestSettings.set(target.ctx.doName, { restore: () => Promise.reject(lost) });
+		configure(target.ctx, { restore: () => Promise.reject(lost) });
 		expect(await target.schedule(snapshot)).toBe("restarted");
 		expect(await target.status()).toBe("not_landed");
-		snapshotTestSettings.set(target.ctx.doName, {
+		configure(target.ctx, {
 			restore: async (schedule) => {
 				await schedule();
 				throw lost;
@@ -397,7 +392,7 @@ describe("the fork action", () => {
 		const { fork, target } = await startHashSplit();
 		const snapshot = await fork.snapshot();
 		const events: string[] = [];
-		snapshotTestSettings.set(target.ctx.doName, {
+		configure(target.ctx, {
 			restore: async (schedule) => {
 				events.push("schedule");
 				await scheduler.wait(200);

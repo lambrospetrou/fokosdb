@@ -22,7 +22,7 @@ import type {
 	RouteKey,
 } from "../sharding/runtime-types.js";
 import type { FokosEnvelope } from "../protocol/sharding/envelope.js";
-import type { FokosShardingRpc } from "../sharding/repartition-types.js";
+import type { FokosShardingRpc, MigrationForkHost } from "../sharding/repartition-types.js";
 import type { FokosShardingAction, FokosShardingActions } from "../protocol/sharding/control.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
 import { FokosShardingClient, dropCallCost, type FokosRetryPolicy } from "../sharding/client.js";
@@ -570,6 +570,9 @@ const sqlMigrations: SQLSchemaMigration[] = [
 	},
 ];
 
+/** Each table of the ledger. `(routing_hash, transaction_id)` leads the primary key of each one. */
+const LEDGER_TABLES = ["tc_items", "tc_participants", "tc_answer_chunks", "tc_results", "tc_result_chunks", "tc_state"] as const;
+
 export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implements CoordinatorRpc {
 	/** The sharding runtime: identity, routing, splits, and the alarm. The pool grows by hash splits. */
 	protected readonly fokos: FokosShardingRuntime<FokosDBPolicy, CoordinatorOps>;
@@ -691,10 +694,11 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	 * it takes no route context and creates no identity. A coordinator with no identity has no
 	 * transactions.
 	 *
-	 * The list holds the rows of this coordinator as stored, so a coordinator that split can show copies
-	 * of transactions that a child now owns. The sections of one page are one snapshot: each read after
-	 * the alarm read is synchronous. `selfCheck` and a lookup by `transactionId` alone read whole tables
-	 * in one synchronous call, so the coordinator serves no other request until it ends.
+	 * The list holds the rows of this coordinator as stored, so a coordinator that split, and a child that
+	 * restored a snapshot of it, can show copies of transactions that another coordinator owns. The
+	 * sections of one page are one snapshot: each read after the alarm read is synchronous. `selfCheck`
+	 * and a lookup by `transactionId` alone read whole tables in one synchronous call, so the coordinator
+	 * serves no other request until it ends.
 	 */
 	async fokosInspect(req: FokosInspectRequest): Promise<FokosInspectResponse> {
 		checkProtocolLevel(req);
@@ -992,9 +996,10 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 						);
 					}
 				},
+				fork: this.forkHost(),
 			},
 			// Every child has acknowledged its import, so the rows of this router are old copies.
-			cleanupSourceStep: () => this.deleteMigratedRowsStep(),
+			cleanupSourceStep: () => this.deleteLedgerRange(null, null, { rows: this.config().sweepBatchRows, bytes: Infinity }),
 			jobs: [
 				{
 					name: JOB_TX_RECOVERY,
@@ -1022,13 +1027,14 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 
 	/**
 	 * True when this coordinator drives its own transactions. A router owns no token, a target that
-	 * still imports holds an incomplete ledger, and a fenced coordinator makes no transition.
+	 * still imports holds an incomplete ledger, and a fenced coordinator makes no transition. The targets of
+	 * a split that copy a snapshot already hold the same ledger, so a transition here would be lost.
 	 */
 	private canDriveLocally(lifecycle: FokosLifecycle): boolean {
 		if (!this.fokos.initialized()) {
 			return false;
 		}
-		if (lifecycle.destroying || lifecycle.role === "router") {
+		if (lifecycle.destroying || lifecycle.writesPaused || lifecycle.role === "router") {
 			return false;
 		}
 		return lifecycle.import === null || lifecycle.import.state === "active" || lifecycle.import.state === "imported";
@@ -1044,15 +1050,18 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 
 	/**
 	 * One durable transition of the state machine. The ownership test runs in the same synchronous
-	 * block as the write, so a split cannot cut over between them. After a cutover the target owns the
-	 * token, and it pulls the rows of this coordinator after the cutover, so it receives the last state
-	 * this coordinator wrote. A transition here would be lost, so it writes nothing and throws
+	 * block as the write, so a split cannot cut over between them. The target gets the last state that this
+	 * coordinator wrote: it pulls the rows after the cutover, or it restores a snapshot from after the start
+	 * of the write pause. A transition after that would be lost, so it writes nothing and throws
 	 * `partition_migrating`. The client retries with the same token, and the target resumes the
 	 * transaction from its copy of the row.
+	 *
+	 * The other writes of a drive, for example a prepare answer, need no test. When the target does not get
+	 * one of them, it sends the call again, and each participant answers a repeated call.
 	 */
 	private transition<T>(idempotencyToken: string, write: () => T): T {
 		return this.ctx.storage.transactionSync(() => {
-			if (!this.fokos.owns(tokenKey(idempotencyToken))) {
+			if (!this.fokos.writableCheck()(tokenKey(idempotencyToken))) {
 				throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
 					message: "the transaction coordinator split, retry with the same clientRequestToken",
 					attributes: { idempotencyToken },
@@ -2597,26 +2606,86 @@ export class FokosDBTransactionCoordinatorDO extends DurableObject<Env> implemen
 	}
 
 	/**
-	 * One bounded step of the cleanup of a split source. Returns true when no ledger row is left. Each step
-	 * deletes the first `sweepBatchRows` transactions in primary-key order. All tables lead with
-	 * `(routing_hash, transaction_id)`, so each delete is one key range of its table.
+	 * The part of a target that starts from a snapshot of its source, which has the whole ledger. The jobs
+	 * find an open transaction with no test of its owner, so `fixStep` deletes the open transactions of the
+	 * other coordinators before this one drives any. A terminal copy only uses space, so the trim deletes it
+	 * later, or the `idempotency_sweep` job does. Each step deletes the first rows that are left, so its
+	 * cursor holds no position.
 	 */
-	private deleteMigratedRowsStep(): boolean {
+	private forkHost(): MigrationForkHost {
+		const cursorOf = (done: boolean) => (done ? null : "more");
+		return {
+			// `canRepartition` refuses each promotion.
+			promotionBytes: () => 0,
+			fixStep: (_cursor, { interval }) => ({ nextCursor: cursorOf(this.deleteForeignOpenTransactions(interval)) }),
+			trimStep: (_cursor, { interval: { start, end }, budget }) => {
+				const done =
+					this.deleteLedgerRange(null, start.routingHash, budget) &&
+					(end === null || this.deleteLedgerRange(end.routingHash, null, budget));
+				return { nextCursor: cursorOf(done), foreignRowsLeft: !done };
+			},
+		};
+	}
+
+	/** Deletes up to `sweepBatchRows` open transactions outside `interval`. Returns true when none is left. */
+	private deleteForeignOpenTransactions({ start, end }: FokosStorageInterval): boolean {
 		const sql = this.ctx.storage.sql;
-		const last = tryOne(
-			sql.exec<{ routing_hash: ArrayBuffer; transaction_id: string }>(
-				`SELECT routing_hash, transaction_id FROM tc_state ORDER BY routing_hash, transaction_id LIMIT 1 OFFSET ?`,
-				this.config().sweepBatchRows - 1,
-			),
-		);
-		for (const table of ["tc_items", "tc_participants", "tc_answer_chunks", "tc_results", "tc_result_chunks", "tc_state"]) {
-			if (last === undefined) {
-				sql.exec(`DELETE FROM ${table}`);
-			} else {
-				sql.exec(`DELETE FROM ${table} WHERE (routing_hash, transaction_id) <= (?, ?)`, last.routing_hash, last.transaction_id);
+		const { sweepBatchRows } = this.config();
+		// The index holds only the open transactions, and its entries end with the primary key.
+		const rows = sql
+			.exec<{ routing_hash: ArrayBuffer; transaction_id: string }>(
+				`SELECT routing_hash, transaction_id FROM tc_state INDEXED BY idx_tc_state_recovery
+				  WHERE completed_at IS NULL AND (routing_hash < ?1 OR routing_hash >= ?2) LIMIT ?3`,
+				start.routingHash,
+				end?.routingHash ?? null,
+				sweepBatchRows,
+			)
+			.toArray();
+		for (const row of rows) {
+			for (const table of LEDGER_TABLES) {
+				sql.exec(`DELETE FROM ${table} WHERE routing_hash = ? AND transaction_id = ?`, row.routing_hash, row.transaction_id);
 			}
 		}
-		return !exists(sql.exec(`SELECT 1 FROM tc_state LIMIT 1`));
+		return rows.length < sweepBatchRows;
+	}
+
+	/**
+	 * Deletes the first transactions of the routingHash range `[start, end)`, where null is unbounded. It
+	 * stops after `budget.rows` transactions, or after the one that reaches `budget.bytes` of results. All
+	 * tables lead with `(routing_hash, transaction_id)`, so each delete is one key range of its table.
+	 * Returns true when no transaction of the range is left.
+	 */
+	private deleteLedgerRange(start: Uint8Array | null, end: Uint8Array | null, budget: { rows: number; bytes: number }): boolean {
+		const sql = this.ctx.storage.sql;
+		// The empty blob sorts before each routingHash.
+		const from = start ?? new Uint8Array(0);
+		let rows = 0;
+		let bytes = 0;
+		let last: { routing_hash: ArrayBuffer; transaction_id: string } | undefined;
+		for (const row of sql.exec<{ routing_hash: ArrayBuffer; transaction_id: string; bytes: number }>(
+			`SELECT routing_hash, transaction_id, image_bytes_stored + IFNULL(octet_length(results_json), 0) AS bytes FROM tc_state
+			  WHERE routing_hash >= ? ${end === null ? "" : "AND routing_hash < ?"} ORDER BY routing_hash, transaction_id LIMIT ?`,
+			...(end === null ? [from] : [from, end]),
+			budget.rows,
+		)) {
+			rows++;
+			bytes += row.bytes;
+			last = row;
+			if (bytes >= budget.bytes) {
+				break;
+			}
+		}
+		if (last !== undefined) {
+			for (const table of LEDGER_TABLES) {
+				sql.exec(
+					`DELETE FROM ${table} WHERE routing_hash >= ? AND (routing_hash, transaction_id) <= (?, ?)`,
+					from,
+					last.routing_hash,
+					last.transaction_id,
+				);
+			}
+		}
+		return rows < budget.rows && bytes < budget.bytes;
 	}
 
 	private loadStateRow(routingHash: RoutingHash, transactionId: string): TcStateRow | undefined {

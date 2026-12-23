@@ -183,7 +183,10 @@ export type TransactionCoordinatorDOConfig = Readonly<{
 	 * retry wait and one RPC. It must be below the alarm time limit.
 	 */
 	alarmRecoveryBudgetMs: number;
-	/** The rows that one step of the idempotency sweep and one step of the source cleanup read. */
+	/**
+	 * The transactions that one step reads: a step of the idempotency sweep, of the source cleanup, or of
+	 * the delete of the foreign open transactions in a restored snapshot.
+	 */
 	sweepBatchRows: number;
 	/**
 	 * The transactions in one `DELETE` statement of the idempotency sweep. Each transaction binds two

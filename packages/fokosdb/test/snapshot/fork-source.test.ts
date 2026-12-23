@@ -22,15 +22,8 @@ import { CUT_OVER, FINISHED, makePartition, TestPartition } from "../partition-d
 import { HOT, makeCase, makeSource, put } from "./cases.js";
 import { on } from "./fork-harness.js";
 import { restart, snapshotStub } from "./helpers.js";
-import { snapshotTestSettings, type SnapshotTestSettings } from "./snapshot-partition-do.js";
+import { configure, holdSnapshot, snapshotTestSettings, type SnapshotTestSettings } from "./snapshot-controls.js";
 
-const FAST: FokosRuntimeConfigOverrides = {
-	fallbackAlarmMs: 20,
-	fastPathDelayMs: 1,
-	sourceRetryBaseMs: 5,
-	sourceRetryMaxMs: 20,
-	forkCallTimeoutMs: 500,
-};
 const WAIT = { timeout: 10_000, interval: 10 };
 const PAUSED = { writesPaused: true };
 /** A target with these settings deletes each foreign item before the cutover. */
@@ -44,24 +37,6 @@ afterEach(() => {
 	snapshotTestSettings.clear();
 	vi.restoreAllMocks();
 });
-
-function configure(part: TestPartition, settings: SnapshotTestSettings): void {
-	const current = snapshotTestSettings.get(part.doName);
-	snapshotTestSettings.set(part.doName, {
-		...current,
-		...settings,
-		runtimeConfig: { ...FAST, ...current?.runtimeConfig, ...settings.runtimeConfig },
-	});
-}
-
-/** Holds the source in `copying`, until the test calls the function that it returns. */
-function holdSnapshot(source: TestPartition): () => void {
-	let held = true;
-	configure(source, { snapshot: async (take) => (held ? await Promise.reject(new Error("The test holds the snapshot.")) : await take()) });
-	return () => {
-		held = false;
-	};
-}
 
 /** The present instance of a partition. A restore restarts a target, and that breaks each older stub. */
 function current(part: TestPartition): TestPartition {
