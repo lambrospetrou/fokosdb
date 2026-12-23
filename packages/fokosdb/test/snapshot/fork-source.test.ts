@@ -147,6 +147,46 @@ describe.each<RepartitionKind>(["hash_split", "range_split", "key_promotion"])("
 	});
 });
 
+describe("the tables of a subclass", () => {
+	it("deletes the rows that an earlier split left on the source of a second split", async ({ expect }) => {
+		const keys = Array.from({ length: 40 }, (_, i) => `k${i}`);
+		const { source } = await makeTable(keys);
+		await on(source.doName, (_i, { storage }) => {
+			storage.sql.exec(`CREATE TABLE audit (hk TEXT PRIMARY KEY)`);
+			keys.forEach((hk) => storage.sql.exec(`INSERT INTO audit VALUES (?)`, hk));
+		});
+		const auditOf = async (part: TestPartition) =>
+			await on(part.doName, (_i, s) => [...s.storage.sql.exec(`SELECT hk FROM audit`).raw<string[]>()].map(([hk]) => hk).sort());
+		const split = async (part: TestPartition) => {
+			await start(part, "hash_split", "snapshot");
+			await awaitState(expect, part, FINISHED);
+			const children = (await current(part).children()).map(current);
+			for (const child of children) {
+				await vi.waitFor(async () => expect(await child.status()).toMatchObject({ import: null, trim: null }), WAIT);
+			}
+			return children;
+		};
+
+		// The class has no cleanup yet, so each child keeps all the rows.
+		const [child] = await split(source);
+		expect(await auditOf(child)).toEqual([...keys].sort());
+		for (const grandchild of child.hashChildren()) {
+			configure(grandchild, {
+				trimStep: ({ owns }, { sql }) => {
+					const foreign = [...sql.exec(`SELECT hk FROM audit`).raw<string[]>()].filter(([hk]) => !owns({ hashKey: hk, sortKey: "s" }));
+					foreign.forEach(([hk]) => sql.exec(`DELETE FROM audit WHERE hk = ?`, hk));
+					return null;
+				},
+			});
+		}
+		for (const grandchild of await split(child)) {
+			const items = await on(grandchild.doName, (_i, s) => [...s.storage.sql.exec(`SELECT CAST(hk AS TEXT) FROM items`).raw<string[]>()]);
+			expect(items.length).toBeGreaterThan(0);
+			expect(await auditOf(grandchild)).toEqual(items.map(([hk]) => hk).sort());
+		}
+	});
+});
+
 describe("the write pause", () => {
 	it("stops each write of a split, serves each read, and then the children take the writes", async ({ expect }) => {
 		const { source, db, keys } = await makeTable();

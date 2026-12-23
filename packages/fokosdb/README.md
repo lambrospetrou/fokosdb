@@ -351,6 +351,10 @@ A repartition copies the data in one of two ways:
   in the background, so it uses more storage than its own data until this ends. `trim` of
   `repartitionStatus` is then `null`.
 
+With both methods, the client sends a refused write again until `partitionMigratingRetryDeadlineMs`, 15 seconds by
+default. Increase it when your partitions are large. While one hash key moves out of a partition by snapshot,
+the partition refuses the whole part of a batch or a transaction that has this key.
+
 `auto` selects one of the two for each repartition, from the data that each new partition gets. Set the
 method of a Durable Object class, and the limits of `auto`, with `fokosRuntimeConfig()`:
 
@@ -383,9 +387,68 @@ await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName:
 > Snapshots of Durable Objects are experimental, and Cloudflare accepts a deploy with their
 > compatibility flag from some users only. A partition that has no snapshots uses `pages` for each setting. Transaction
 > coordinators and materialization Durable Objects have the same setting.
+
+> [!IMPORTANT]
+> You can change `repartitionCopy` at any time, also back to `pages`. A repartition that started keeps its method. Two
+> limits apply to the release of FokosDB, and not to the setting:
 >
-> A snapshot copies the whole database. If your subclass has tables of its own, each new partition gets
-> a full copy of them, and FokosDB does not delete those rows.
+> - When you upgrade from a release without the snapshot copy, select `snapshot` or `auto` in a later deploy. During a
+>   deploy, a new partition can still run the older release. It cannot copy by snapshot, and the source then refuses
+>   writes until that partition gets the new release, for up to 3 minutes.
+> - After a snapshot copy, do not deploy a release without the snapshot copy again. It cannot read the state of the new
+>   partitions, and their requests fail until you deploy the newer release again.
+
+##### Tables of your own
+
+A snapshot copies the whole database, and FokosDB cleans its own tables only. If your partition class
+has tables of its own, override `fokosTrimStep()` to delete the rows that the new partition does not
+own:
+
+```ts
+import { FokosDBPartitionDO, type FokosTrimStep } from "fokosdb/server";
+
+export class MyPartitionDO extends FokosDBPartitionDO {
+	constructor(ctx: DurableObjectState, env: Env) {
+		super(ctx, env);
+		// The route key of the operation that wrote the row.
+		ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, hash_key TEXT NOT NULL, sort_key TEXT, entry TEXT)`);
+	}
+
+	protected override fokosTrimStep({ cursor, maxRows, owns }: FokosTrimStep<number>) {
+		const sql = this.ctx.storage.sql;
+		const rows = sql
+			.exec<{
+				id: number;
+				hash_key: string;
+				sort_key: string | null;
+			}>(`SELECT id, hash_key, sort_key FROM audit WHERE id > ? ORDER BY id LIMIT ?`, cursor ?? 0, maxRows)
+			.toArray();
+		for (const row of rows) {
+			if (!owns({ hashKey: row.hash_key, sortKey: row.sort_key ?? undefined })) {
+				sql.exec(`DELETE FROM audit WHERE id = ?`, row.id);
+			}
+		}
+		return rows.length < maxRows ? null : { cursor: rows[rows.length - 1].id };
+	}
+}
+```
+
+- Create the tables in the constructor, because FokosDB can call this method on a partition that ran none
+  of your operations.
+- Give `owns` the route key of the operation that wrote the row, with the sort key when the operation had
+  one. A very large hash key gets partitions that each own a range of its sort keys. With no sort key,
+  only the first of them owns the row, and the others delete it.
+- FokosDB calls the method in the background, after the new partition takes its keys. It calls it again
+  with the cursor that you returned, until you return `null`.
+- Each step must be synchronous and small. Its writes and its cursor commit together. When a step throws,
+  its writes roll back and it runs again later.
+- The partition cannot split or promote a key until you return `null`, and the rows of your tables count
+  for its size limit. A step that always throws can thus also stop the writes. The log shows its error.
+- Your tables can have rows of other partitions at any time: a new partition has them until its cleanup
+  ends, and the source of a promotion keeps the rows of the promoted key. Always check `opCtx.owns`
+  before you use a row.
+- A `pages` copy moves no row of your tables, and FokosDB can use `pages` for each repartition. Keep in
+  these tables only data that you can make again, and keep all other data in items.
 
 ## Getting started with FokosDB
 
@@ -700,7 +763,8 @@ Rules:
   The handler can catch the error and go on, and its other writes commit when it returns. To roll back
   the whole call, throw.
 - Read and write items only through `opCtx.local`. A direct write to `this.ctx.storage` skips the lock
-  check, the GSIs, the size checks, and the TTL, and a split does not move a table of your own.
+  check, the GSIs, the size checks, and the TTL, and a split does not move a
+  [table of your own](#tables-of-your-own).
 - A call has no limit on its reads and writes. All its writes are one storage transaction, and a large
   transaction makes the other requests of the partition wait. Keep each call small.
 - The client does not send a custom operation again after an error other than `partition_migrating` or

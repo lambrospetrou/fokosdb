@@ -124,6 +124,7 @@ describe("FokosDBPartitionDO — gsiWriteEntries", () => {
 				captureChanges: () => false,
 				selfId: () => "self",
 				routingHashForKey: partitionRoutingHashOf(state),
+				trimSubclassStep: () => null,
 			});
 		const pages = await runInDurableObject(source.stub, (_i: FokosDBPartitionDO, state: DurableObjectState) => {
 			const h = host(new PartitionStore(state.storage), state);

@@ -3,6 +3,7 @@
  * `installSnapshotControls` before the production constructor, so that a scheduled restore applies first.
  */
 import type { FokosShardingAction } from "../../src/protocol/sharding/control.js";
+import type { FokosTrimStep } from "../../src/shared/custom-operation-types.js";
 import type { FokosRuntimeConfigOverrides } from "../../src/sharding/runtime-config.js";
 import { installFakeSnapshots, type FakeSnapshotHandle } from "./fake-snapshots.js";
 
@@ -21,6 +22,8 @@ export type SnapshotTestSettings = {
 	snapshot?: (take: () => Promise<FakeSnapshotHandle>) => Promise<FakeSnapshotHandle>;
 	restore?: (schedule: () => Promise<string>) => Promise<string>;
 	fokosRpc?: (action: FokosShardingAction, run: () => Promise<unknown>) => Promise<unknown>;
+	/** The `fokosTrimStep` of a partition. */
+	trimStep?: (step: FokosTrimStep<any>, storage: DurableObjectStorage) => { cursor: unknown } | null;
 };
 export const snapshotTestSettings = new Map<string, SnapshotTestSettings>();
 

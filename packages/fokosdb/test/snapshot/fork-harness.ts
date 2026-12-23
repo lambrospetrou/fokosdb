@@ -188,6 +188,7 @@ export class Fork {
 				captureChanges: () => true,
 				selfId: () => "unused",
 				routingHashForKey: (hashKey) => routingHashOf(hashKey, target.ctx.topology.shardGroup, testRoutingHashSeedResolver),
+				trimSubclassStep: () => null,
 			});
 			for (const page of pages) {
 				if (page.phase === "host") {

@@ -4,6 +4,7 @@
  */
 import { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import type { FokosShardingAction, FokosShardingActions } from "../../src/protocol/sharding/control.js";
+import type { FokosTrimStep } from "../../src/shared/custom-operation-types.js";
 import type { FokosRuntimeConfigOverrides } from "../../src/sharding/runtime-config.js";
 import { testCustomOperations } from "../custom-ops.js";
 import type { FakeSnapshotHandle } from "./fake-snapshots.js";
@@ -28,6 +29,10 @@ export class SnapshotPartitionDO extends FokosDBPartitionDO {
 	): Promise<FokosShardingActions[A]["res"]> {
 		const run = async () => await super.fokosRpc(action, req);
 		return (await (snapshotTestSettings.get(this.ctx.id.name!)?.fokosRpc?.(action, run) ?? run())) as FokosShardingActions[A]["res"];
+	}
+
+	protected override fokosTrimStep(step: FokosTrimStep<unknown>) {
+		return snapshotTestSettings.get(this.ctx.id.name!)?.trimStep?.(step, this.ctx.storage) ?? null;
 	}
 
 	protected override fokosCustomOperations() {

@@ -275,6 +275,7 @@ export function makeCluster(opts: ClusterOptions = {}): Cluster {
 					captureChanges: () => false,
 					selfId: () => doName,
 					routingHashForKey: (hashKey) => routingHashOf(hashKey, ctx.topology.shardGroup, testRoutingHashSeedResolver),
+					trimSubclassStep: () => null,
 				}),
 				computeRangeBoundaries: ({ routingHash, start, end, childCount }) =>
 					new SplitPlanner({
