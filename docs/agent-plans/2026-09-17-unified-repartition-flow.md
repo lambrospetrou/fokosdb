@@ -654,6 +654,8 @@ sweep must skip a hash key while any override row exists.
 
 ### 4.3 Source state machine
 
+> UPDATE: see `docs/agent-plans/2026-12-09-repartition-copy-by-snapshot.md` for the `copying` state of a snapshot plan.
+
 Durable SQL and KV records are authoritative. The source can cache its one split row and bounded split target
 set. It must not load promotion rows or plans at startup.
 
@@ -778,6 +780,8 @@ be awaited. A failure must be logged and must not change the completed write res
 paths must catch this post-write failure because their item transaction already committed.
 
 ### 4.5 Target state machine
+
+> UPDATE: see `docs/agent-plans/2026-12-09-repartition-copy-by-snapshot.md` for the `staging` state and the trim.
 
 The target transitions are:
 
