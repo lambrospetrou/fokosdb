@@ -1653,6 +1653,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			get writesPaused() {
 				return store.copyingSlices().includes(null);
 			},
+			get snapshotCopyActive() {
+				return store.copyingSlices().length > 0;
+			},
 			get destroying() {
 				destroying ??= store.isDestroying();
 				return destroying;

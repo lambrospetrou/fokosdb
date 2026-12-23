@@ -12,7 +12,7 @@ import type { FokosLifecycle, FokosLocalCall, FokosOperations, FokosShardingHook
 import type { FokosEnvelope } from "../../protocol/sharding/envelope.js";
 import type { FokosShardingRpc } from "../../sharding/repartition-types.js";
 import type { FokosShardingAction, FokosShardingActions } from "../../protocol/sharding/control.js";
-import { promotedRoutingHashOf } from "../../sharding/repartition-slice.js";
+import { promotedRoutingHashOf, rangeStorageInterval } from "../../sharding/repartition-slice.js";
 import { identityDepth } from "../../sharding/partition-id.js";
 import { materializationStubByName, partitionStubByName } from "../../shared/do-stubs.js";
 import type { AnyDurableObjectNamespace, FokosNamespaceRequest, FokosNamespaceResolver } from "../../shared/namespaces.js";
@@ -353,6 +353,9 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 				selfId: () => this.ctx.id.toString(),
 				routingHashForKey: (hashKey) => this.fokos.routingHashForKey(hashKey),
 			}),
+			// The snapshot of the children then holds an epoch above the epoch of each call in flight, so each
+			// receiver that gets a call of a child rejects those calls.
+			onRepartitionPause: () => this.#store.raiseAllTargetEpochs(),
 			// Each call of a target from before the cutover then has an epoch below the epoch that the
 			// child gets with its inherited work, so each receiver rejects a late call. A promotion
 			// source keeps its other keys and its runner continues, so its cursors move past the moved
@@ -382,7 +385,9 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 					return true;
 				}
 				const routingHash = promotedRoutingHashOf(plan);
-				if (!this.#store.transactionSync(() => this.#store.deleteItemsOfRoutingHash(routingHash, this.config().cleanup.deleteRows))) {
+				const { deleteRows } = this.config().cleanup;
+				const range = rangeStorageInterval(routingHash, null, null);
+				if (!this.#store.transactionSync(() => this.#store.deleteForeignItems(range, deleteRows, Infinity)).done) {
 					return false;
 				}
 				this.#store.itemStats.remove(routingHash);
@@ -405,13 +410,15 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 	/**
 	 * The target runner needs complete local state. An uninitialized partition has none. An importing
 	 * target does not hold it yet. A split router no longer holds it. A fenced partition is on its way
-	 * out and must make no transition.
+	 * out and must make no transition. While a child copies a snapshot, the runner also stops for a
+	 * promotion: the fence of the child has the epoch of the snapshot, so it does not reject a promoted item
+	 * that this partition sends after the snapshot with the same epoch.
 	 */
 	#canRunLocally(lifecycle: FokosLifecycle): boolean {
 		if (!this.fokos.initialized()) {
 			return false;
 		}
-		if (lifecycle.destroying || lifecycle.role === "router") {
+		if (lifecycle.destroying || lifecycle.snapshotCopyActive || lifecycle.role === "router") {
 			return false;
 		}
 		return lifecycle.import === null || lifecycle.import.state === "imported" || lifecycle.import.state === "active";

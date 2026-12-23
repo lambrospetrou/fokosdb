@@ -119,7 +119,7 @@ export class FokosMigrationHost implements MigrationHost {
 	readonly fork: MigrationForkHost = {
 		promotionBytes: (routingHash) => estimate(ITEMS_MODEL, this.deps.store.itemStats.factsOf(routingHash)),
 		fixStep: (cursor, input) => this.#fixStep(cursor as FixCursor | null, input),
-		trimStep: (cursor, input) => this.#trimStep(cursor as TrimCursor | null, input),
+		trimStep: (cursor, input) => trimForeignItems(this.deps.store, cursor, input),
 	};
 
 	constructor(private readonly deps: FokosMigrationHostDeps) {}
@@ -364,33 +364,6 @@ export class FokosMigrationHost implements MigrationHost {
 		}
 	}
 
-	#trimStep(cursor: TrimCursor | null, input: FokosForkInput): { nextCursor: TrimCursor | null; foreignRowsLeft: boolean } {
-		const { store } = this.deps;
-		const { slice } = input;
-		let from: TrimCursor = cursor ?? { at: "below" };
-		if (from.at === "buckets") {
-			invariant(slice.kind !== "hash_child", "fokos/migration-host: a hash leaf has no large bucket");
-			const next = store.itemStats.cutLargeBuckets(slice.routingHash, from.from, input.budget.rows);
-			return { nextCursor: next && { at: "buckets", from: next }, foreignRowsLeft: false };
-		}
-		let { rows, bytes } = input.budget;
-		while (rows > 0 && bytes > 0) {
-			const region = trimRegion(from, input);
-			if (region === null) {
-				// A hash leaf has one bucket for each routingHash. Only a range leaf divides its items.
-				return { nextCursor: slice.kind === "hash_child" ? null : { at: "buckets", from: null }, foreignRowsLeft: false };
-			}
-			const deleted = region.rows ? store.deleteForeignItems(region.rows, rows, bytes) : { rows: 0, bytes: 0, done: true };
-			// A region with no row also costs one seek.
-			rows -= Math.max(1, deleted.rows);
-			bytes -= deleted.bytes;
-			if (deleted.done) {
-				from = region.next;
-			}
-		}
-		return { nextCursor: from, foreignRowsLeft: true };
-	}
-
 	/**
 	 * Logs each quarantined lock that this page brings. The stale scan skips a guarded row, and the
 	 * guard writes its line only on the partition where the quarantine starts. This line gives the
@@ -438,6 +411,40 @@ export class FokosMigrationHost implements MigrationHost {
 			}
 		}
 	}
+}
+
+/** The part of an item store that the trim of a target uses. */
+type TrimStore = Pick<PartitionStore, "itemStats" | "deleteForeignItems">;
+
+/** One `trimStep` of a target that restored a snapshot of its source, for each host with an item table and `item_stats`. */
+export function trimForeignItems(
+	store: TrimStore,
+	cursor: unknown,
+	input: FokosForkInput,
+): { nextCursor: unknown; foreignRowsLeft: boolean } {
+	const { slice } = input;
+	let from = (cursor as TrimCursor | null) ?? { at: "below" };
+	if (from.at === "buckets") {
+		invariant(slice.kind !== "hash_child", "fokos/migration-host: a hash leaf has no large bucket");
+		const next = store.itemStats.cutLargeBuckets(slice.routingHash, from.from, input.budget.rows);
+		return { nextCursor: next && { at: "buckets", from: next }, foreignRowsLeft: false };
+	}
+	let { rows, bytes } = input.budget;
+	while (rows > 0 && bytes > 0) {
+		const region = trimRegion(from, input);
+		if (region === null) {
+			// A hash leaf has one bucket for each routingHash. Only a range leaf divides its items.
+			return { nextCursor: slice.kind === "hash_child" ? null : { at: "buckets", from: null }, foreignRowsLeft: false };
+		}
+		const deleted = region.rows ? store.deleteForeignItems(region.rows, rows, bytes) : { rows: 0, bytes: 0, done: true };
+		// A region with no row also costs one seek.
+		rows -= Math.max(1, deleted.rows);
+		bytes -= deleted.bytes;
+		if (deleted.done) {
+			from = region.next;
+		}
+	}
+	return { nextCursor: from, foreignRowsLeft: true };
 }
 
 /**

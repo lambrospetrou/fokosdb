@@ -12,7 +12,7 @@ const FALLBACK_MS = 60_000;
 
 /** A new lifecycle result of a root owner, one object for each call. */
 function ownerLifecycle(): FokosLifecycle {
-	return { role: "owner", import: null, activeRepartition: null, writesPaused: false, destroying: false };
+	return { role: "owner", import: null, activeRepartition: null, writesPaused: false, snapshotCopyActive: false, destroying: false };
 }
 
 /**

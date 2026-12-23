@@ -27,7 +27,7 @@ import {
 } from "./repartition-harness.js";
 import { ALL_ROWS } from "../routing-hash.js";
 import invariant from "../../src/shared/invariant.js";
-import { compositeInInterval } from "../../src/sharding/repartition-slice.js";
+import { compositeInInterval, rangeStorageInterval } from "../../src/sharding/repartition-slice.js";
 import { partitionRefOf } from "../../src/sharding/partition-id.js";
 import { TransactionParticipant } from "../../src/shared/partition/transaction-participant.js";
 import { DEFAULT_STALE_TRANSACTION_MS } from "../../src/shared/transaction-limits.js";
@@ -1161,7 +1161,7 @@ describe("Repartition — promotions", () => {
 			// A promotion that finished long ago, with its source rows already reclaimed.
 			source.queue({ kind: "key_promotion", routingHash: P(kb(promoted)) });
 			sharding.setRepartitionState("r1", "cleaned", { cutoverAt: 1, completedAt: 2 });
-			store.deleteItemsBatchForRoutingHash(P(kb(promoted)), 100);
+			store.deleteForeignItems(rangeStorageInterval(P(kb(promoted)), null, null), 100, Infinity);
 			source.queue({ kind: "hash_split" });
 		});
 		await cutOver(root);

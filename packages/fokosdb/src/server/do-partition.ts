@@ -66,7 +66,7 @@ import {
 } from "../shared/partition/transaction-participant.js";
 import { TtlExpiry } from "../shared/partition/ttl-expiry.js";
 import { maxSplitBytes, promotionFloor, SplitPlanner } from "../shared/partition/split-planner.js";
-import { promotedRoutingHashOf } from "../sharding/repartition-slice.js";
+import { promotedRoutingHashOf, rangeStorageInterval } from "../sharding/repartition-slice.js";
 import { resolvePartitionConfig, type PartitionDOConfig, type PartitionDOConfigOverrides } from "./host-config.js";
 import { FokosMigrationHost } from "../shared/partition/fokos-migration-host.js";
 import { FokosShardingRuntime } from "../sharding/runtime.js";
@@ -1201,8 +1201,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				) {
 					return false;
 				}
-				this.#store.deleteItemsBatchForRoutingHash(routingHash, cleanupPromotedKeyRows);
-				if (this.#store.hasItemsForRoutingHash(routingHash)) {
+				if (!this.#store.deleteForeignItems(rangeStorageInterval(routingHash, null, null), cleanupPromotedKeyRows, Infinity).done) {
 					return false;
 				}
 				this.#store.itemStats.remove(routingHash);

@@ -52,7 +52,7 @@ import type {
 	FokosStartImportRequest,
 } from "../../src/protocol/sharding/control.js";
 import { routingHashOf } from "../../src/sharding/hash-primitives.js";
-import { promotedRoutingHashOf } from "../../src/sharding/repartition-slice.js";
+import { promotedRoutingHashOf, rangeStorageInterval } from "../../src/sharding/repartition-slice.js";
 import { systemPlatform } from "../../src/shared/platform.js";
 import { testNamespaces } from "../namespaces.js";
 
@@ -303,8 +303,7 @@ export function makeCluster(opts: ClusterOptions = {}): Cluster {
 					if (!store.deletePendingTxCopiesBatch(routingHash, CLEANUP_BATCH)) {
 						return false;
 					}
-					store.deleteItemsBatchForRoutingHash(routingHash, CLEANUP_BATCH);
-					if (store.hasItemsForRoutingHash(routingHash)) {
+					if (!store.deleteForeignItems(rangeStorageInterval(routingHash, null, null), CLEANUP_BATCH, Infinity).done) {
 						return false;
 					}
 					store.itemStats.remove(routingHash);

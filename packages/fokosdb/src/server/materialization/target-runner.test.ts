@@ -723,6 +723,16 @@ describe("TargetRunner — splits", () => {
 		});
 	});
 
+	it("drops the ancestor fences when the trim deleted the positions between the cursor and their end", async () => {
+		await withRunner({}, async (h) => {
+			h.sql.exec(`INSERT INTO ancestor_fences (target_id, ancestor_id, min_epoch, until_id) VALUES ('t1', ?, 3, 9)`, ANCESTOR);
+			h.ingest("a", 1);
+			await h.drain();
+			expect(h.calls[0].batch.ancestorFences).toEqual([{ ancestorId: ANCESTOR, minEpoch: 3 }]);
+			expect(h.sql.exec(`SELECT 1 FROM ancestor_fences`).toArray()).toEqual([]);
+		});
+	});
+
 	it("keeps the ancestor fences while a promotion snapshot cursor is below them", async () => {
 		await withRunner({}, async (h) => {
 			const fences = () => h.sql.exec(`SELECT ancestor_id FROM ancestor_fences`).toArray();

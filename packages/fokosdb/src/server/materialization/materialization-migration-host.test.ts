@@ -191,7 +191,7 @@ describe("MaterializationMigrationHost", () => {
 				cursor = built.nextCursor;
 			} while (cursor !== null);
 			const routingHashFacts = store.itemStats.factsOf(routingHash);
-			while (!store.deleteItemsOfRoutingHash(routingHash, 1)) {
+			while (!store.deleteForeignItems(rangeStorageInterval(routingHash, null, null), 1, Infinity).done) {
 				// One bounded step at a time, as the cleanup runs.
 			}
 			const has = (hashKey: KeyBytes, sk: string) => store.storedImage(routingHashFor(hashKey), hashKey, kb(sk)) !== undefined;

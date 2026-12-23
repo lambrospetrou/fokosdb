@@ -561,6 +561,49 @@ export function intervalTerms(
 const ITEM_KEY_COLUMNS = ["routing_hash", "hk", "sk"] as const;
 
 /**
+ * The first rows of `interval` in an item table with the key `columns`, as the `WHERE` terms of one key range. The
+ * chunk stops after `maxRows` rows, or after the row that reaches `maxBytes` of item bytes. `done` is true when no
+ * row of the interval is after the chunk. Null when the interval has no row.
+ */
+export function firstItemChunk(
+	sql: SqlStorage,
+	table: "items" | "latest_items",
+	columns: readonly [string, string, string],
+	interval: KeyRange,
+	maxRows: number,
+	maxBytes: number,
+): { where: string; params: unknown[]; rows: number; bytes: number; done: boolean } | null {
+	const all = intervalTerms(columns, interval, null);
+	const key = columns.join(", ");
+	let rows = 0;
+	let bytes = 0;
+	let last: Record<string, SqlStorageValue> | undefined;
+	for (const row of sql.exec<Record<string, SqlStorageValue>>(
+		`SELECT ${key}, item_bytes FROM ${table} WHERE ${all.conds.join(" AND ")} ORDER BY ${key} LIMIT ?`,
+		...all.params,
+		maxRows,
+	)) {
+		rows++;
+		bytes += row.item_bytes as number;
+		last = row;
+		if (bytes >= maxBytes) {
+			break;
+		}
+	}
+	if (last === undefined) {
+		return null;
+	}
+	const start = intervalTerms(columns, { start: interval.start, end: null }, null);
+	return {
+		where: `${start.conds.join(" AND ")} AND (${key}) <= (?, ?, ?)`,
+		params: [...start.params, ...columns.map((column) => last[column])],
+		rows,
+		bytes,
+		done: rows < maxRows && bytes < maxBytes,
+	};
+}
+
+/**
  * The SQL of one migration page of `items` over `interval`, in storage order, strictly after
  * `cursor`. A migration read returns json rows as the raw JSONB blob (no `json()` decode), so the
  * target inserts it unchanged. The rules of `intervalTerms` apply.
@@ -1115,7 +1158,7 @@ export class PartitionStore implements ItemSource {
 	 * Do NOT replace this read with `AFTER INSERT/UPDATE/DELETE` triggers on items that maintain
 	 * item_stats. A trigger fires for EVERY writer of items, including the two that do their fact
 	 * accounting in bulk: insertItemIfAbsent (migration ingest, one bucket write per routingHash per
-	 * page) and deleteItemsBatchForRoutingHash (cleanup of a routingHash that has no bucket). It would
+	 * page) and deleteForeignItems (one bucket write per bucket per chunk). It would
 	 * add one row WRITE per row on those paths to save one row READ here.
 	 */
 	#oldFacts(routingHash: RoutingHash, hk: KeyBytes, sk: KeyBytes): ItemFacts | undefined {
@@ -1576,10 +1619,6 @@ export class PartitionStore implements ItemSource {
 		return row && this.#facts(item.hk, item.sk, row.item_bytes, item.ttl_epoch_utc_seconds ?? null);
 	}
 
-	hasItemsForRoutingHash(routingHash: RoutingHash): boolean {
-		return exists(this.#storage.sql.exec(`SELECT 1 FROM items WHERE routing_hash = ? LIMIT 1`, routingHash));
-	}
-
 	/**
 	 * One hash key of the first routingHash of `table`, and whether another routingHash follows it. Two
 	 * seeks of the primary key, which leads with `routing_hash`. The second seek starts past every row of the first routingHash, so the cost
@@ -1677,19 +1716,6 @@ export class PartitionStore implements ItemSource {
 	}
 
 	/**
-	 * Promotion GC: deletes up to `limit` rows of a promoted routingHash per call (bounded work per cycle).
-	 * The rows of one routingHash are one key range of the primary key, so the delete is contiguous.
-	 */
-	deleteItemsBatchForRoutingHash(routingHash: RoutingHash, limit: number): void {
-		this.#storage.sql.exec(
-			`DELETE FROM items WHERE (routing_hash, hk, sk) IN
-			    (SELECT routing_hash, hk, sk FROM items WHERE routing_hash = ?1 ORDER BY hk, sk LIMIT ?2)`,
-			routingHash,
-			limit,
-		);
-	}
-
-	/**
 	 * Deletes the first rows of `interval`, which another partition owns, and subtracts their facts. It stops
 	 * after `maxRows` rows, or after the row that reaches `maxBytes` of item bytes. `done` is true when no row
 	 * of the interval is left.
@@ -1699,40 +1725,17 @@ export class PartitionStore implements ItemSource {
 	 */
 	deleteForeignItems(interval: KeyRange, maxRows: number, maxBytes: number): { rows: number; bytes: number; done: boolean } {
 		const sql = this.#storage.sql;
-		const all = intervalTerms(ITEM_KEY_COLUMNS, interval, null);
-		let rows = 0;
-		let bytes = 0;
-		let last: { routing_hash: ArrayBuffer; hk: ArrayBuffer; sk: ArrayBuffer } | undefined;
-		for (const row of sql.exec<{ routing_hash: ArrayBuffer; hk: ArrayBuffer; sk: ArrayBuffer; item_bytes: number }>(
-			`SELECT routing_hash, hk, sk, item_bytes FROM items WHERE ${all.conds.join(" AND ")} ORDER BY routing_hash, hk, sk LIMIT ?`,
-			...all.params,
-			maxRows,
-		)) {
-			rows++;
-			bytes += row.item_bytes;
-			last = row;
-			if (bytes >= maxBytes) {
-				break;
-			}
+		const chunk = firstItemChunk(sql, "items", ITEM_KEY_COLUMNS, interval, maxRows, maxBytes);
+		if (chunk === null) {
+			return { rows: 0, bytes: 0, done: true };
 		}
-		if (last === undefined) {
-			return { rows, bytes, done: true };
-		}
-		const start = intervalTerms(ITEM_KEY_COLUMNS, { start: interval.start, end: null }, null);
 		const deleted = sql.exec<{
 			routing_hash: ArrayBuffer;
 			hk: ArrayBuffer;
 			sk: ArrayBuffer;
 			item_bytes: number;
 			ttl_epoch_utc_seconds: number | null;
-		}>(
-			`DELETE FROM items WHERE ${start.conds.join(" AND ")} AND (routing_hash, hk, sk) <= (?, ?, ?)
-			 RETURNING routing_hash, hk, sk, item_bytes, ttl_epoch_utc_seconds`,
-			...start.params,
-			last.routing_hash,
-			last.hk,
-			last.sk,
-		);
+		}>(`DELETE FROM items WHERE ${chunk.where} RETURNING routing_hash, hk, sk, item_bytes, ttl_epoch_utc_seconds`, ...chunk.params);
 		const facts = (row: { item_bytes: number; ttl_epoch_utc_seconds: number | null }, hk: KeyBytes, sk: KeyBytes) =>
 			this.#facts(hk, sk, row.item_bytes, row.ttl_epoch_utc_seconds);
 		const keyed = function* () {
@@ -1743,7 +1746,7 @@ export class PartitionStore implements ItemSource {
 			}
 		};
 		this.itemStats.subtractRows(keyed());
-		return { rows, bytes, done: rows < maxRows && bytes < maxBytes };
+		return chunk;
 	}
 
 	/**

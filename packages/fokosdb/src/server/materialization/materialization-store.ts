@@ -20,7 +20,13 @@ import {
 	type ItemFactsRow,
 } from "../../shared/partition/item-size.js";
 import { RANGE_BUCKET_MIN_ITEMS, ItemStats, type ItemSource } from "../../shared/partition/item-stats.js";
-import { compositeSliceTerms, intervalTerms, type KeyRange, type StorageCursor } from "../../shared/partition/partition-store.js";
+import {
+	compositeSliceTerms,
+	firstItemChunk,
+	intervalTerms,
+	type KeyRange,
+	type StorageCursor,
+} from "../../shared/partition/partition-store.js";
 import type { FokosTargetDefinition } from "./targets.js";
 import { materializedPlanBindings } from "../../shared/expression/bindings.js";
 import type { CompiledProjectionPlan } from "../../shared/expression/plan.js";
@@ -97,8 +103,8 @@ const sqlMigrations: SQLSchemaMigration[] = [
 		// ancestor_fences:
 		// - The ancestors of a split child whose late calls each receiver of a target must reject. Each
 		//   call of the target carries all rows of the target. `until_id` is the highest copied position:
-		//   the rows of a target go when its cursor reaches it and no inherited `retry` row of the target
-		//   is left.
+		//   the rows of a target go when no position up to it is above the cursor and no inherited `retry`
+		//   row of the target is left.
 		sql: `
             CREATE TABLE IF NOT EXISTS latest_items (
                 routing_hash BLOB    NOT NULL,
@@ -189,6 +195,9 @@ const sqlMigrations: SQLSchemaMigration[] = [
             CREATE INDEX IF NOT EXISTS idx_target_index_keys_item ON target_index_keys (item_id, target_id);`,
 	},
 ];
+
+/** The primary key of `latest_items`. */
+const LATEST_KEY_COLUMNS = ["routing_hash", "base_hk", "base_sk"] as const;
 
 /** The count of item ids that one reservation of `item_id_counter` takes. */
 const ITEM_ID_BLOCK = 1024;
@@ -591,8 +600,8 @@ export class MaterializationStore implements ItemSource {
 	}
 
 	/**
-	 * Deletes the ancestor fences of a target when no inherited work of the target is left: its cursor
-	 * and its cursor in each promotion snapshot are at or above `until_id`, and it has no inherited
+	 * Deletes the ancestor fences of a target when no inherited work of the target is left: no position up
+	 * to `until_id` is above its cursor or above its cursor in a promotion snapshot, and it has no inherited
 	 * `retry` row. Each transaction that moves the cursor or deletes a `retry` row runs it. With no
 	 * fence row, it reads the snapshot key and an empty range.
 	 *
@@ -609,8 +618,10 @@ export class MaterializationStore implements ItemSource {
 		this.#storage.sql.exec(
 			`DELETE FROM ancestor_fences
 			  WHERE target_id = ?1
-			    AND until_id <= (SELECT cursor_seq FROM materialization_targets WHERE target_id = ?1)
-			    AND (?2 IS NULL OR until_id <= ?2)
+			    AND NOT EXISTS (
+			      SELECT 1 FROM change_positions
+			       WHERE seq > (SELECT MIN(cursor_seq, IFNULL(?2, cursor_seq)) FROM materialization_targets WHERE target_id = ?1)
+			         AND seq <= ancestor_fences.until_id)
 			    AND NOT EXISTS (SELECT 1 FROM target_retry WHERE target_id = ?1 AND is_inherited = 1 AND kind = 'retry')`,
 			targetId,
 			snapshotBound,
@@ -911,43 +922,58 @@ export class MaterializationStore implements ItemSource {
 	}
 
 	/**
-	 * Deletes the first `limit` items of `routingHash` in primary-key order, with their
-	 * positions, their `target_retry` rows, and their GSI keys. The items are one key range, so one
-	 * statement deletes them. Returns true when no item of the routingHash is left. The size estimate of the
-	 * routingHash is not changed: the caller deletes it.
+	 * Deletes the first items of `interval`, with their positions, their `target_retry` rows, and their GSI
+	 * keys, and subtracts their facts. It is not a change of the items: another partition owns them. The limits
+	 * are those of `firstItemChunk`, and one range delete of the items frees whole pages.
 	 */
-	deleteItemsOfRoutingHash(routingHash: RoutingHash, limit: number): boolean {
+	deleteForeignItems(interval: KeyRange, maxRows: number, maxBytes: number): { rows: number; bytes: number; done: boolean } {
 		const sql = this.#storage.sql;
-		// The rows are read before the deletes, because the loop deletes from the table that it reads.
-		// `limit` bounds the array.
-		const rows = sql
-			.exec<{
-				base_hk: ArrayBuffer;
-				base_sk: ArrayBuffer;
-				item_id: number;
-				newest_seq: number | null;
-			}>(
-				`SELECT base_hk, base_sk, item_id, newest_seq FROM latest_items WHERE routing_hash = ?1 ORDER BY base_hk, base_sk LIMIT ?2`,
-				routingHash,
-				limit,
-			)
-			.toArray();
-		if (rows.length === 0) {
-			return true;
+		const chunk = firstItemChunk(sql, "latest_items", LATEST_KEY_COLUMNS, interval, maxRows, maxBytes);
+		if (chunk === null) {
+			return { rows: 0, bytes: 0, done: true };
 		}
-		for (const row of rows) {
-			this.#deletePositions(row.newest_seq);
-			sql.exec(`DELETE FROM target_retry WHERE target_id IN (SELECT target_id FROM materialization_targets) AND item_id = ?1`, row.item_id);
-			sql.exec(`DELETE FROM target_index_keys WHERE item_id = ?1`, row.item_id);
-		}
-		const last = rows[rows.length - 1];
+		const itemIds = `SELECT item_id FROM latest_items WHERE ${chunk.where}`;
+		// The positions of an item link from the newest to the oldest. The cleanup can have deleted the older ones.
 		sql.exec(
-			`DELETE FROM latest_items WHERE routing_hash = ?1 AND (base_hk, base_sk) <= (?2, ?3)`,
-			routingHash,
-			last.base_hk,
-			last.base_sk,
+			`WITH RECURSIVE chain (seq) AS (
+			   SELECT newest_seq FROM latest_items WHERE ${chunk.where} AND newest_seq IS NOT NULL
+			   UNION ALL
+			   SELECT p.prev_seq FROM chain JOIN change_positions p ON p.seq = chain.seq WHERE p.prev_seq IS NOT NULL
+			 )
+			 DELETE FROM change_positions WHERE seq IN (SELECT seq FROM chain)`,
+			...chunk.params,
 		);
-		return rows.length < limit;
+		sql.exec(
+			`DELETE FROM target_retry WHERE target_id IN (SELECT target_id FROM materialization_targets) AND item_id IN (${itemIds})`,
+			...chunk.params,
+		);
+		sql.exec(`DELETE FROM target_index_keys WHERE item_id IN (${itemIds})`, ...chunk.params);
+		const deleted = sql.exec<{
+			routing_hash: ArrayBuffer;
+			base_hk: ArrayBuffer;
+			base_sk: ArrayBuffer;
+			item_bytes: number;
+			deleted: number;
+		}>(
+			`DELETE FROM latest_items WHERE ${chunk.where}
+			 RETURNING routing_hash, base_hk, base_sk, item_bytes, deleted_at_ms IS NOT NULL AS deleted`,
+			...chunk.params,
+		);
+		const facts = (hk: KeyBytes, sk: KeyBytes, itemBytes: number, tombstone: boolean) => this.#facts(hk, sk, itemBytes, tombstone);
+		const keyed = function* () {
+			for (const row of deleted) {
+				const hk = asKey(row.base_hk);
+				const sk = asKey(row.base_sk);
+				yield {
+					routingHash: asRoutingHash(new Uint8Array(row.routing_hash)),
+					hk,
+					sk,
+					facts: facts(hk, sk, row.item_bytes, row.deleted === 1),
+				};
+			}
+		};
+		this.itemStats.subtractRows(keyed());
+		return chunk;
 	}
 
 	/**
@@ -1079,11 +1105,7 @@ export class MaterializationStore implements ItemSource {
 	 * apply. The generator reads one item each time the caller asks for the next one.
 	 */
 	*queryMigrationItems(cursor: StorageCursor | null, limit: number, interval: KeyRange, minSeq: number): Generator<MigratedLatestItem> {
-		const { conds, params } = intervalTerms(
-			["routing_hash", "base_hk", "base_sk"],
-			interval,
-			cursor && [cursor.routingHash, cursor.hk, cursor.sk],
-		);
+		const { conds, params } = intervalTerms(LATEST_KEY_COLUMNS, interval, cursor && [cursor.routingHash, cursor.hk, cursor.sk]);
 		const rows = this.#storage.sql.exec<{
 			item_id: number;
 			routing_hash: ArrayBuffer;
@@ -1257,36 +1279,70 @@ export class MaterializationStore implements ItemSource {
 			return;
 		}
 		this.#storage.kv.put(TARGETS_KV_KEY, state.targetList);
-		const maxSeq = one(sql.exec<{ m: number | null }>(`SELECT MAX(seq) AS m FROM change_positions`)).m;
 		for (const target of state.targetList) {
-			const cursor = state.cursors.get(target.targetId) ?? 0;
 			sql.exec(
 				`INSERT INTO materialization_targets (target_id, kind, cursor_seq) VALUES (?1, ?2, ?3) ON CONFLICT (target_id) DO NOTHING`,
 				target.targetId,
 				target.kind,
-				cursor,
+				state.cursors.get(target.targetId) ?? 0,
 			);
-			const inherited =
-				(maxSeq !== null && maxSeq > cursor) ||
-				exists(
-					sql.exec(`SELECT 1 FROM target_retry WHERE target_id = ?1 AND is_inherited = 1 AND kind = 'retry' LIMIT 1`, target.targetId),
-				);
-			if (!inherited) {
-				continue;
-			}
-			const untilId = Math.max(maxSeq ?? 0, cursor);
-			const fences = state.fences.filter((fence) => fence.targetId === target.targetId);
-			for (const fence of [...fences, { ancestorId: state.sourceId, minEpoch: state.epochs.get(target.targetId) ?? 1 }]) {
-				sql.exec(
-					`INSERT INTO ancestor_fences (target_id, ancestor_id, min_epoch, until_id) VALUES (?1, ?2, ?3, ?4)
-					 ON CONFLICT (target_id, ancestor_id) DO UPDATE SET min_epoch = MAX(min_epoch, excluded.min_epoch), until_id = excluded.until_id`,
-					target.targetId,
-					fence.ancestorId,
-					fence.minEpoch,
-					untilId,
-				);
-			}
 		}
+		for (const fence of state.fences) {
+			this.#inheritFence(fence);
+		}
+		this.#inheritSourceFences(state.sourceId, state.epochs);
+	}
+
+	/**
+	 * One step of the change of a restored snapshot to the state that `importMigrationState` gives. It marks each
+	 * `retry` row as inherited, `limit` row IDs from `after` on, and then takes the fences. Returns the `after` of
+	 * the next step, or null at the end.
+	 *
+	 * The cursors, the target list, and the producer fences of the snapshot are those of the source. The epoch and
+	 * `is_batch_open` of the source also stay: this partition sends with its own producer ID, so any epoch is
+	 * correct. The change positions and the `retry` rows of the foreign items stay until the trim deletes their
+	 * items, because their number has no limit. The target runner steps over them, as over each item that moved.
+	 */
+	adoptSnapshotStep(sourceId: string, after: number, limit: number): number | null {
+		const sql = this.#storage.sql;
+		const last = one(sql.exec<{ m: number | null }>(`SELECT MAX(rowid) AS m FROM target_retry`)).m ?? 0;
+		sql.exec(
+			`UPDATE target_retry SET is_inherited = 1 WHERE rowid > ?1 AND rowid <= ?2 AND kind = 'retry' AND is_inherited = 0`,
+			after,
+			after + limit,
+		);
+		if (after + limit < last) {
+			return after + limit;
+		}
+		// The promotions of the source are not promotions of this partition.
+		this.#storage.kv.delete(CURSOR_SNAPSHOTS_KV_KEY);
+		this.#inheritSourceFences(sourceId, new Map(this.targetRows().map((row) => [row.targetId, row.epoch])));
+		return null;
+	}
+
+	/**
+	 * Adds the source at its epoch to the ancestor fences of each target, sets `until_id` of each fence to the
+	 * highest position, and drops the fences of each target with no inherited work.
+	 */
+	#inheritSourceFences(sourceId: string, epochs: ReadonlyMap<string, number>): void {
+		const targetIds = this.targetRows().map((row) => row.targetId);
+		for (const targetId of targetIds) {
+			this.#inheritFence({ targetId, ancestorId: sourceId, minEpoch: epochs.get(targetId) ?? 1 });
+		}
+		this.#storage.sql.exec(`UPDATE ancestor_fences SET until_id = (SELECT IFNULL(MAX(seq), 0) FROM change_positions)`);
+		for (const targetId of targetIds) {
+			this.dropDoneTargetFences(targetId);
+		}
+	}
+
+	#inheritFence({ targetId, ancestorId, minEpoch }: MigratedFence): void {
+		this.#storage.sql.exec(
+			`INSERT INTO ancestor_fences (target_id, ancestor_id, min_epoch, until_id) VALUES (?1, ?2, ?3, 0)
+			 ON CONFLICT (target_id, ancestor_id) DO UPDATE SET min_epoch = MAX(min_epoch, excluded.min_epoch)`,
+			targetId,
+			ancestorId,
+			minEpoch,
+		);
 	}
 }
 

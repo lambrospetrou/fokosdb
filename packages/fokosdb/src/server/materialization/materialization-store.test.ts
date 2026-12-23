@@ -6,6 +6,7 @@ import { KeyCodec } from "../../sharding/key-codec.js";
 import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import { MaterializationStore, type TargetPositions } from "./materialization-store.js";
 import type { LatestImage } from "../../protocol/fokosdb/materialization.js";
+import { rangeStorageInterval } from "../../sharding/repartition-slice.js";
 import { routingHashFor } from "../../../test/routing-hash.js";
 import { itemFacts, LATEST_ITEMS_MODEL, maxItemEstimate, NO_FACTS } from "../../shared/partition/item-size.js";
 import { addFacts } from "../../shared/partition/item-stats.js";
@@ -423,10 +424,17 @@ describe("MaterializationStore — plans of the storage order", () => {
 			store.storedImage(P(kb("x")), kb("x"), NO_SK);
 			expect(plans()).toEqual(["SEARCH latest_items USING PRIMARY KEY (routing_hash=? AND base_hk=? AND base_sk=?)"]);
 
-			expect(store.transactionSync(() => store.deleteItemsOfRoutingHash(P(kb("x")), 10))).toBe(true);
+			const chunk =
+				"SEARCH latest_items USING PRIMARY KEY ((routing_hash,base_hk,base_sk)>(?,?,?) AND (routing_hash,base_hk,base_sk)<(?,?,?))";
+			expect(store.transactionSync(() => store.deleteForeignItems(rangeStorageInterval(P(kb("x")), null, null), 10, Infinity)).done).toBe(
+				true,
+			);
 			expect(plans()).toEqual([
-				"SEARCH latest_items USING PRIMARY KEY (routing_hash=?)",
-				"SEARCH latest_items USING PRIMARY KEY (routing_hash=? AND (base_hk,base_sk)<(?,?))",
+				chunk,
+				`SEARCH change_positions USING INTEGER PRIMARY KEY (rowid=?) | LIST SUBQUERY 3 | MATERIALIZE chain | SETUP | ${chunk} | RECURSIVE STEP | SCAN chain | SEARCH p USING INTEGER PRIMARY KEY (rowid=?) | SCAN chain`,
+				`SEARCH target_retry USING COVERING INDEX sqlite_autoindex_target_retry_1 (target_id=? AND item_id=?) | USING INDEX sqlite_autoindex_materialization_targets_1 FOR IN-OPERATOR | LIST SUBQUERY 2 | ${chunk}`,
+				`SEARCH target_index_keys USING COVERING INDEX idx_target_index_keys_item (item_id=?) | LIST SUBQUERY 1 | ${chunk}`,
+				chunk,
 			]);
 		});
 	});
@@ -597,8 +605,13 @@ describe("MaterializationStore — the cleanup of a promoted routingHash", () =>
 			const otherId = itemIdOf(other, "s1");
 			const linked = (table: string) => sql.exec<{ item_id: number }>(`SELECT DISTINCT item_id FROM ${table} ORDER BY item_id`).toArray();
 
+			// An item with two positions.
+			const s1 = h.store.storedImage(P(promoted), promoted, kb("s1"))!;
+			sql.exec(`INSERT INTO change_positions (seq, item_id, prev_seq) VALUES (100, ?, ?)`, s1.itemId, s1.newestSeq);
+			sql.exec(`UPDATE latest_items SET newest_seq = 100 WHERE item_id = ?`, s1.itemId);
+			const interval = rangeStorageInterval(P(promoted), null, null);
 			// The first step deletes the first two items in (base_hk, base_sk) order.
-			expect(h.store.transactionSync(() => h.store.deleteItemsOfRoutingHash(P(promoted), 2))).toBe(false);
+			expect(h.store.transactionSync(() => h.store.deleteForeignItems(interval, 2, Infinity)).done).toBe(false);
 			expect([itemIdOf(promoted, "s1"), itemIdOf(promoted, "s2")]).toEqual([undefined, undefined]);
 			const s3 = itemIdOf(promoted, "s3");
 			expect(s3).toBeDefined();
@@ -606,11 +619,36 @@ describe("MaterializationStore — the cleanup of a promoted routingHash", () =>
 				expect(linked(table)).toEqual([{ item_id: s3 }, { item_id: otherId }].sort((x, y) => x.item_id! - y.item_id!));
 			}
 
-			expect(h.store.transactionSync(() => h.store.deleteItemsOfRoutingHash(P(promoted), 2))).toBe(true);
+			expect(h.store.transactionSync(() => h.store.deleteForeignItems(interval, 2, Infinity)).done).toBe(true);
 			expect(sql.exec(`SELECT item_id FROM latest_items`).toArray()).toEqual([{ item_id: otherId }]);
 			for (const table of ["change_positions", "target_retry", "target_index_keys"]) {
 				expect(linked(table)).toEqual([{ item_id: otherId }]);
 			}
+		});
+	});
+});
+
+describe("MaterializationStore — the change of a restored snapshot", () => {
+	it("marks the `retry` rows in steps, forgets the promotions of the source, and takes its fence", async () => {
+		await withStore((h) => {
+			const sql = h.state.storage.sql;
+			sql.exec(`INSERT INTO materialization_targets (target_id, kind, epoch) VALUES ('t1', 'gsi', 4), ('done', 'gsi', 7)`);
+			for (const hk of ["a", "b", "c"]) {
+				h.ingest(hk, 1, [at(0)]);
+				h.store.recordTargetRetry("t1", h.store.storedImage(P(kb(hk)), kb(hk), NO_SK)!.itemId, 1_000, 10, 100, null);
+			}
+			sql.exec(`UPDATE materialization_targets SET cursor_seq = (SELECT MAX(seq) FROM change_positions)`);
+			h.store.storeCursorSnapshot(P(kb("promoted")));
+			const inherited = () => sql.exec<{ n: number }>(`SELECT SUM(is_inherited) AS n FROM target_retry`).one().n;
+
+			const next = h.store.adoptSnapshotStep("source", 0, 2);
+			expect([next, inherited()]).toEqual([2, 2]);
+			expect(h.store.allTargetFences()).toEqual([]);
+			expect(h.store.adoptSnapshotStep("source", next!, 2)).toBeNull();
+			expect(inherited()).toBe(3);
+			expect(h.store.hasCursorSnapshots()).toBe(false);
+			// The target with no open work gets no fence.
+			expect(h.store.allTargetFences()).toEqual([{ targetId: "t1", ancestorId: "source", minEpoch: 4 }]);
 		});
 	});
 });

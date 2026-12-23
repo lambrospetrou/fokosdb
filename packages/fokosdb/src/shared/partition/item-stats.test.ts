@@ -1,3 +1,4 @@
+import { rangeStorageInterval } from "../../sharding/repartition-slice.js";
 import { runInDurableObject } from "cloudflare:test";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
@@ -356,7 +357,7 @@ describe("ItemStats on a hash leaf", () => {
 			store.itemStats.remove(P(moved));
 			del(store, moved, kb("2"));
 			store.deleteExpiredItems(100, 10, () => true);
-			store.deleteItemsBatchForRoutingHash(P(moved), 10);
+			store.deleteForeignItems(rangeStorageInterval(P(moved), null, null), 10, Infinity);
 			expect(buckets(state, P(moved))).toEqual([]);
 			expect(buckets(state, P(stays))).toEqual(before);
 		});
