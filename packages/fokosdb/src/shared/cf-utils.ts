@@ -13,15 +13,24 @@ export const DESTROY_ABORT_SENTINEL = "__special_destroy_sentinel";
  */
 export const FORK_RESTART_SENTINEL = "__special_fork_restart_sentinel";
 
-/**
- * True for the error `ctx.abort(DESTROY_ABORT_SENTINEL)` raises on the caller side. The runtime builds
- * that error, so it can carry no code and the match is on its text. A wrapper keeps it as `cause`, so the
- * match also walks the cause chain.
- */
+/** True for the error that `ctx.abort(DESTROY_ABORT_SENTINEL)` raises on the caller side. */
 export function isDestroyAbortError(e: unknown): boolean {
+	return isAbortWith(e, DESTROY_ABORT_SENTINEL);
+}
+
+/** True for the error that `ctx.abort(FORK_RESTART_SENTINEL)` raises on the caller side. */
+export function isForkRestart(e: unknown): boolean {
+	return isAbortWith(e, FORK_RESTART_SENTINEL);
+}
+
+/**
+ * The Workers runtime builds the error of an abort, so it can carry no code and the match is on its text. A
+ * wrapper keeps it as `cause`, so the match also walks the cause chain.
+ */
+function isAbortWith(e: unknown, sentinel: string): boolean {
 	for (let current = e, depth = 0; current != null && depth < 8; current = (current as { cause?: unknown }).cause, depth++) {
 		// oxlint-disable-next-line typescript/no-base-to-string
-		if (String(current).includes(DESTROY_ABORT_SENTINEL)) {
+		if (String(current).includes(sentinel)) {
 			return true;
 		}
 	}

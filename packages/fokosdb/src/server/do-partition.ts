@@ -286,13 +286,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			now: () => this.#platform.now(),
 			maxClockSkewMs: () => this.config().maxClockSkewMs,
 			staleTransactionMs: () => this.config().staleTransactionMs,
-			ownerCheck: () => this.fokos.ownerCheck(),
+			ownerCheck: () => this.fokos.writableCheck(),
 			routingHashForKey: (hashKey) => this.fokos.routingHashForKey(hashKey),
 		});
 		this.#ttl = new TtlExpiry({
 			store: this.#store,
 			canSweep: () => this.canSweepLocally(this.fokos.lifecycle()),
-			ownerCheck: () => ownsByHashKey(this.fokos.ownerCheck()),
+			ownerCheck: () => ownsByHashKey(this.fokos.writableCheck()),
 			logParams: () => this.logParams(),
 			config: () => this.config().ttlSweep,
 			platform: this.#platform,
@@ -300,7 +300,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		this.#exporter = new MaterializationExporter({
 			store: this.#store,
 			canRun: () => this.#captureEnabled() && this.canSweepLocally(this.fokos.lifecycle()),
-			ownerCheck: () => ownsByHashKey(this.fokos.ownerCheck()),
+			ownerCheck: () => ownsByHashKey(this.fokos.writableCheck()),
 			send: async (call) => await this.#sendExport(call),
 			config: () => this.config().materializationExport,
 			scheduleRetry: (runAt) => {
@@ -796,7 +796,8 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	/**
 	 * Both sweeps ask the same question, because both need complete local state. An uninitialized
 	 * partition has none, and asking it for a route context throws. An importing target does not hold
-	 * it yet. A split router no longer holds it: its targets own the keys and sweep their own rows. A
+	 * it yet. A split router no longer holds it: its targets own the keys and sweep their own rows. The
+	 * targets of a split that copy a snapshot already hold the same rows, so a write here would be lost. A
 	 * fenced partition is on its way out and must make no transition.
 	 *
 	 * The identity check comes first and reads only memory. The TTL sweep runs from a timer, so it can
@@ -809,7 +810,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		if (!this.fokos.initialized()) {
 			return false;
 		}
-		if (lifecycle.destroying || lifecycle.role === "router") {
+		if (lifecycle.destroying || lifecycle.writesPaused || lifecycle.role === "router") {
 			return false;
 		}
 		return lifecycle.import === null || lifecycle.import.state === "imported" || lifecycle.import.state === "active";
@@ -1043,6 +1044,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 					},
 				},
 				whileMigrating: "throw",
+				readOnly: true,
 				admissionTag: "read",
 				// This partition read each item, and it is the first entry of its own list.
 				local: (req) =>
@@ -1055,6 +1057,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				footprint: (req) => req.items.map((item) => ({ kind: "item", key: keyOf(item) })),
 				execution: { kind: "one_owner", onManyOwners: { answer: { outcome: "not_applicable" } } },
 				whileMigrating: "throw",
+				readOnly: true,
 				admissionTag: "read",
 				local: (req) => {
 					const { items } = this.#participant.readForTransactionLocal(req);
@@ -1157,11 +1160,10 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			// After the cutover the export claims skip the moved rows, so only the export calls from before
 			// the cutover can carry them. The raise commits with the cutover, so each of those calls has an
 			// epoch below the new epoch, which each target gets at the end of its outbox stream.
-			onRepartitionCutover: () => {
-				if (this.#captureEnabled()) {
-					this.#store.raiseExportEpoch();
-				}
-			},
+			onRepartitionCutover: () => this.#fenceExports(),
+			// From the pause, the export claims skip the slice. The snapshot has the raised epoch, so each target
+			// fences the calls that started before.
+			onRepartitionPause: () => this.#fenceExports(),
 			// A promotion deletes the buckets of its routingHash, one key range. Every new write of it goes
 			// to the range tree, so nothing here reads the facts again. Without the delete, it stays in the
 			// promotion lookup of the split decision until the cleanup deletes its last row, and the split
@@ -1255,6 +1257,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			},
 			transactionSync: (fn) => this.#store.transactionSync(fn),
 			routingHashForKey: (hashKey) => this.fokos.routingHashForKey(hashKey),
+			assertWritable: (op, hashKey) => this.fokos.assertWritable(op, hashKey),
 			readItem: (req) => this.readItemLocally(req),
 			batchGet: (req) => this.batchGetLocal(req),
 			query: (req) => this.queryItemsLocal(req),
@@ -2007,9 +2010,18 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		});
 	}
 
-	/** The rows of `rows` that this partition owns now, with one owner check for each hash key. */
+	/**
+	 * The rows of `rows` that this partition owns and can write now, with one check for each hash key. The targets
+	 * of a snapshot copy get the lock rows of a paused slice, and recover them.
+	 */
 	#ownedRows<Row extends { hk: KeyBytes; sk: KeyBytes }>(rows: readonly Row[]): Row[] {
-		return rows.filter(ownsByHashKey(this.fokos.ownerCheck()));
+		return rows.filter(ownsByHashKey(this.fokos.writableCheck()));
+	}
+
+	#fenceExports(): void {
+		if (this.#captureEnabled()) {
+			this.#store.raiseExportEpoch();
+		}
 	}
 
 	private logParams() {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DESTROY_ABORT_SENTINEL, isDestroyAbortError } from "./cf-utils.js";
+import { DESTROY_ABORT_SENTINEL, FORK_RESTART_SENTINEL, isDestroyAbortError, isForkRestart } from "./cf-utils.js";
 import { FokosError } from "./errors.js";
 
 describe("isDestroyAbortError", () => {
@@ -17,5 +17,15 @@ describe("isDestroyAbortError", () => {
 		for (const e of [new Error("boom"), FokosError.wrap(new Error("boom")), cyclic, undefined, null]) {
 			expect(isDestroyAbortError(e)).toBe(false);
 		}
+	});
+});
+
+describe("isForkRestart", () => {
+	it("matches the restart of a target only, also as the cause of a wrapper", () => {
+		const restart = new Error(`Durable Object was aborted: ${FORK_RESTART_SENTINEL}`);
+		expect(isForkRestart(restart)).toBe(true);
+		expect(isForkRestart(FokosError.wrap(restart))).toBe(true);
+		expect(isForkRestart(new Error(DESTROY_ABORT_SENTINEL))).toBe(false);
+		expect(isDestroyAbortError(restart)).toBe(false);
 	});
 });

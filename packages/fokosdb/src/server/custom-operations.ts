@@ -98,6 +98,8 @@ export type CustomOperationHost = {
 	 */
 	transactionSync<T>(fn: () => T): T;
 	routingHashForKey(hashKey: KeyBytes): RoutingHash;
+	/** Throws when a repartition stopped the writes of the key. The runtime checks only the route key. */
+	assertWritable(op: string, hashKey: KeyBytes): void;
 	/** The local handler of `apiGetItem`. */
 	readItem(req: GetItemRpcRequest): GetItemRpcResponse;
 	/** The local handler of `apiBatchGetItems`. */
@@ -385,6 +387,11 @@ class CustomOperationCall {
 		}
 	}
 
+	#assertCanWrite(hashKey: KeyBytes, sortKey: KeyBytes): void {
+		this.#assertOwns(hashKey, sortKey);
+		this.#host.assertWritable(CUSTOM_OPERATION_PREFIX + this.#name, hashKey);
+	}
+
 	#notOwned(hashKey: KeyBytes, sortKey: KeyBytes): FokosUnprocessableError {
 		return new FokosUnprocessableError(UNPROCESSABLE_CODES.custom_operation_key_not_owned, {
 			message: "a key of the local API is outside the scope of the call",
@@ -461,7 +468,7 @@ class CustomOperationCall {
 	#putItem(opts: PutItemOptions) {
 		this.#enter(true);
 		const request = putItemRequest(opts, this.#limits);
-		this.#assertOwns(request.hashKey, request.sortKey);
+		this.#assertCanWrite(request.hashKey, request.sortKey);
 		const refusal = this.#host.sizeRefusal(CUSTOM_OPERATION_PREFIX + this.#name);
 		if (refusal) {
 			this.#call.signal({ evaluateSplit: true });
@@ -478,7 +485,7 @@ class CustomOperationCall {
 	#deleteItem(opts: DeleteItemOptions) {
 		this.#enter(true);
 		const request = deleteItemRequest(opts, this.#limits);
-		this.#assertOwns(request.hashKey, request.sortKey);
+		this.#assertCanWrite(request.hashKey, request.sortKey);
 		const res = this.#host.delete(request);
 		this.#count(res.partitions);
 		if (res.outcome === "rejected") {
@@ -490,7 +497,7 @@ class CustomOperationCall {
 	#updateItem(opts: UpdateItemOptions) {
 		this.#enter(true);
 		const request = updateItemRequest(opts, this.#limits);
-		this.#assertOwns(request.hashKey, request.sortKey);
+		this.#assertCanWrite(request.hashKey, request.sortKey);
 		const refusal = this.#host.sizeRefusal(CUSTOM_OPERATION_PREFIX + this.#name);
 		if (refusal) {
 			this.#call.signal({ evaluateSplit: true });
@@ -508,7 +515,7 @@ class CustomOperationCall {
 		this.#enter(true);
 		const items = batchWriteItemsRequest(opts, this.#limits);
 		for (const item of items) {
-			this.#assertOwns(item.hashKey, item.sortKey);
+			this.#assertCanWrite(item.hashKey, item.sortKey);
 		}
 		if (items.length === 0) {
 			return { results: [], unprocessedItems: [] };

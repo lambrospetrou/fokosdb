@@ -870,7 +870,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		// a second split by key can then split a child of the first split.
 		const { ref, ...result } = await client.sendAdmin(
 			"requestRepartition",
-			{ at, repartition: req.kind, origin: "admin" },
+			{ at, repartition: req.kind, origin: "admin", ...(req.copy === undefined ? {} : { copy: req.copy }) },
 			{ retry: this.#retryPolicy(false) },
 		);
 		return { ...result, kind: req.kind, partitionId: ref.partitionId } as RepartitionResult;

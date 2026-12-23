@@ -278,7 +278,7 @@ function makeCluster(partitions: Record<string, Partition>) {
 			routingHash: kind === "key_promotion" ? routingHashOfRangeRoot(target.ref.doName) : null,
 			origin: "auto",
 		},
-		target: { index, ref: target.ref, initialization: "initialized", acknowledged: true },
+		target: { index, ref: target.ref, initialization: "initialized", copyState: "none", acknowledged: true },
 	});
 	const isPromotion = (target: { ref: FokosPartitionRef }) => target.ref.partitionId.startsWith("01");
 	const stub = (_ctx: FokosRouteContext<unknown>, doName: string) => {
@@ -532,6 +532,7 @@ describe("FokosShardingClient.walk", () => {
 	it("yields no router and no target before its cutover with scope owners", async () => {
 		const { cluster } = clusterOf((r) => ({
 			[r]: { role: "router", targets: [child("child-a", "planned"), child("child-b", "cutover")] },
+			"child-b": { role: "owner", targets: [child("grandchild", "copying")] },
 		}));
 
 		const all: string[] = [];
@@ -543,7 +544,7 @@ describe("FokosShardingClient.walk", () => {
 			owners.push(n.ctx.doName);
 		}
 
-		expect(all).toHaveLength(3);
+		expect(all).toHaveLength(4);
 		expect(owners).toEqual(["child-b"]);
 	});
 

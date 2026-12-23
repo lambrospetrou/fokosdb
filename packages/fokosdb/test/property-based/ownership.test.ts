@@ -66,6 +66,9 @@ function assertOwnershipAgrees<TPolicy, Ops extends FokosOperationSpec>(
 		routingHashSeedResolver: testRoutingHashSeedResolver,
 		platform: systemPlatform,
 		ensureAlarmSet: notUsed,
+		snapshots: { canSnapshot: notUsed, snapshot: notUsed, scheduleRestore: notUsed },
+		blockConcurrencyWhile: notUsed,
+		databaseSize: notUsed,
 	};
 	const source = new RepartitionSource(new FokosShardingStore(storage), deps);
 	expect(fokos.lifecycle().role).toBe("router");

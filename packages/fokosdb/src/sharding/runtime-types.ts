@@ -87,6 +87,11 @@ export type FokosLifecycle = {
 	/** The import this partition was created by, or null for a root. `source` is the partition it imports from. */
 	import: null | { state: FokosImportState; source: FokosPartitionRef; slice: FokosSlice };
 	activeRepartition: null | { id: string; kind: RepartitionKind; state: "queued" | "planned" | "copying" | "cutover" };
+	/**
+	 * True while the targets of a split copy a snapshot of this partition. It serves reads, and nothing can write
+	 * its partitioned data. A promotion stops only the writes of its routingHash: see `writableCheck`.
+	 */
+	writesPaused: boolean;
 	/** True after the `prepareDestroy` action. Every operation is refused, and a host job or timer must make no transition. */
 	destroying: boolean;
 };
@@ -215,7 +220,11 @@ export type FokosOperationGates<Req, Res> = {
 	 * "read_source": while this partition imports, run the same operation on the source partition.
 	 */
 	whileMigrating: FokosOperationWhileMigrating;
-	/** The operation never writes partitioned data. Required for `whileMigrating: "read_source"` and for a `walk`. */
+	/**
+	 * The operation never writes partitioned data. Required for `whileMigrating: "read_source"` and for a `walk`.
+	 * Any other operation throws `partition_migrating` for a key of its footprint whose slice the source copies
+	 * by snapshot. A handler that writes a key outside its footprint calls `assertWritable` first.
+	 */
 	readOnly?: boolean;
 	/** Opaque to the runtime. Passed to `hooks.admit`. */
 	admissionTag?: string;
@@ -404,8 +413,9 @@ export type FokosLocalOperation<Req, Res> = {
 	 */
 	levelSteps?: readonly FokosLevelStep[];
 	/**
-	 * "throw": while this partition imports, throw `partition_migrating`. Unset: a `local`
-	 * operation runs during an import, which only a handler that touches no imported rows can do.
+	 * "throw": while this partition imports, or while the targets of its split copy a snapshot of it, throw
+	 * `partition_migrating`. Unset: a `local` operation always runs, which only a handler that touches no
+	 * imported rows can do.
 	 */
 	whileMigrating?: Extract<FokosOperationWhileMigrating, "throw">;
 };
@@ -505,7 +515,7 @@ export type FokosRepartitionCheck<TPolicy> =
 	  };
 
 /**
- * Every hook is synchronous. Five of them run inside a `transactionSync`, and an `await` there is a
+ * Every hook is synchronous. Six of them run inside a `transactionSync`, and an `await` there is a
  * defect. A hook returns its policy result and does not throw to express one: a thrown error is a
  * defect that the runtime logs, and the durable state stays unchanged until the next pass.
  */
@@ -551,9 +561,15 @@ export interface FokosShardingHooks<TPolicy> {
 	migration: MigrationHost;
 	/**
 	 * Source side. Consulted before the runtime initializes the first target of the plan, and inside the
-	 * cutover transaction. Return false to hold the plan at its current state.
+	 * transaction that ends `planned`: the cutover, or the start of the write pause of a copy by snapshot.
+	 * Return false to hold the plan at its current state.
 	 */
 	beforeCutover?(plan: FokosRepartitionPlan<TPolicy>): boolean;
+	/**
+	 * Source side. Only for a copy by snapshot. Runs inside the transaction that stops the writes of the slice,
+	 * after `beforeCutover` allowed the cutover. The snapshot of the targets has each write of this hook.
+	 */
+	onRepartitionPause?(plan: FokosRepartitionPlan<TPolicy>): void;
 	/**
 	 * Source side. Runs inside the cutover transaction, after `beforeCutover` allowed the cutover and
 	 * before the state moves to `cutover`. It runs one time for each repartition: a write here commits

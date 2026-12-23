@@ -44,6 +44,23 @@ export type RepartitionState = "queued" | "planned" | "copying" | "cutover" | "c
  */
 export type FokosCopyMethod = "pages" | "snapshot";
 
+/**
+ * The copy method that a caller asks for. `snapshot` applies only when the storage and the host can copy by
+ * snapshot, else the method is `pages`. `auto`: `snapshot` for a large slice, else `pages`.
+ */
+export type FokosCopyChoice = FokosCopyMethod | "auto";
+
+/**
+ * What the source knows of the snapshot copy of one target.
+ *
+ * - `none`: no restore. A target of a page copy keeps this state.
+ * - `scheduled`: the target scheduled a restore and restarted.
+ * - `restored`: the target restored the snapshot, but it did not prepare the data in time.
+ * - `ready`: the target prepared the data.
+ * - `pages`: the target could not restore the snapshot, and it uses the page copy.
+ */
+export type FokosTargetCopyState = "none" | "scheduled" | "restored" | "ready" | "pages";
+
 /** Where one target stands in the source's initialization fan-out. */
 export type TargetInitialization = "pending" | "initializing" | "initialized";
 
@@ -195,6 +212,8 @@ export type FokosRequestRepartitionRequest = FokosAdminRequest & {
 	repartition: RepartitionKind;
 	/** A forward does not change it. */
 	origin: FokosRepartitionOrigin;
+	/** Replaces the `repartitionCopy` setting for this repartition. */
+	copy?: FokosCopyChoice;
 	/** Data of the host. The runtime does not read it. It stores it in the plan, which each hook of the repartition gets. */
 	data?: unknown;
 };
@@ -231,17 +250,24 @@ export type FokosRepartitionStatus = {
 	/** The size above which the partition splits, from the `maxSizeBytes` hook of the host. 0 when the host has no limit. */
 	maxSizeBytes: number;
 	/** The data import of this partition from `source`. Null when the partition imports no data. */
-	import: null | { state: FokosImportState; source: FokosPartitionRef };
+	import: null | { state: FokosImportState; copy: FokosCopyMethod; source: FokosPartitionRef };
+	/**
+	 * The delete of the rows of other partitions that a snapshot copy left. `startSizeBytes` is the size of the
+	 * database at the restore. Null when no such rows are left.
+	 */
+	trim: null | { startSizeBytes: number };
 	/** The hash split or range split of this partition. Null when the partition has no split. */
 	split: null | {
 		repartitionId: string;
 		kind: "hash_split" | "range_split";
 		state: RepartitionState;
 		origin: FokosRepartitionOrigin;
+		/** Null before the plan step, which selects it. */
+		copy: FokosCopyMethod | null;
 		/** The time of the queue, in milliseconds since the Unix epoch. */
 		queuedAt: number;
 		/** The children, in `index` order. The list is empty before the plan step. */
-		children: { index: number; ref: FokosPartitionRef; initialization: TargetInitialization; acknowledged: boolean }[];
+		children: NonNullable<FokosStatusEntry["target"]>[];
 	};
 	/** The count of key promotions in `queued`, `planned`, `copying`, or `cutover`. */
 	unfinishedPromotions: number;
@@ -253,6 +279,8 @@ export type FokosRepartitionStatus = {
 		repartitionId: string;
 		state: RepartitionState;
 		origin: FokosRepartitionOrigin;
+		/** Null before the plan step, which selects it. */
+		copy: FokosCopyMethod | null;
 		rangeRoot: FokosPartitionRef;
 	};
 };
@@ -323,6 +351,7 @@ export type FokosStatusEntry = {
 		index: number;
 		ref: FokosPartitionRef;
 		initialization: TargetInitialization;
+		copyState: FokosTargetCopyState;
 		acknowledged: boolean;
 	};
 };

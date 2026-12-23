@@ -270,8 +270,9 @@ export type TransactionParticipantDeps = {
 	 */
 	txOrderTimestamp?: () => TransactionTimestamp;
 	/**
-	 * Returns a check that is true when this partition owns the key now. A lock row of a key that a
-	 * promotion moved away is a copy. The new owner resolves it, and no local decision applies to it.
+	 * Returns a check that is true when this partition owns the key now, and no repartition stopped its writes. A
+	 * lock row of a key that a promotion moved away is a copy. The new owner resolves it, and no local decision
+	 * applies to it.
 	 * The participant gets a new check for each synchronous block.
 	 */
 	ownerCheck: () => (key: { hashKey: KeyBytes; sortKey: KeyBytes }) => boolean;
