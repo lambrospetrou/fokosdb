@@ -11,6 +11,7 @@ import type { FokosMigrationPageBudget } from "./runtime-config.js";
 import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import type { FokosPartitionRef, RangeAncestorInfo } from "../protocol/sharding/route-context.js";
 import type {
+	FokosCopyChoice,
 	FokosCopyMethod,
 	FokosImportState,
 	FokosMigrationCursor,
@@ -44,11 +45,17 @@ export type FokosStoredRepartitionPlan<TPolicy = unknown> = {
 	queue: {
 		policy: TPolicy;
 		data?: unknown;
+		/** The copy choice of the request. Absent: the `repartitionCopy` setting at the plan step. */
+		copy?: FokosCopyChoice;
 	};
 	planned: null | {
 		/** The depth the targets receive. A range split's children, or 0 for a promotion's range root. */
 		rangeDepth?: number;
 		rangeAncestors?: RangeAncestorInfo[];
+		/** The copy method of each target. A target can still change to `pages`. Absent: `pages`. */
+		copy?: FokosCopyMethod;
+		/** The start of `copying`, in milliseconds since the Unix epoch. The deadlines of that state count from it. */
+		copyingSince?: number;
 	};
 	/** The key of the next plan item. Version 1 always stores null. */
 	nextKey: string | null;
@@ -141,7 +148,7 @@ export type FokosPartitionControlRpc = FokosShardingRpcCaller<
 >;
 
 /** The actions the flow itself calls. It never reads through a peer; the runtime owns that path. */
-export type FokosRepartitionPeer = FokosShardingRpcCaller<"init" | "forkReady" | "startImport" | "migrationPull" | "migrationAck">;
+export type FokosRepartitionPeer = FokosShardingRpcCaller<"init" | "fork" | "forkReady" | "startImport" | "migrationPull" | "migrationAck">;
 
 // ─── the application boundary ────────────────────────────────────────────────
 
@@ -191,10 +198,12 @@ export interface MigrationHost {
 
 /**
  * The part of the host in the copy by snapshot. A target that restored a snapshot has every row of its source.
- * Each method is one bounded, synchronous step that runs inside a transaction of the runtime, and the runtime
- * stores `nextCursor` in the same transaction. A null cursor starts, and a null `nextCursor` ends.
+ * `fixStep` and `trimStep` are bounded, synchronous steps that run inside a transaction of the runtime, and the
+ * runtime stores `nextCursor` in the same transaction. A null cursor starts, and a null `nextCursor` ends.
  */
 export interface MigrationForkHost {
+	/** An estimate of the storage bytes of one routingHash. The `auto` copy choice compares it with the database size. */
+	promotionBytes(routingHash: RoutingHash): number;
 	/**
 	 * Changes each table except the item rows to the state that a page copy gives. It runs before the target
 	 * owns its slice, so its work must depend on the size of the small tables only, not on the number of items.

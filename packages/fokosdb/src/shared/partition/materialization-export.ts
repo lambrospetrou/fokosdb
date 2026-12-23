@@ -56,7 +56,7 @@ export type MaterializationExporterDeps = {
 	store: PartitionStore;
 	/** False on a router, on a target that imports, and behind the destroy fence. */
 	canRun: () => boolean;
-	/** A check of the keys that this partition owns now. The exporter gets a new check for each transaction. */
+	/** A check of the keys that this partition owns now, and whose writes no repartition stopped. The exporter gets a new check for each transaction. */
 	ownerCheck: () => (row: { hk: KeyBytes; sk: KeyBytes }) => boolean;
 	/** Sends one call. It returns one outcome for each image in `opIndex` order, and throws when the answer is unknown. */
 	send: (call: ExportCall) => Promise<ExportItemOutcome[]>;
@@ -245,8 +245,8 @@ export class MaterializationExporter {
 			if (this.#inFlightHas(row.hk, row.sk)) {
 				continue;
 			}
-			// A copy of a moved key: the new owner exports it. The wait keeps the copy from blocking the
-			// owned rows behind it, and from making the alarm due again at once.
+			// A copy of a moved key, or a key of a slice that a target copies: the new owner exports it. The wait
+			// keeps the row from blocking the owned rows behind it, and from making the alarm due again at once.
 			if (!owns(row)) {
 				store.deferOutboxRow(row.routingHash, row.hk, row.sk, row.revision, now + config.unownedRetryMs);
 				continue;

@@ -284,8 +284,9 @@ Do the same in `fokosConfig()` of your `FokosDBTransactionCoordinatorDO` and
 
 A partition splits automatically when it gets larger than its size cap. With `db.admin`, an operator
 can start a repartition before that, for example before a known load spike. A split under load
-imports data, and during the import the children answer writes with `partition_migrating`. A split of
-an empty partition imports nothing.
+imports data, and during the import the children answer writes with `partition_migrating`. The client
+retries such a write until `partitionMigratingRetryDeadlineMs`. A split of an empty partition imports
+nothing.
 
 > [!WARNING]
 > **A repartition is permanent.** FokosDB never merges partitions and never undoes a promotion. Each
@@ -331,10 +332,44 @@ split. To make a retry safe, read the `partitionId` with `repartitionStatus` and
 and give it as `expectedPartitionId`. A second promotion of a key answers `already_promoted`.
 
 `repartitionStatus` reads no items. It gives the role and the size of the partition, its import, its
-split with the origin (`admin` or `auto`) and the children, and, for a `{ hashKey }` target, the
-promotion of the key. For a partition that does not exist, it gives `{ exists: false }`.
+split with the origin (`admin` or `auto`), the copy method and the children, and, for a `{ hashKey }`
+target, the promotion of the key. For a partition that does not exist, it gives `{ exists: false }`.
 
 Each Worker that can write to the table can call `db.admin`. FokosDB has no other access check.
+
+#### The copy method of a repartition
+
+A repartition copies the data in one of two ways:
+
+- `pages`, the default: the new partitions take the keys first, and then import their data in pages.
+  Their writes fail with `partition_migrating` during the import, so a large partition refuses writes
+  for a longer time.
+- `snapshot`: each new partition restores a Durable Object snapshot of its source, and takes its keys
+  when its data is ready. The source continues to serve the reads. It refuses the writes of the data
+  that moves with `partition_migrating` during the copy, for a time that does not depend on the size of
+  the partition. Each new partition deletes the data of the other partitions in the background, so it
+  uses more storage than its own data until this ends. `trim` of `repartitionStatus` is then `null`.
+
+`auto` selects `snapshot` for a large partition and `pages` for a small one. Set the method of a
+Durable Object class with `fokosRuntimeConfig()`:
+
+```ts
+export class MyPartitionDO extends FokosDBPartitionDO {
+	protected override fokosRuntimeConfig() {
+		return { ...super.fokosRuntimeConfig(), repartitionCopy: "auto" } as const;
+	}
+}
+```
+
+The `copy` field of `db.admin.repartition` replaces this setting for one repartition.
+
+> [!NOTE]
+> Snapshots of Durable Objects are experimental, and Cloudflare does not yet accept a deploy with their
+> compatibility flag. A partition that has no snapshots uses `pages` for each setting. A transaction
+> coordinator and a materialization Durable Object always use `pages`.
+>
+> A snapshot copies the whole database. If your subclass has tables of its own, each new partition gets
+> a full copy of them, and FokosDB does not delete those rows.
 
 ## Getting started with FokosDB
 

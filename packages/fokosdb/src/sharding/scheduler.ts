@@ -228,6 +228,11 @@ export class FokosScheduler {
 			if (this.#deps.isFenced()) {
 				return;
 			}
+			// An earlier step of the pass can stop this job. For example, a job that starts in a write pause does
+			// useless work, and the source cannot end the pause before the step ends.
+			if (!this.#runnable().some(({ name }) => name === job.name)) {
+				continue;
+			}
 			let nextRunAt: number | null;
 			let failed = false;
 			try {

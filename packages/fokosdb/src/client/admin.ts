@@ -3,8 +3,11 @@
  */
 import type { HashKey, SortKey } from "../protocol/fokosdb/items.js";
 import type {
+	FokosCopyChoice,
+	FokosCopyMethod,
 	FokosImportState,
 	FokosRepartitionStatus,
+	FokosTargetCopyState,
 	RepartitionKind,
 	RepartitionState,
 	TargetInitialization,
@@ -30,11 +33,15 @@ export type AdminShardGroup = "data" | "coordinators";
  * - `hash_split`: split a hash partition. A key target is the hash leaf of the key.
  * - `key_promotion`: move the routingHash of the key to a range tree of its own.
  * - `range_split`: split a range partition. A key target is the partition that owns the item.
+ *
+ * `copy` replaces the `repartitionCopy` setting of the partition for this repartition. A partition that
+ * cannot copy by snapshot uses `pages`.
  */
-export type RepartitionRequest =
+export type RepartitionRequest = (
 	| { kind: "hash_split"; target: PartitionTarget | KeyTarget }
 	| { kind: "key_promotion"; hashKey: HashKey }
-	| { kind: "range_split"; target: { partitionId: string } | (KeyTarget & { sortKey?: SortKey }) };
+	| { kind: "range_split"; target: { partitionId: string } | (KeyTarget & { sortKey?: SortKey }) }
+) & { copy?: FokosCopyChoice };
 
 /** The reason why a partition queued no repartition. Each reason is a valid state of the table, not an error. */
 export type RepartitionRefusal =
@@ -110,19 +117,36 @@ export type RepartitionStatus =
 			databaseSizeBytes: number;
 			/** The size cap that the partition enforces with its stored policy, or 0 when it has no limit. */
 			maxSizeBytes: number;
-			import: null | { state: FokosImportState; sourcePartitionId: string };
+			import: null | { state: FokosImportState; copy: FokosCopyMethod; sourcePartitionId: string };
+			/** Set while the partition deletes the rows of other partitions that a snapshot copy left. */
+			trim: null | { startSizeBytes: number };
 			split: null | {
 				repartitionId: string;
 				kind: "hash_split" | "range_split";
 				state: RepartitionState;
 				origin: "admin" | "auto";
+				/** Null while the split is `queued`. */
+				copy: FokosCopyMethod | null;
 				queuedAt: number;
-				children: { index: number; partitionId: string; initialization: TargetInitialization; acknowledged: boolean }[];
+				children: {
+					index: number;
+					partitionId: string;
+					initialization: TargetInitialization;
+					copyState: FokosTargetCopyState;
+					acknowledged: boolean;
+				}[];
 			};
-			/** The count of key promotions in `queued`, `planned`, or `cutover`. */
+			/** The count of key promotions in `queued`, `planned`, `copying`, or `cutover`. */
 			unfinishedPromotions: number;
 			/** Only for a `{ hashKey }` target: the promotion of the routingHash of the key, or null. */
-			promotion?: null | { repartitionId: string; state: RepartitionState; origin: "admin" | "auto"; rangeRootPartitionId: string };
+			promotion?: null | {
+				repartitionId: string;
+				state: RepartitionState;
+				origin: "admin" | "auto";
+				/** Null while the promotion is `queued`. */
+				copy: FokosCopyMethod | null;
+				rangeRootPartitionId: string;
+			};
 	  };
 
 /** `FokosDB.admin`: an on-demand repartition of one partition, and the repartition state of one partition. */
@@ -155,7 +179,7 @@ export function publicStatus(status: FokosRepartitionStatus): RepartitionStatus 
 						end: rangeBoundary(interval.end),
 					},
 				}),
-		import: imported && { state: imported.state, sourcePartitionId: imported.source.partitionId },
+		import: imported && { state: imported.state, copy: imported.copy, sourcePartitionId: imported.source.partitionId },
 		split: split && {
 			...split,
 			children: split.children.map(({ ref: child, ...entry }) => ({ ...entry, partitionId: child.partitionId })),
@@ -167,6 +191,7 @@ export function publicStatus(status: FokosRepartitionStatus): RepartitionStatus 
 						repartitionId: promotion.repartitionId,
 						state: promotion.state,
 						origin: promotion.origin,
+						copy: promotion.copy,
 						rangeRootPartitionId: promotion.rangeRoot.partitionId,
 					},
 				}),

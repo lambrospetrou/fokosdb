@@ -79,9 +79,12 @@ export type {
 	FokosAdminActionRequest,
 	FokosAdminRequest,
 	FokosAdminTarget,
+	FokosCopyChoice,
+	FokosCopyMethod,
 	FokosRepartitionOrigin,
 	FokosRepartitionStatus,
 	FokosRequestRepartitionResult,
+	FokosTargetCopyState,
 	RepartitionKind,
 } from "../protocol/sharding/control.js";
 

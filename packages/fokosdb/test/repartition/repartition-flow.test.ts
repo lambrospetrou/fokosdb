@@ -146,8 +146,17 @@ describe("Repartition — planning", () => {
 			// target slices, so the head does not repeat them, and a hash split has no range fields.
 			const head = sharding.getPlanHead("r1")!;
 			expect(head.queue).toEqual({ policy: root.ctx.policy });
-			expect(head.planned).toEqual({});
+			expect(head.planned).toEqual({ copy: "pages" });
 			expect(head.nextKey).toBeNull();
+		});
+	});
+
+	it("plans the page copy for a snapshot request when the storage has no snapshots", async () => {
+		const root = makeCluster().hashNode([0]);
+		await root.enter(async ({ source, sharding }) => {
+			const { id } = source.queue({ kind: "hash_split", copy: "snapshot" })!;
+			await source.sourceStep();
+			expect(sharding.getPlanHead(id)).toMatchObject({ queue: { copy: "snapshot" }, planned: { copy: "pages" } });
 		});
 	});
 

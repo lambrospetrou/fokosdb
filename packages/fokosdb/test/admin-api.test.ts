@@ -45,7 +45,13 @@ describe("FokosDB.admin", () => {
 			split: {
 				repartitionId,
 				origin: "admin",
-				children: root.hashChildren().map((c, index) => ({ index, partitionId: c.ctx.partitionId, acknowledged: true })),
+				copy: "pages",
+				children: root.hashChildren().map((c, index) => ({
+					index,
+					partitionId: c.ctx.partitionId,
+					copyState: "none",
+					acknowledged: true,
+				})),
 			},
 		});
 		expect(await db.admin.repartitionStatus({ partitionLogicalName: "h.0.1" })).toMatchObject({
@@ -57,6 +63,7 @@ describe("FokosDB.admin", () => {
 			depth: 1,
 			role: "owner",
 			import: null,
+			trim: null,
 			split: null,
 		});
 
@@ -95,6 +102,15 @@ describe("FokosDB.admin", () => {
 		expect(await started(root.ctx.doName)).toBe(false);
 	});
 
+	it("refuses a copy method that is not known", async () => {
+		const { db, root } = table();
+		const target = { partitionLogicalName: "h.0" };
+		await expect(db.admin.repartition({ kind: "hash_split", target, copy: "fork" as never })).rejects.toThrow(
+			fokosErrorWith("admin_repartition_invalid", { copy: "fork" }),
+		);
+		expect((await root.status()).split).toBeNull();
+	});
+
 	it("promotes a key, and gives its hash leaf and the range partitions of its items", async () => {
 		const { db, root } = table();
 		expect(await db.admin.repartition({ kind: "key_promotion", hashKey: "hot" })).toMatchObject({
@@ -105,7 +121,7 @@ describe("FokosDB.admin", () => {
 		const rangeRoot = await root.awaitPromoted("hot");
 		expect(await db.admin.repartitionStatus({ hashKey: "hot" })).toMatchObject({
 			partitionId: root.ctx.partitionId,
-			promotion: { state: "cleaned", origin: "admin", rangeRootPartitionId: rangeRoot.ctx.partitionId },
+			promotion: { state: "cleaned", origin: "admin", copy: "pages", rangeRootPartitionId: rangeRoot.ctx.partitionId },
 		});
 		const routingHash = PartitionIdHelper.rangeRoutingHash(rangeRoot.ctx.partitionId).toHex();
 		const rangeRootStatus = await db.admin.repartitionStatus({ hashKey: "hot", sortKey: "a" });

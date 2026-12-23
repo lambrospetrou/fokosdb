@@ -5,12 +5,18 @@
  */
 import { runInDurableObject } from "cloudflare:test";
 import invariant from "../../src/shared/invariant.js";
-import { FORK_RESTART_SENTINEL } from "../../src/shared/cf-utils.js";
+import { isForkRestart } from "../../src/shared/cf-utils.js";
 import { systemPlatform } from "../../src/shared/platform.js";
 import { FokosMigrationHost } from "../../src/shared/partition/fokos-migration-host.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
-import type { FokosForkResult, FokosMigrationCursor, FokosMigrationPage, RepartitionKind } from "../../src/protocol/sharding/control.js";
+import type {
+	FokosForkResult,
+	FokosMigrationCursor,
+	FokosMigrationPage,
+	RepartitionKind,
+	RepartitionState,
+} from "../../src/protocol/sharding/control.js";
 import type { FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
 import { RepartitionSource } from "../../src/sharding/repartition-flow.js";
 import type { FokosImportRecord, FokosRepartitionPeer, FokosTrimRecord } from "../../src/sharding/repartition-types.js";
@@ -20,6 +26,7 @@ import { refOf } from "../../src/sharding/route-context.js";
 import { DEFAULT_RUNTIME_CONFIG } from "../../src/sharding/runtime-config.js";
 import type { FokosShardingHooks } from "../../src/sharding/runtime-types.js";
 import { FokosShardingStore } from "../../src/sharding/sharding-store.js";
+import { makeSnapshotStorage } from "../../src/sharding/snapshot-storage.js";
 import { fokosOf } from "../fokos-of.js";
 import { makeStub } from "../partition-do/helpers.js";
 import { TestPartition } from "../partition-do/partition-harness.js";
@@ -66,7 +73,7 @@ export class ForkTarget {
 		return await result.then(
 			(r) => r.outcome,
 			(e: unknown) => {
-				if (String(e).includes(FORK_RESTART_SENTINEL)) {
+				if (isForkRestart(e)) {
 					return "restarted";
 				}
 				throw e;
@@ -191,8 +198,11 @@ export class Fork {
 		});
 	}
 
-	#setState(state: DurableObjectState, value: string): void {
-		state.storage.sql.exec(`UPDATE fokos_repartitions SET state = ?, next_attempt_at = 0 WHERE id = ?`, value, this.repartitionId);
+	/** In `copying`, the test takes the place of the source, so the source must have no due step. */
+	#setState(state: DurableObjectState, value: RepartitionState): void {
+		const store = new FokosShardingStore(state.storage);
+		store.setRepartitionState(this.repartitionId, value);
+		store.setRepartitionAttempt(this.repartitionId, 0, value === "copying" ? Number.MAX_SAFE_INTEGER : 0);
 	}
 
 	async #onSource<T>(fn: (flow: RepartitionSource, state: DurableObjectState) => T | Promise<T>): Promise<T> {
@@ -212,6 +222,9 @@ export class Fork {
 				config: () => DEFAULT_RUNTIME_CONFIG,
 				routingHashSeedResolver: testRoutingHashSeedResolver,
 				ensureAlarmSet: async () => {},
+				snapshots: makeSnapshotStorage(state.storage),
+				blockConcurrencyWhile: (fn) => state.blockConcurrencyWhile(fn),
+				databaseSize: () => state.storage.sql.databaseSize,
 			});
 			return await fn(flow, state);
 		});

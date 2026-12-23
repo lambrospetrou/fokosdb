@@ -5,6 +5,7 @@
  * The runtime reads a value that sizes a structure once, when it creates that structure. It reads every
  * other value at each use, so a changed override applies at its next read.
  */
+import type { FokosCopyChoice } from "../protocol/sharding/control.js";
 import invariant from "../shared/invariant.js";
 import { WORKERS_RPC_MAX_BYTES } from "./rpc-limits.js";
 import { bloomInitialLayerBytes } from "../shared/bloom-filter.js";
@@ -183,6 +184,32 @@ export type FokosRuntimeConfig = Readonly<{
 	 */
 	trimStepRows: number;
 	trimStepBytes: number;
+	/**
+	 * How the targets of a repartition get their data. An admin request can replace it for one repartition.
+	 *
+	 * - `pages`: each target copies pages from its source after the cutover. The writes of the data that moves
+	 *   fail during the copy.
+	 * - `snapshot`: each target restores a snapshot of its source before the cutover. The writes of the data
+	 *   that moves fail from the start of the copy to the cutover, and the source serves its reads. When the
+	 *   storage or the host has no snapshots, the method is `pages`.
+	 * - `auto`: `snapshot` for a slice of at least `snapshotMinShare` of the database size and
+	 *   `snapshotMinPages` pages of `migrationPageBytes`, else `pages`.
+	 */
+	repartitionCopy: FokosCopyChoice;
+	snapshotMinShare: number;
+	snapshotMinPages: number;
+	/**
+	 * A source that copies by snapshot starts no new restore after this time. A target with no restored data
+	 * then uses the page copy, and the source does not wait for a target that only prepares its data.
+	 */
+	copyDeadlineMs: number;
+	/** The source moves its keys to the targets after this time, also when a target did not answer. */
+	copyHardMaxMs: number;
+	/**
+	 * The maximum time that a source waits for its snapshot, and for one answer of a target that restores it. The
+	 * source serves no request while it takes the snapshot, and the platform resets it after 30 seconds of that.
+	 */
+	forkCallTimeoutMs: number;
 }>;
 
 export type FokosRuntimeConfigOverrides = Partial<FokosRuntimeConfig>;
@@ -220,6 +247,12 @@ export const DEFAULT_RUNTIME_CONFIG: FokosRuntimeConfig = Object.freeze({
 	prepareStepBytes: 64 * 1024 * 1024,
 	trimStepRows: 5_000,
 	trimStepBytes: 8 * 1024 * 1024,
+	repartitionCopy: "pages",
+	snapshotMinShare: 0.25,
+	snapshotMinPages: 32,
+	copyDeadlineMs: 30_000,
+	copyHardMaxMs: 180_000,
+	forkCallTimeoutMs: 5_000,
 });
 
 const RUNTIME_CONFIG_KEYS = Object.keys(DEFAULT_RUNTIME_CONFIG) as (keyof FokosRuntimeConfig)[];
@@ -255,6 +288,10 @@ const MINIMUMS: { [K in keyof FokosRuntimeConfig]?: number } = {
 	prepareStepBytes: 1,
 	trimStepRows: 1,
 	trimStepBytes: 1,
+	snapshotMinPages: 0,
+	copyDeadlineMs: 0,
+	copyHardMaxMs: 0,
+	forkCallTimeoutMs: 1,
 };
 
 /**
@@ -266,7 +303,7 @@ export function resolveRuntimeConfig(overrides: FokosRuntimeConfigOverrides | un
 		return DEFAULT_RUNTIME_CONFIG;
 	}
 	// The runtime resolves at each use, so the copy happens only when a value is overridden.
-	let config: Record<string, number> | undefined;
+	let config: Record<string, unknown> | undefined;
 	for (const key of RUNTIME_CONFIG_KEYS) {
 		const value = overrides[key];
 		if (value !== undefined) {
@@ -284,7 +321,7 @@ export function resolveRuntimeConfig(overrides: FokosRuntimeConfigOverrides | un
 
 function validate(c: FokosRuntimeConfig): void {
 	for (const [key, min] of Object.entries(MINIMUMS)) {
-		const value = c[key as keyof FokosRuntimeConfig];
+		const value = c[key as keyof FokosRuntimeConfig] as number;
 		check(Number.isSafeInteger(value) && value >= min, () => `${key} must be an integer of at least ${min}, got ${value}`);
 	}
 	const fpr = c.promotionBloomFalsePositiveRate;
@@ -303,9 +340,17 @@ function validate(c: FokosRuntimeConfig): void {
 		c.promotionsPageBytes <= RPC_MESSAGE_MAX_BYTES,
 		() => `promotionsPageBytes must be at most ${RPC_MESSAGE_MAX_BYTES}, got ${c.promotionsPageBytes}`,
 	);
+	check(isCopyChoice(c.repartitionCopy), () => `repartitionCopy must be pages, snapshot, or auto, got ${c.repartitionCopy}`);
+	check(c.snapshotMinShare >= 0 && c.snapshotMinShare <= 1, () => `snapshotMinShare must be in [0, 1], got ${c.snapshotMinShare}`);
+	check(c.forkCallTimeoutMs < 30_000, () => `forkCallTimeoutMs must be less than 30000, got ${c.forkCallTimeoutMs}`);
+	check(c.copyDeadlineMs <= c.copyHardMaxMs, () => "copyDeadlineMs must be at most copyHardMaxMs");
 	check(c.prepareTrimPercent <= 100, () => `prepareTrimPercent must be at most 100, got ${c.prepareTrimPercent}`);
 	check(c.sourceRetryBaseMs <= c.sourceRetryMaxMs, () => "sourceRetryBaseMs must be at most sourceRetryMaxMs");
 	check(c.importRetryBaseMs <= c.importRetryMaxMs, () => "importRetryBaseMs must be at most importRetryMaxMs");
+}
+
+export function isCopyChoice(value: unknown): value is FokosCopyChoice {
+	return value === "pages" || value === "snapshot" || value === "auto";
 }
 
 function check(condition: boolean, message: () => string): asserts condition {

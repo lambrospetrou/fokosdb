@@ -63,6 +63,7 @@ import {
 	sliceIncludesPosition,
 } from "./repartition-slice.js";
 import type {
+	FokosCopyChoice,
 	FokosAdminTarget,
 	FokosExecuteLocalRequest,
 	FokosInitRequest,
@@ -125,7 +126,7 @@ import type { FokosEnvelope, FokosRouteNode, FokosServedRole } from "../protocol
 import { FokosScheduler, INIT_RETRY_ALARM_MS } from "./scheduler.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { jitterBackoff } from "durable-utils/retries";
-import { PROMOTION_BLOOM_MAX_BYTES, resolveRuntimeConfig, type FokosRuntimeConfig } from "./runtime-config.js";
+import { isCopyChoice, PROMOTION_BLOOM_MAX_BYTES, resolveRuntimeConfig, type FokosRuntimeConfig } from "./runtime-config.js";
 import { FokosShardingStore, type LearnedRangeSlice } from "./sharding-store.js";
 import { cachedHashTopology, cutTopologyHint, type TopologyEntry } from "./topology-cache.js";
 import { findLeaf, TOPOLOGY_EVENT_TYPE, type FokosStoredTopologyEvent, type HashTopologyView } from "./topology-codec.js";
@@ -438,9 +439,12 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			platform: this.#platform,
 			ensureAlarmSet: async (targetMs) => await this.#scheduler.ensureAlarmAtMost(targetMs),
 			onCompleted: (plan, completedAt) => this.#recordCompletion(plan, completedAt),
-			runtimeInternalOnCutover: () => {
+			runtimeInternalNewEpoch: () => {
 				this.#ownershipEpoch++;
 			},
+			snapshots: makeSnapshotStorage(opts.ctx.storage),
+			blockConcurrencyWhile: (fn) => opts.ctx.blockConcurrencyWhile(fn),
+			databaseSize: () => opts.ctx.storage.sql.databaseSize,
 		};
 		this.#source = new RepartitionSource(this.#store, deps);
 		this.#target = new RepartitionTarget(this.#store, {
@@ -448,13 +452,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			hasIdentity: () => this.#identity !== undefined,
 			applyTargetIdentity: (req) => this.#applyTargetIdentity(req),
 			fork: {
-				snapshots: makeSnapshotStorage(opts.ctx.storage),
 				restart: () => opts.ctx.abort(FORK_RESTART_SENTINEL),
-				blockConcurrencyWhile: (fn) => opts.ctx.blockConcurrencyWhile(fn),
 				actorId: this.#actorId,
 				// The policy of a stored context is the policy of this table.
 				actorIdOf: (ctx, ref) => this.#stub(ctx as FokosRouteContext<TPolicy>, ref.doName).id.toString(),
-				databaseSize: () => opts.ctx.storage.sql.databaseSize,
 				maxSizeBytes: () => this.#maxSizeBytes(),
 			},
 		});
@@ -527,14 +528,17 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	async #dispatch(op: string, compiled: CompiledOperation, req: unknown, collector: RouteCollector): Promise<FokosEnvelope<unknown>> {
 		if (compiled.kind === "local") {
 			const descriptor = compiled.descriptor as FokosLocalOperation<unknown, unknown>;
-			if (descriptor.whileMigrating === "throw" && this.#target.isImporting()) {
-				// The same gate the other shapes take, under the name of this operation: the request nudges
-				// the import on before it is refused.
-				await this.#nudgeImport();
-				throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
-					message: "partition split in progress, please retry later",
-					attributes: { operation: op },
-				});
+			if (descriptor.whileMigrating === "throw") {
+				if (this.#target.isImporting()) {
+					// The same gate the other shapes take, under the name of this operation: the request nudges
+					// the import on before it is refused.
+					await this.#nudgeImport();
+					throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
+						message: "partition split in progress, please retry later",
+						attributes: { operation: op },
+					});
+				}
+				this.#assertSpansWritable(op, []);
 			}
 			const { call, signals } = this.#localCall();
 			const value = await runAtLevel(descriptor.levelSteps ?? [], collector.level, req, (r) => descriptor.local(r, call));
@@ -748,7 +752,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (owner.kind === "local") {
 			this.#admitIn(scope, op, descriptor, spans);
 			const before = this.#beforeForwardIn(scope, descriptor, req);
-			const { value, signals } = await this.#runLocalScope(descriptor, req, collector, scope, owner.epoch, spans);
+			const { value, signals } = await this.#runLocalScope(op, descriptor, req, collector, scope, owner.epoch, spans);
 			await this.#applySignalsIn(scope, [...before, ...signals]);
 			return value;
 		}
@@ -825,7 +829,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (owner.kind === "local") {
 			const descriptor = routedDescriptor(compiled);
 			this.#admitIn(scope, op, descriptor, spans);
-			const { value, signals } = await this.#runLocalScope(descriptor, req, collector, scope, owner.epoch, spans);
+			const { value, signals } = await this.#runLocalScope(op, descriptor, req, collector, scope, owner.epoch, spans);
 			await this.#applySignalsIn(scope, signals);
 			return value;
 		}
@@ -1046,6 +1050,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			// A request with no spans names no owner, so the partition that gets it runs the handler.
 			this.#admitIn(scope, op, descriptor, []);
 			const before = this.#beforeForwardIn(scope, descriptor, req);
+			if (!descriptor.readOnly) {
+				this.#assertSpansWritable(op, []);
+			}
 			const { call, signals } = this.#localCall(sliceOf(scope));
 			const value = await this.#runLocal(descriptor, req, call, collector.level);
 			await this.#applySignalsIn(scope, [...before, ...signals]);
@@ -1139,6 +1146,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					this.#admitIn(scope, op, descriptor, local);
 				}
 				this.#assertEpoch(plan.epoch);
+				if (!descriptor.readOnly) {
+					this.#assertSpansWritable(op, local);
+				}
 				localCall = { request, value: this.#runLocal(descriptor, request, call, collector.level), signals: own };
 			} catch (error) {
 				if (!settleAll) {
@@ -1640,6 +1650,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				}
 				return activeRepartition;
 			},
+			get writesPaused() {
+				return store.copyingSlices().includes(null);
+			},
 			get destroying() {
 				destroying ??= store.isDestroying();
 				return destroying;
@@ -1666,6 +1679,27 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			return () => false;
 		}
 		return (key) => this.#resolve(key, EXACT, NOT_ROUTER).kind === "local";
+	}
+
+	/**
+	 * `ownerCheck()` for a caller that writes the row of the key. It is also false for an owned key whose slice
+	 * the targets of a repartition copy by snapshot. The targets get those rows and do the work of the caller.
+	 */
+	writableCheck(): (key: RouteKey) => boolean {
+		const paused = this.#pausedCheck();
+		const owns = this.ownerCheck();
+		return paused ? (key) => !paused(this.#routingHash(key.hashKey)) && owns(key) : owns;
+	}
+
+	/**
+	 * Throws `partition_migrating` when the targets of a repartition copy the slice of the key by snapshot. The
+	 * runtime checks the keys of the footprint of an operation. A handler that writes another key must call this
+	 * first, in the same synchronous block.
+	 */
+	assertWritable(op: string, hashKey: KeyBytes): void {
+		if (this.#pausedCheck()?.(this.#routingHash(hashKey))) {
+			throw writesPausedError(op);
+		}
 	}
 
 	/**
@@ -1894,7 +1928,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 							case "fork":
 								return await this.#target.fork(call.req);
 							case "forkReady":
-								return this.#source.acceptForkReady(call.req);
+								return await this.#source.acceptForkReady(call.req);
 							case "startImport":
 								return await this.#target.startImport(call.req);
 							case "migrationPull":
@@ -1964,7 +1998,13 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (!this.#enterAdmin(req)) {
 			return { queued: false, ref: req.target, reason: "partition_not_found" };
 		}
-		return await this.#requestRepartition(req.repartition, req.at, req.origin, req.data);
+		if (req.copy !== undefined && !isCopyChoice(req.copy)) {
+			throw new FokosValidationError(SHARDING_VALIDATION_CODES.admin_repartition_invalid, {
+				message: "copy must be pages, snapshot, or auto",
+				attributes: { copy: req.copy },
+			});
+		}
+		return await this.#requestRepartition(req.repartition, req.at, req.origin, req.data, req.copy);
 	}
 
 	/**
@@ -2012,6 +2052,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		at: FokosAdminTarget,
 		origin: FokosRepartitionOrigin,
 		data: unknown,
+		copy?: FokosCopyChoice,
 	): Promise<FokosRequestRepartitionResult> {
 		const operation = RPC_OPERATION_NAMES.requestRepartition;
 		const hop = this.#adminHop(at, operation);
@@ -2027,6 +2068,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				at,
 				origin,
 				...(data === undefined ? {} : { data }),
+				...(copy === undefined ? {} : { copy }),
 			});
 		}
 		const ref = this.identity().ref;
@@ -2051,7 +2093,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		}
 		// Only a promotion row has a routingHash. A split moves each key of its interval.
 		const promoted = repartition === "key_promotion" ? routingHash : undefined;
-		const row = this.#source.queue({ kind: repartition, routingHash: promoted, data, origin });
+		const row = this.#source.queue({ kind: repartition, routingHash: promoted, data, origin, copy });
 		invariant(row, "fokos/runtime.requestRepartition: the queue refused a request that passed the checks");
 		console.log({
 			...this.#logParams(),
@@ -2196,6 +2238,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const record = this.#target.importRecord();
 		const keyHash = at.kind === "hash_leaf" ? this.#routingHash(at.hashKey) : undefined;
 		const override = keyHash && this.#store.routeOverrideFor(keyHash);
+		const trim = this.#store.getTrim();
 		return {
 			ref: identity.ref,
 			interval: intervalOf(identity),
@@ -2205,13 +2248,16 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			destroying: this.#store.isDestroying(),
 			databaseSizeBytes: this.#ctx.storage.sql.databaseSize,
 			maxSizeBytes: this.#maxSizeBytes(),
-			import: record && record.state !== "active" ? { state: record.state, source: this.#target.sourceRef(record) } : null,
+			import:
+				record && record.state !== "active" ? { state: record.state, copy: record.copy, source: this.#target.sourceRef(record) } : null,
+			trim: trim ? { startSizeBytes: trim.startSize } : null,
 			split: first
 				? {
 						repartitionId: first.id,
 						kind: first.kind as "hash_split" | "range_split",
 						state: first.state,
 						origin: first.origin,
+						copy: first.copy,
 						queuedAt: first.queuedAt,
 						children: rows.flatMap((r) => toStatusEntry(r, shardGroup).target ?? []),
 					}
@@ -2222,7 +2268,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					? {
 							repartitionId: override.repartitionId,
 							state: override.state,
-							origin: this.#store.repartitionOrigin(override.repartitionId),
+							...this.#store.originAndCopy(override.repartitionId),
 							rangeRoot: refOf(resolveRangePartitionContext(this.routeContext(), keyHash, null, null)),
 						}
 					: null,
@@ -3225,6 +3271,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * it did not throw. `epoch` is the ownership epoch of the plan that chose this partition.
 	 */
 	async #runLocalScope(
+		op: string,
 		descriptor: RoutedOperation,
 		req: unknown,
 		collector: RouteCollector,
@@ -3235,6 +3282,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const { call, signals } = this.#localCall(sliceOf(scope), spans);
 		collector.add(this.#selfNode("executed"));
 		this.#assertEpoch(epoch);
+		if (!descriptor.readOnly) {
+			this.#assertSpansWritable(op, spans);
+		}
 		const value = await this.#runLocal(descriptor, req, call, collector.level);
 		return { value, signals };
 	}
@@ -3246,6 +3296,28 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 */
 	#assertEpoch(epoch: number): void {
 		invariant(epoch === this.#ownershipEpoch, "fokos/runtime: a cutover came between the plan and the local run");
+	}
+
+	/**
+	 * Refuses an operation that can write a slice in `copying`: the targets copy a snapshot, so a later write
+	 * would be lost. The check runs in the synchronous block of the handler. A split stops each write, also one
+	 * that names no span.
+	 */
+	#assertSpansWritable(op: string, spans: readonly NormalizedSpan[]): void {
+		const paused = this.#pausedCheck();
+		if (paused && (paused(null) || routingHashesOf(spans).some(paused))) {
+			throw writesPausedError(op);
+		}
+	}
+
+	/** Tells if the writes of a routingHash wait for a copy by snapshot, or null when no write waits. Null asks for the whole partition. */
+	#pausedCheck(): ((routingHash: RoutingHash | null) => boolean) | null {
+		const slices = this.#store.copyingSlices();
+		if (slices.length === 0) {
+			return null;
+		}
+		return (routingHash) =>
+			slices.some((slice) => slice === null || (routingHash !== null && compareRoutingHashes(slice, routingHash) === 0));
 	}
 
 	#admit(op: string, descriptor: RoutedOperation, spans: readonly NormalizedSpan[]): void {
@@ -3788,6 +3860,13 @@ function publicSpan(span: NormalizedSpan): FokosSpan {
 /** The position of a span in the footprint of its request. */
 function footprintIndexOf(span: NormalizedSpan): number {
 	return span.footprintIndex;
+}
+
+function writesPausedError(op: string): FokosUnavailableError {
+	return new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, {
+		message: "the writes wait for the copy of a repartition, please retry later",
+		attributes: { operation: op, writesPaused: true },
+	});
 }
 
 /** The routingHashes that a forward learns against: one for each span. */

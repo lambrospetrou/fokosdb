@@ -30,7 +30,7 @@ import type { FokosDBMaterializationDO } from "../../src/server/materialization/
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { FokosRouter } from "../../src/sharding/router.js";
 import type { FokosDBPartitionDO, PartitionOps } from "../../src/server/do-partition.js";
-import type { FokosAdminTarget, RepartitionKind } from "../../src/protocol/sharding/control.js";
+import type { FokosAdminTarget, FokosCopyChoice, RepartitionKind } from "../../src/protocol/sharding/control.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { isHashPartition, PartitionIdHelper } from "../../src/sharding/partition-id.js";
@@ -152,8 +152,15 @@ export async function requestRepartition(
 	ctx: FokosDBRouteContext,
 	repartition: RepartitionKind,
 	at: FokosAdminTarget,
+	copy?: FokosCopyChoice,
 ) {
-	return await callFokosRpc(stub, "requestRepartition", { ...adminRequestTo(ctx), repartition, at, origin: "admin" });
+	return await callFokosRpc(stub, "requestRepartition", {
+		...adminRequestTo(ctx),
+		repartition,
+		at,
+		origin: "admin",
+		...(copy === undefined ? {} : { copy }),
+	});
 }
 
 /**

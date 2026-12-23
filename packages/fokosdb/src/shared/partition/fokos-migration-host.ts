@@ -26,6 +26,7 @@ import { KeyCodec } from "../../sharding/key-codec.js";
 import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import invariant from "../invariant.js";
 import { collectBatch } from "../../sharding/batch-scan.js";
+import { estimate, ITEMS_MODEL } from "./item-size.js";
 import { estimateItemBytes } from "./item-wire-bytes.js";
 import {
 	estimatePendingTxBytes,
@@ -116,6 +117,7 @@ export type FokosMigrationHostDeps = {
 
 export class FokosMigrationHost implements MigrationHost {
 	readonly fork: MigrationForkHost = {
+		promotionBytes: (routingHash) => estimate(ITEMS_MODEL, this.deps.store.itemStats.factsOf(routingHash)),
 		fixStep: (cursor, input) => this.#fixStep(cursor as FixCursor | null, input),
 		trimStep: (cursor, input) => this.#trimStep(cursor as TrimCursor | null, input),
 	};

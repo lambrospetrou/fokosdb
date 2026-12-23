@@ -34,7 +34,7 @@ async function withStore(
 describe("FokosShardingStore - migrations", () => {
 	it("tracks its schema version under its own key and owns every fokos_ table", async () => {
 		await withStore((_store, state) => {
-			expect(state.storage.kv.get(FOKOS_KV_KEYS.SCHEMA_VERSION)).toBe(2);
+			expect(state.storage.kv.get(FOKOS_KV_KEYS.SCHEMA_VERSION)).toBe(3);
 			const tables = state.storage.sql
 				.exec<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'fokos_%' ORDER BY name`)
 				.toArray()
@@ -365,6 +365,23 @@ describe("FokosShardingStore - KV records", () => {
 			expect(new FokosShardingStore(state.storage).hasTrim()).toBe(true);
 			store.deleteTrim();
 			expect(store.hasTrim()).toBe(false);
+		});
+	});
+
+	it("keeps the slices in copying in memory, and reads them again after a rollback", async () => {
+		await withStore((store) => {
+			store.insertRepartition({ id: "r1", seq: 1, kind: "hash_split", state: "planned", routingHash: null, queuedAt: 1, nextAttemptAt: 1 });
+			expect(store.copyingSlices()).toEqual([]);
+			expect(() =>
+				store.transactionSync(() => {
+					store.setRepartitionState("r1", "copying");
+					expect(store.copyingSlices()).toEqual([null]);
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+			expect(store.copyingSlices()).toEqual([]);
+			store.setRepartitionState("r1", "copying");
+			expect(store.copyingSlices()).toEqual([null]);
 		});
 	});
 

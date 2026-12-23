@@ -12,7 +12,7 @@ const FALLBACK_MS = 60_000;
 
 /** A new lifecycle result of a root owner, one object for each call. */
 function ownerLifecycle(): FokosLifecycle {
-	return { role: "owner", import: null, activeRepartition: null, destroying: false };
+	return { role: "owner", import: null, activeRepartition: null, writesPaused: false, destroying: false };
 }
 
 /**
@@ -305,7 +305,7 @@ describe("FokosScheduler - failure backoff", () => {
 });
 
 describe("FokosScheduler - lifecycle reads", () => {
-	it("gives all jobs one lifecycle result before the steps, and a new one after them", async () => {
+	it("gives all jobs one lifecycle result before the steps, before each step, and after them", async () => {
 		const stub = testPartitionStub(`scheduler-test.${crypto.randomUUID()}`);
 		await runInDurableObject(stub, async (_instance: FokosDBPartitionDO, state: DurableObjectState) => {
 			const store = new FokosShardingStore(state.storage);
@@ -347,16 +347,43 @@ describe("FokosScheduler - lifecycle reads", () => {
 				await state.storage.deleteAlarm();
 			}
 
-			// One result for the check before the steps, and a new one for the check after them, because a
-			// step can change the facts.
-			expect(made).toHaveLength(2);
-			expect(seen.map(({ name, lifecycle }) => [name, made.indexOf(lifecycle)])).toEqual([
-				["first", 0],
-				["second", 0],
-				["first", 1],
-				["second", 1],
-			]);
+			// Each check gets a new result, because a step can change the facts.
+			expect(made).toHaveLength(4);
+			expect(seen.map(({ name, lifecycle }) => [name, made.indexOf(lifecycle)])).toEqual(
+				[0, 1, 2, 3].flatMap((n) => [
+					["first", n],
+					["second", n],
+				]),
+			);
 		});
+	});
+
+	it("does not run a due job that an earlier step of the pass stopped, and keeps its deadline", async () => {
+		let stopped = false;
+		const ran: string[] = [];
+		const job = (name: string, step: () => void): FokosJob => ({
+			name,
+			canRun: () => name === "first" || !stopped,
+			deadline: () => (ran.includes(name) ? null : 1),
+			runStep: () => {
+				ran.push(name);
+				step();
+				return { nextRunAt: null };
+			},
+		});
+		// A real host makes its jobs again for each read.
+		const jobs = () => [job("first", () => (stopped = true)), job("second", () => {})];
+		await withScheduler(
+			{ name: "unused", deadline: () => null, runStep: () => ({ nextRunAt: null }) },
+			async (scheduler) => {
+				await scheduler.runDueWork();
+				expect(ran).toEqual(["first"]);
+				stopped = false;
+				await scheduler.runDueWork();
+				expect(ran).toEqual(["first", "second"]);
+			},
+			{ jobs },
+		);
 	});
 
 	it("keeps each lifecycle field of one result at its first read, and a new result reads again", async () => {

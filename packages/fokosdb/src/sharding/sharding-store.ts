@@ -27,7 +27,9 @@ import type { FokosPartitionIdentity, FokosStoredPartitionIdentity, FokosStoredP
 import { partitionRefOf } from "./partition-id.js";
 import type { FokosForkMarker, FokosImportRecord, FokosStoredRepartitionPlan, FokosTrimRecord } from "./repartition-types.js";
 import type {
+	FokosCopyMethod,
 	FokosRepartitionOrigin,
+	FokosTargetCopyState,
 	PromotedKeyCursor,
 	RepartitionKind,
 	RepartitionState,
@@ -132,9 +134,12 @@ export type RepartitionStatusRow = {
 	targetIndex: number;
 	partitionId: string | null;
 	initialization: TargetInitialization | null;
+	copyState: FokosTargetCopyState | null;
 	acknowledged: boolean;
 	queuedAt: number;
 	origin: FokosRepartitionOrigin;
+	/** Null before the plan step. */
+	copy: FokosCopyMethod | null;
 };
 
 /**
@@ -144,15 +149,17 @@ export type RepartitionStatusRow = {
 export type RepartitionDebugInfo = {
 	/** Absent means `auto`. */
 	origin?: "admin";
+	/** Absent means `pages`. The plan head also has the copy method, but the cleanup deletes the head. */
+	copy?: "snapshot";
 };
 
 /**
- * Reads the origin from the `json()` text of a `debug_info` value. It ignores an unknown field. Only the
- * queue insert writes the column, with a JSON object, so another value is an invariant failure.
+ * Reads the `json()` text of a `debug_info` value. Only this store writes the column, with a JSON object, so
+ * another value is an invariant failure.
  */
-function originOf(debugInfo: string | null): FokosRepartitionOrigin {
+function debugInfoOf(debugInfo: string | null): RepartitionDebugInfo {
 	if (debugInfo === null) {
-		return "auto";
+		return {};
 	}
 	let info: unknown;
 	try {
@@ -161,7 +168,7 @@ function originOf(debugInfo: string | null): FokosRepartitionOrigin {
 		info = undefined;
 	}
 	invariant(typeof info === "object" && info !== null, "fokos/sharding-store: debug_info is not a JSON object");
-	return (info as RepartitionDebugInfo).origin === "admin" ? "admin" : "auto";
+	return info;
 }
 
 /** One row of the admin outbox. `eventJson` is the JSON text of the event. */
@@ -185,10 +192,13 @@ export type FokosShardingStoreOptions = {
  * and reschedule the pass forever.
  */
 const REPARTITION_HAS_STEP = `(
-	r.state IN ('queued', 'planned')
+	r.state IN ('queued', 'planned', 'copying')
 	OR (r.state = 'cutover'
 	    AND EXISTS (SELECT 1 FROM fokos_repartition_targets t WHERE t.repartition_id = r.id AND t.start_notified = 0))
 )`;
+
+/** A target of a snapshot copy whose source must still send a `fork` action. */
+const COPY_NEEDS_CALL = `copy_state IN ('none', 'scheduled')`;
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -368,7 +378,7 @@ const sqlMigrations: SQLSchemaMigration[] = [
 		//   hash split moves every key, and a range split moves an interval of the routingHash that the
 		//   partition identity already holds.
 		// - `debug_info` is SQLite JSONB of `RepartitionDebugInfo`, or NULL for the empty object. The queue
-		//   writes it one time, and only the status reads read it, with `json()`. No request and no state
+		//   and the plan step write it, and only the status reads read it, with `json()`. No request and no state
 		//   transition reads it. A new fact is a new field, not a new column.
 		// - `next_attempt_at` is the deadline of this row's NEXT source step, so the due-row scan and the
 		//   alarm both read one column. idx_fokos_repartitions_due serves that ordered scan.
@@ -477,6 +487,13 @@ const sqlMigrations: SQLSchemaMigration[] = [
             CREATE INDEX IF NOT EXISTS idx_fokos_admin_outbox_next_at
                 ON fokos_admin_outbox (next_at);`,
 	},
+	{
+		idMonotonicInc: 3,
+		description: "The snapshot copy of each repartition target",
+		// `copy_state` is a `FokosTargetCopyState`. It comes after the wide key columns, so a read of it can
+		// read overflow pages. Only the steps in `copying` and the status read it.
+		sql: `ALTER TABLE fokos_repartition_targets ADD COLUMN copy_state TEXT NOT NULL DEFAULT 'none';`,
+	},
 ];
 
 // ---------------------------------------------------------------------------
@@ -501,17 +518,18 @@ const mayHaveRouteOverrides = new WeakMap<DurableObjectStorage, boolean>();
 const rangeHierarchyRows = new WeakMap<DurableObjectStorage, number>();
 
 /**
- * For each storage, the destroy fence and the presence of the trim record, as this isolate last read or
- * wrote them. Each request or each pass reads them, and only the setters below write them. They are kept for
- * the storage and not for one store instance, so every instance on the same storage sees the write.
+ * For each storage, the destroy fence, the presence of the trim record, and the repartitions in `copying`, as
+ * this isolate last read or wrote them. Each request or each pass reads them, and only the setters below write
+ * them. They are kept for the storage and not for one store instance, so every instance on the same storage
+ * sees the write.
  *
  * For example, a fence that a rolled-back transaction wrote would stay true in memory, and the partition would then
  * refuse every request. So `transactionSync` deletes the value when its function throws, and the next
  * read goes to storage. A write outside a transaction that fails resets the object, and the value goes
  * with it.
  */
-type KvCopies = { destroying?: boolean; trimming?: boolean };
-const kvCopies = new WeakMap<DurableObjectStorage, KvCopies>();
+type MemoryCopies = { destroying?: boolean; trimming?: boolean; copying?: (RoutingHash | null)[] };
+const memoryCopies = new WeakMap<DurableObjectStorage, MemoryCopies>();
 
 /** The import record before the copy by snapshot. Each import that it holds is a page copy. */
 type ImportRecordSchema2 = Omit<FokosImportRecord, "schema" | "copy" | "prepare"> & { schema: 2 };
@@ -543,7 +561,7 @@ export class FokosShardingStore {
 		try {
 			return this.#storage.transactionSync(fn);
 		} catch (error) {
-			kvCopies.delete(this.#storage);
+			memoryCopies.delete(this.#storage);
 			throw error;
 		}
 	}
@@ -620,16 +638,16 @@ export class FokosShardingStore {
 
 	/** Whether `getTrim` gives a record. Each write and each pass asks it. */
 	hasTrim(): boolean {
-		return (this.#kvCopies().trimming ??= this.#storage.kv.get(FOKOS_KV_KEYS.TRIM) !== undefined);
+		return (this.#memoryCopies().trimming ??= this.#storage.kv.get(FOKOS_KV_KEYS.TRIM) !== undefined);
 	}
 
 	putTrim(record: FokosTrimRecord): void {
-		this.#kvCopies().trimming = true;
+		this.#memoryCopies().trimming = true;
 		this.#storage.kv.put<FokosTrimRecord>(FOKOS_KV_KEYS.TRIM, record);
 	}
 
 	deleteTrim(): void {
-		this.#kvCopies().trimming = false;
+		this.#memoryCopies().trimming = false;
 		this.#storage.kv.delete(FOKOS_KV_KEYS.TRIM);
 	}
 
@@ -656,19 +674,19 @@ export class FokosShardingStore {
 
 	/** True after the `prepareDestroy` action fences this partition. Every transition must then stop. */
 	isDestroying(): boolean {
-		return (this.#kvCopies().destroying ??= this.#storage.kv.get<boolean>(FOKOS_KV_KEYS.DESTROYING) === true);
+		return (this.#memoryCopies().destroying ??= this.#storage.kv.get<boolean>(FOKOS_KV_KEYS.DESTROYING) === true);
 	}
 
 	setDestroying(): void {
-		this.#kvCopies().destroying = true;
+		this.#memoryCopies().destroying = true;
 		this.#storage.kv.put<boolean>(FOKOS_KV_KEYS.DESTROYING, true);
 	}
 
-	#kvCopies(): KvCopies {
-		let copies = kvCopies.get(this.#storage);
+	#memoryCopies(): MemoryCopies {
+		let copies = memoryCopies.get(this.#storage);
 		if (copies === undefined) {
 			copies = {};
-			kvCopies.set(this.#storage, copies);
+			memoryCopies.set(this.#storage, copies);
 		}
 		return copies;
 	}
@@ -773,7 +791,19 @@ export class FokosShardingStore {
 		}
 		this.#storage.sql.exec(`DELETE FROM fokos_repartition_targets WHERE repartition_id = ?1`, row.id);
 		this.#storage.sql.exec(`DELETE FROM fokos_repartitions WHERE id = ?1`, row.id);
+		this.#memoryCopies().copying = undefined;
 		this.deletePlanChain(row.id);
+	}
+
+	/**
+	 * The slice of each repartition in `copying`: the routingHash of a promotion, or null for a split, which moves
+	 * the whole partition. Each write asks it.
+	 */
+	copyingSlices(): readonly (RoutingHash | null)[] {
+		return (this.#memoryCopies().copying ??= this.#storage.sql
+			.exec<{ routing_hash: ArrayBuffer | null }>(`SELECT routing_hash FROM fokos_repartitions WHERE state = 'copying'`)
+			.toArray()
+			.map((r) => (r.routing_hash === null ? null : asRoutingHash(fromSqlBytes(r.routing_hash)))));
 	}
 
 	/**
@@ -809,15 +839,18 @@ export class FokosShardingStore {
 			.one().n;
 	}
 
-	/** The origin of the repartition `id`, from its `debug_info`. One primary-key read. */
-	repartitionOrigin(id: string): FokosRepartitionOrigin {
-		const row = tryOne(
-			this.#storage.sql.exec<{ debug_info: string | null }>(
-				`SELECT json(debug_info) AS debug_info FROM fokos_repartitions WHERE id = ?`,
-				id,
-			),
+	/** The origin and the copy method of the promotion `id`. */
+	originAndCopy(id: string): Pick<RepartitionStatusRow, "origin" | "copy"> {
+		const { origin, copy } = this.#queryStatusRows(`r.id = ?1`, [id])[0];
+		return { origin, copy };
+	}
+
+	/** Records that the targets of the repartition copy by snapshot, for the status reads. */
+	setSnapshotCopy(id: string): void {
+		this.#storage.sql.exec(
+			`UPDATE fokos_repartitions SET debug_info = jsonb_set(COALESCE(debug_info, jsonb('{}')), '$.copy', 'snapshot') WHERE id = ?`,
+			id,
 		);
-		return originOf(row?.debug_info ?? null);
 	}
 
 	/** True while any key promotion has not reached `completed`. It blocks a hash split. */
@@ -844,6 +877,7 @@ export class FokosShardingStore {
 			stamps?.cutoverAt ?? null,
 			stamps?.completedAt ?? null,
 		);
+		this.#memoryCopies().copying = undefined;
 	}
 
 	setRepartitionAttempt(id: string, attempts: number, nextAttemptAt: number): void {
@@ -861,6 +895,7 @@ export class FokosShardingStore {
 			        (SELECT MIN(t.next_attempt_at) FROM fokos_repartition_targets t
 			          WHERE t.repartition_id = fokos_repartitions.id
 			            AND ((fokos_repartitions.state = 'planned' AND t.initialization != 'initialized')
+			              OR (fokos_repartitions.state = 'copying' AND ${COPY_NEEDS_CALL})
 			              OR (fokos_repartitions.state = 'cutover' AND t.start_notified = 0))),
 			        ?2)
 			  WHERE id = ?1`,
@@ -972,16 +1007,17 @@ export class FokosShardingStore {
 
 	/**
 	 * The due targets of one step, at most `limit` of them. `init` selects the targets that still need
-	 * an `init` action; `start` selects the ones that still need a start notification.
+	 * an `init` action; `copy` selects the ones whose snapshot copy still needs a `fork` action; `start`
+	 * selects the ones that still need a start notification.
 	 */
 	selectDueTargets(
 		repartitionId: string,
 		kind: RepartitionKind,
-		phase: "init" | "start",
+		phase: "init" | "copy" | "start",
 		now: number,
 		limit: number,
 	): RepartitionTargetRow[] {
-		const cond = phase === "init" ? `initialization != 'initialized'` : `start_notified = 0`;
+		const cond = phase === "init" ? `initialization != 'initialized'` : phase === "copy" ? COPY_NEEDS_CALL : `start_notified = 0`;
 		return this.#storage.sql
 			.exec<SqlTargetRow>(
 				`${TARGET_SELECT} WHERE repartition_id = ?1 AND ${cond} AND next_attempt_at <= ?2 ORDER BY next_attempt_at, target_index LIMIT ?3`,
@@ -1018,6 +1054,34 @@ export class FokosShardingStore {
 			partitionId,
 			attempts,
 			nextAttemptAt,
+		);
+	}
+
+	/** The snapshot copy of each target, by its partition ID. */
+	targetCopyStates(repartitionId: string): Map<string, FokosTargetCopyState> {
+		const rows = this.#storage.sql.exec<{ partition_id: string; copy_state: FokosTargetCopyState }>(
+			`SELECT partition_id, copy_state FROM fokos_repartition_targets WHERE repartition_id = ?`,
+			repartitionId,
+		);
+		return new Map([...rows].map((r) => [r.partition_id, r.copy_state]));
+	}
+
+	/** Records the snapshot copy of a target. `ready` and `pages` do not change, so a late answer cannot replace them. */
+	setTargetCopyState(repartitionId: string, partitionId: string, copyState: FokosTargetCopyState): void {
+		this.#storage.sql.exec(
+			`UPDATE fokos_repartition_targets SET copy_state = ?3 WHERE repartition_id = ?1 AND partition_id = ?2 AND copy_state NOT IN ('ready', 'pages')`,
+			repartitionId,
+			partitionId,
+			copyState,
+		);
+	}
+
+	/** Makes the next call of each target due at `now`. */
+	resetTargetAttempts(repartitionId: string, now: number): void {
+		this.#storage.sql.exec(
+			`UPDATE fokos_repartition_targets SET attempts = 0, next_attempt_at = ?2 WHERE repartition_id = ?1`,
+			repartitionId,
+			now,
 		);
 	}
 
@@ -1205,29 +1269,35 @@ export class FokosShardingStore {
 				target_index: number | null;
 				partition_id: string | null;
 				initialization: TargetInitialization | null;
+				copy_state: FokosTargetCopyState | null;
 				acknowledged: number | null;
 			}>(
 				`SELECT r.id, r.seq, r.kind, r.state, r.routing_hash, r.queued_at, json(r.debug_info) AS debug_info, t.target_index,
-				        t.partition_id, t.initialization, t.acknowledged
+				        t.partition_id, t.initialization, t.copy_state, t.acknowledged
 				   FROM fokos_repartitions r
 				   LEFT JOIN fokos_repartition_targets t ON t.repartition_id = r.id
 				  WHERE ${whereAndOrder}`,
 				...params,
 			)
 			.toArray()
-			.map((r) => ({
-				id: r.id,
-				seq: r.seq,
-				kind: r.kind,
-				state: r.state,
-				routingHash: r.routing_hash === null ? null : asRoutingHash(fromSqlBytes(r.routing_hash)),
-				targetIndex: r.target_index ?? -1,
-				partitionId: r.partition_id,
-				initialization: r.initialization,
-				acknowledged: r.acknowledged === 1,
-				queuedAt: r.queued_at,
-				origin: originOf(r.debug_info),
-			}));
+			.map((r) => {
+				const info = debugInfoOf(r.debug_info);
+				return {
+					id: r.id,
+					seq: r.seq,
+					kind: r.kind,
+					state: r.state,
+					routingHash: r.routing_hash === null ? null : asRoutingHash(fromSqlBytes(r.routing_hash)),
+					targetIndex: r.target_index ?? -1,
+					partitionId: r.partition_id,
+					initialization: r.initialization,
+					copyState: r.copy_state,
+					acknowledged: r.acknowledged === 1,
+					queuedAt: r.queued_at,
+					origin: info.origin ?? "auto",
+					copy: r.state === "queued" ? null : (info.copy ?? "pages"),
+				};
+			});
 	}
 
 	// ─── fokos_admin_outbox ─────────────────────────────────────────────────

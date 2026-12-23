@@ -61,7 +61,13 @@ describe("the requestRepartition and repartitionStatus actions", () => {
 		});
 		expect(rootStatus?.databaseSizeBytes).toBeGreaterThan(0);
 		expect(rootStatus?.split?.children).toEqual(
-			root.hashChildren().map((child, index) => ({ index, ref: refOf(child.ctx), initialization: "initialized", acknowledged: true })),
+			root.hashChildren().map((child, index) => ({
+				index,
+				ref: refOf(child.ctx),
+				initialization: "initialized",
+				copyState: "none",
+				acknowledged: true,
+			})),
 		);
 
 		// A partition target goes down from an ancestor. A target below a hash leaf does not exist, and the

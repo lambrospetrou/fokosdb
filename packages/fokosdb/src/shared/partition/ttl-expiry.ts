@@ -22,7 +22,7 @@ export type TtlExpiryOptions = {
 	store: PartitionStore;
 	/** False before the partition has an identity, during an import, on a router, and behind the destroy fence. */
 	canSweep: () => boolean;
-	/** Returns a check of the rows that this partition owns now. The sweep gets a new check for each chunk. */
+	/** Returns a check of the rows that this partition owns now, and whose writes no repartition stopped. The sweep gets a new check for each chunk. */
 	ownerCheck: () => (row: { hk: KeyBytes; sk: KeyBytes }) => boolean;
 	logParams: () => Record<string, unknown>;
 	/** Read when work starts so subclasses can override the values. */

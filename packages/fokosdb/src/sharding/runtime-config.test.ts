@@ -39,6 +39,12 @@ describe("resolveRuntimeConfig", () => {
 		[{ prepareTrimPercent: 101 }, /prepareTrimPercent must be at most 100/],
 		[{ prepareStepRows: 0 }, /prepareStepRows must be an integer of at least 1/],
 		[{ trimStepBytes: 0 }, /trimStepBytes must be an integer of at least 1/],
+		[{ forkCallTimeoutMs: 0 }, /forkCallTimeoutMs must be an integer of at least 1/],
+		[{ forkCallTimeoutMs: 30_000 }, /forkCallTimeoutMs must be less than 30000/],
+		[{ snapshotMinShare: -0.1 }, /snapshotMinShare must be in \[0, 1\]/],
+		[{ snapshotMinShare: Number.NaN }, /snapshotMinShare must be in \[0, 1\]/],
+		[{ copyHardMaxMs: 1_000 }, /copyDeadlineMs must be at most copyHardMaxMs/],
+		[{ repartitionCopy: "fork" as never }, /repartitionCopy must be pages, snapshot, or auto/],
 	])("rejects a value below its range: %o", (overrides, detail) => {
 		expect(() => resolveRuntimeConfig(overrides)).toThrow(invariantFailure(detail));
 	});

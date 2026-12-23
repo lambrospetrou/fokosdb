@@ -10,7 +10,8 @@
  *
  * The source and the target run separate state machines:
  *
- *   source: (none) -> queued -> planned -> cutover -> completed -> cleaned
+ *   source: (none) -> queued -> planned -> cutover -> completed -> cleaned               (a page copy)
+ *   source: (none) -> queued -> planned -> copying -> cutover -> completed -> cleaned    (a snapshot)
  *   target: init -> awaiting_data -> importing -> imported -> active      (a page copy)
  *   target: init -> awaiting_data -> staging -> imported -> active        (a snapshot of the source)
  *
@@ -18,6 +19,10 @@
  * before each call, and changes routing only once every target is `initialized`. The target commits
  * one bounded page with its cursor at a time, persists `imported` before it acknowledges, and then
  * retries that acknowledgement until the source accepts it.
+ *
+ * A source that copies by snapshot stops the writes of the slice in `copying`, and still serves its reads. It
+ * takes the snapshot, sends it to each target with the `fork` action, and cuts over when each target is
+ * ready, or at a deadline. A target that cannot restore the snapshot pulls pages after the cutover.
  *
  * A target of a snapshot restores the storage of its source with the `fork` action, and restarts. Its
  * constructor finds the fork marker, takes its own identity from the copied plan (`adoptFork`), and goes
@@ -35,7 +40,8 @@
  * the class boundary — as do the overrides page they build and apply.
  */
 import { collectBatch } from "./batch-scan.js";
-import type { FokosPlatform } from "../shared/platform.js";
+import { isForkRestart } from "../shared/cf-utils.js";
+import type { FokosPlatform, FokosTimer } from "../shared/platform.js";
 import { jitterBackoff } from "durable-utils/retries";
 import invariant from "../shared/invariant.js";
 import { KeyCodec } from "./key-codec.js";
@@ -56,6 +62,8 @@ import { SHARDING_INTERNAL_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js
 import { FOKOS_KV_KEYS } from "./sharding-store.js";
 import type { FokosShardingStore, RepartitionRow, RepartitionSlice, RepartitionStatusRow, RepartitionTargetRow } from "./sharding-store.js";
 import type {
+	FokosCopyChoice,
+	FokosCopyMethod,
 	FokosForkReadyRequest,
 	FokosForkReadyResult,
 	FokosForkRequest,
@@ -69,8 +77,10 @@ import type {
 	FokosPromotionsCursor,
 	FokosRepartitionOrigin,
 	FokosSlice,
+	FokosSnapshotHandle,
 	FokosStartImportRequest,
 	FokosStatusEntry,
+	FokosTargetCopyState,
 	PromotedKeyCursor,
 	RepartitionKind,
 	RepartitionState,
@@ -109,9 +119,10 @@ export type RepartitionIdentity = {
 /**
  * What both halves need: the peer factory, the host hooks, and this partition's own identity.
  *
- * The source reads `hooks.computeRangeBoundaries`, `beforeCutover`, `onRepartitionCutover`, `beforeComplete`,
- * `cleanupSourceStep`, and `migration.buildPage`. The target reads `migration.applyPage` and
- * `migration.validatePage`. Every hook is synchronous, and five of them run inside a transaction.
+ * The source reads `hooks.computeRangeBoundaries`, `beforeCutover`, `onRepartitionPause`, `onRepartitionCutover`,
+ * `beforeComplete`, `cleanupSourceStep`, `migration.buildPage`, and `migration.fork.promotionBytes`. The target reads
+ * `migration.applyPage`, `migration.validatePage`, and the steps of `migration.fork`. Every hook is synchronous,
+ * and six of them run inside a transaction.
  */
 export type RepartitionCommonDeps = {
 	/** Resolves a peer for one remote participant. Only the host acquires stubs. */
@@ -121,6 +132,10 @@ export type RepartitionCommonDeps = {
 	identity: () => RepartitionIdentity;
 	scheduleWork: () => void;
 	logParams: () => Record<string, unknown>;
+	snapshots: FokosSnapshotStorage;
+	/** The platform resets this object when the callback throws, or when it takes 30 seconds. */
+	blockConcurrencyWhile: DurableObjectState["blockConcurrencyWhile"];
+	databaseSize: () => number;
 	/** The active runtime settings: the retry intervals and the page budgets. Read at each use. */
 	config: () => FokosRuntimeConfig;
 	/** The routingHash seed resolver of the shard group. See `FokosRuntimeOptions.routingHashSeedResolver`. */
@@ -131,12 +146,12 @@ export type RepartitionCommonDeps = {
 	/** Runs inside the completion transaction, after `beforeComplete`. Synchronous. */
 	onCompleted?: (plan: FokosRepartitionPlan, completedAt: number) => void;
 	/**
-	 * The runtime's own step of a cutover, not a host hook: the runtime increments its ownership epoch
-	 * here, so a walk that planned before the cutover plans its next local visit again. Host code uses
-	 * `hooks.onRepartitionCutover`. It runs inside the cutover transaction, after the state moves to
-	 * `cutover`. Synchronous.
+	 * The runtime's own step of a cutover and of the start of a write pause, not a host hook: the runtime
+	 * increments its ownership epoch here, so a walk that planned before plans its next local visit again. Host
+	 * code uses `hooks.onRepartitionCutover` and `hooks.onRepartitionPause`. It runs inside the transaction,
+	 * after the state changes. Synchronous.
 	 */
-	runtimeInternalOnCutover?: () => void;
+	runtimeInternalNewEpoch?: () => void;
 };
 
 export type RepartitionSourceDeps = RepartitionCommonDeps;
@@ -151,15 +166,12 @@ export type RepartitionTargetDeps = RepartitionCommonDeps & {
 	 */
 	applyTargetIdentity: (req: FokosInitRequest) => () => void;
 	fork: {
-		snapshots: FokosSnapshotStorage;
 		/** Aborts this instance, so that the next one starts with the scheduled restore. */
 		restart: () => void;
-		blockConcurrencyWhile: DurableObjectState["blockConcurrencyWhile"];
 		/** The `DurableObjectId` of this object, in hex. */
 		actorId: string;
 		/** The `DurableObjectId` of a partition of the shard group of `ctx`, in hex. */
 		actorIdOf: (ctx: FokosRouteContext<unknown>, ref: FokosPartitionRef) => string;
-		databaseSize: () => number;
 		/** The size limit of this partition, or 0 when it has no limit. */
 		maxSizeBytes: () => number;
 	};
@@ -254,7 +266,7 @@ export class RepartitionSource {
 	 * later hook reads the values of queue time. An absent `origin` is `auto`.
 	 */
 	queue(
-		request: { kind: RepartitionKind; routingHash?: RoutingHash; data?: unknown; origin?: FokosRepartitionOrigin },
+		request: { kind: RepartitionKind; routingHash?: RoutingHash; data?: unknown; origin?: FokosRepartitionOrigin; copy?: FokosCopyChoice },
 		now = this.deps.platform.now(),
 	): RepartitionRow | undefined {
 		const { ctx, identity } = this.deps.identity();
@@ -309,7 +321,11 @@ export class RepartitionSource {
 			}
 			this.store.putPlanHead(id, {
 				schema: 1,
-				queue: { policy: ctx.policy, ...(request.data === undefined ? {} : { data: request.data }) },
+				queue: {
+					policy: ctx.policy,
+					...(request.data === undefined ? {} : { data: request.data }),
+					...(request.copy === undefined ? {} : { copy: request.copy }),
+				},
 				planned: null,
 				nextKey: null,
 			});
@@ -367,6 +383,8 @@ export class RepartitionSource {
 				return this.#plan(row, now);
 			case "planned":
 				return await this.#advancePlanned(row, now);
+			case "copying":
+				return await this.#forkTargets(row, now);
 			case "cutover":
 				return await this.#notifyStart(row, now);
 			default:
@@ -379,7 +397,9 @@ export class RepartitionSource {
 		const { ctx, identity } = this.deps.identity();
 		const depth = identityDepth(identity);
 		const head = this.#head(row.id);
-		const planned: NonNullable<FokosStoredRepartitionPlan["planned"]> = {};
+		const planned: NonNullable<FokosStoredRepartitionPlan["planned"]> = {
+			copy: this.#chooseCopy(row, head.queue.copy ?? this.deps.config().repartitionCopy),
+		};
 		let targets: Array<{ ref: FokosPartitionRef; slice: RepartitionSlice }>;
 
 		switch (row.kind) {
@@ -483,16 +503,39 @@ export class RepartitionSource {
 					nextAttemptAt: now,
 				});
 			});
+			if (planned.copy === "snapshot") {
+				this.store.setSnapshotCopy(row.id);
+			}
 			this.store.setRepartitionState(row.id, "planned");
 			this.store.refreshRepartitionDue(row.id, now);
 		});
 		return "progressed";
 	}
 
+	/** The copy method of a plan. A small slice copies faster by pages, because the time of a restore does not depend on the size. */
+	#chooseCopy(row: RepartitionRow, choice: FokosCopyChoice): FokosCopyMethod {
+		const { fork } = this.deps.hooks.migration;
+		if (choice === "pages" || !fork || !this.deps.snapshots.canSnapshot()) {
+			return "pages";
+		}
+		if (choice === "snapshot") {
+			return "snapshot";
+		}
+		const { ctx } = this.deps.identity();
+		const { snapshotMinShare, snapshotMinPages, migrationPageBytes } = this.deps.config();
+		const databaseSize = this.deps.databaseSize();
+		const sliceBytes =
+			row.kind === "key_promotion"
+				? fork.promotionBytes(row.routingHash!)
+				: databaseSize / (row.kind === "hash_split" ? ctx.topology.hashSplitN : ctx.rangeConfig.rangeSplitN);
+		// Each target restores the whole database and deletes the rest, so a small share costs more by snapshot.
+		return sliceBytes >= Math.max(snapshotMinShare * databaseSize, snapshotMinPages * migrationPageBytes) ? "snapshot" : "pages";
+	}
+
 	async #advancePlanned(row: RepartitionRow, now: number): Promise<StepOutcome> {
 		const counts = this.store.countRepartitionTargets(row.id);
 		if (counts.total > 0 && counts.initialized === counts.total) {
-			return this.#cutover(row, now);
+			return this.#leavePlanned(row, now);
 		}
 		return await this.#initializeTargets(row, now);
 	}
@@ -561,12 +604,9 @@ export class RepartitionSource {
 		return "progressed";
 	}
 
-	/**
-	 * Moves routing to the targets. Every target is `initialized` at this point. The plan head stays,
-	 * because the completion and cleanup hooks read the policy and data of queue time from it.
-	 */
-	#cutover(row: RepartitionRow, now: number): StepOutcome {
-		const outcome = this.store.transactionSync((): StepOutcome => {
+	/** Cuts over a page plan, or starts the write pause of a snapshot plan. Every target is `initialized` at this point. */
+	#leavePlanned(row: RepartitionRow, now: number): StepOutcome {
+		return this.store.transactionSync((): StepOutcome => {
 			const current = this.store.getRepartition(row.id);
 			if (current?.state !== "planned") {
 				return "idle";
@@ -584,13 +624,199 @@ export class RepartitionSource {
 				return "progressed";
 			}
 
-			this.deps.hooks.onRepartitionCutover?.(this.#hookPlan(current));
-			this.store.setRepartitionState(row.id, "cutover", { cutoverAt: now });
-			this.deps.runtimeInternalOnCutover?.();
-			this.store.refreshRepartitionDue(row.id, now);
+			const head = this.#head(row.id);
+			if (head.planned?.copy === "snapshot") {
+				this.deps.hooks.onRepartitionPause?.(this.#hookPlan(current));
+				this.store.putPlanHead(row.id, { ...head, planned: { ...head.planned, copyingSince: now } });
+				this.store.setRepartitionState(row.id, "copying");
+				this.deps.runtimeInternalNewEpoch?.();
+				this.store.refreshRepartitionDue(row.id, now);
+			} else {
+				this.#cutover(current, now);
+			}
 			return "progressed";
 		});
-		return outcome;
+	}
+
+	/**
+	 * Moves routing to the targets, inside the transaction of the caller. The plan head stays, because the
+	 * completion and cleanup hooks read the policy and data of queue time from it.
+	 */
+	#cutover(row: RepartitionRow, now: number): void {
+		this.deps.hooks.onRepartitionCutover?.(this.#hookPlan(row));
+		this.store.setRepartitionState(row.id, "cutover", { cutoverAt: now });
+		this.deps.runtimeInternalNewEpoch?.();
+		this.store.refreshRepartitionDue(row.id, now);
+	}
+
+	/**
+	 * One step of the snapshot copy. The writes of the slice wait in this state, so it must end. It ends when no
+	 * target needs a call, and at the latest after `copyHardMaxMs`.
+	 *
+	 * The step does not wait for a restore to land, because this partition runs one step at a time. A target
+	 * that prepared its copy sends `forkReady`. The `status` calls find a target whose restore or whose message
+	 * was lost.
+	 */
+	async #forkTargets(row: RepartitionRow, now: number): Promise<StepOutcome> {
+		const { copyDeadlineMs, copyHardMaxMs, forkCallTimeoutMs, sourceRetryBaseMs, sourceRetryMaxMs } = this.deps.config();
+		const since = this.#head(row.id).planned?.copyingSince;
+		invariant(since !== undefined, () => `fokos/repartition.forkTargets: ${row.id} has no start of its copy`);
+		const states = this.store.targetCopyStates(row.id);
+		const waiting = [...states].filter(([, state]) => state === "none" || state === "scheduled");
+		const hardMax = since + copyHardMaxMs;
+		if (waiting.length === 0 || now >= hardMax) {
+			if (waiting.length > 0) {
+				// The restore of such a target can still land. Until then, its slice can be unavailable.
+				console.error({
+					...this.deps.logParams(),
+					message: "fokos/repartition: the source cuts over with targets that gave no answer.",
+					repartitionId: row.id,
+					targets: waiting.map(([partitionId]) => partitionId),
+				});
+			}
+			this.store.transactionSync(() => {
+				// The wait of the last call must not delay the `startImport` action.
+				this.store.resetTargetAttempts(row.id, now);
+				this.#cutover(row, now);
+			});
+			console.log({
+				...this.deps.logParams(),
+				message: "fokos/repartition: the source cut over after a snapshot copy.",
+				repartitionId: row.id,
+				writePauseMs: now - since,
+				copyStates: [...states.values()],
+			});
+			return "progressed";
+		}
+
+		const deadline = since + copyDeadlineMs;
+		const final = now >= deadline;
+		const due = this.store.selectDueTargets(row.id, row.kind, "copy", now, REPARTITION_RPC_CONCURRENCY);
+		// The next attempt is never after the next deadline of the state, so the step at that time always runs.
+		this.store.transactionSync(() => {
+			for (const target of due) {
+				const attempts = target.attempts + 1;
+				const retryAt = now + jitterBackoff(attempts, sourceRetryBaseMs, sourceRetryMaxMs, this.deps.platform);
+				// From the deadline, one lost answer must not make the pause longer by a long backoff.
+				const latest = final ? Math.min(hardMax, now + forkCallTimeoutMs) : deadline;
+				this.store.setTargetAttempt(row.id, target.partitionId, attempts, Math.min(retryAt, latest));
+			}
+			this.store.refreshRepartitionDue(row.id, now);
+		});
+
+		let snapshot: FokosSnapshotHandle | undefined;
+		let timedOut = false;
+		if (!final && this.deps.snapshots.canSnapshot() && due.some((t) => states.get(t.partitionId) === "none")) {
+			// No other event writes between the commit of the earlier writes and the snapshot. The reads also wait
+			// for this block, so the time limit is inside it. An error must not leave it.
+			snapshot = await this.deps.blockConcurrencyWhile(async () => {
+				try {
+					const taken = await this.#inTime(this.deps.snapshots.snapshot());
+					timedOut = taken === undefined;
+					return taken;
+				} catch (error) {
+					console.error({
+						...this.deps.logParams(),
+						message: "fokos/repartition: the source could not take a snapshot.",
+						repartitionId: row.id,
+						error: String(error),
+					});
+					return undefined;
+				}
+			});
+		}
+		// Each attempt that times out blocks all the requests of this partition, so it gets no retry.
+		const usePages = timedOut || !this.deps.snapshots.canSnapshot();
+		await Promise.all(
+			due.map(async (target) => {
+				try {
+					const schedule = states.get(target.partitionId) === "none" && !final;
+					if (schedule && !snapshot) {
+						if (usePages) {
+							this.#setCopyState(row, target, "pages");
+						}
+						return;
+					}
+					const copyState = await this.#forkTarget(row, target, schedule ? snapshot : undefined, final);
+					if (copyState !== undefined) {
+						this.#setCopyState(row, target, copyState);
+					}
+				} catch (error) {
+					this.#logStepFailure("fork", row, target, error);
+				}
+			}),
+		);
+		return "progressed";
+	}
+
+	/** Schedules the restore of `snapshot` on one target, or asks where it stands. Returns its new copy state, or undefined for no change. */
+	async #forkTarget(
+		row: RepartitionRow,
+		target: RepartitionTargetRow,
+		snapshot: FokosSnapshotHandle | undefined,
+		final: boolean,
+	): Promise<FokosTargetCopyState | undefined> {
+		const peer = this.deps.getPeer(this.#targetRef(target.partitionId));
+		const base = { protocol: FOKOS_PROTOCOL_LEVEL, repartitionId: row.id, source: refOf(this.deps.identity().ctx) };
+		let result: FokosForkResult | undefined;
+		if (snapshot) {
+			result = await this.#forkCall(peer.fokosRpc("fork", { ...base, kind: "schedule", snapshot }));
+			if (result === undefined) {
+				this.#setCopyState(row, target, "scheduled");
+				console.log({
+					...this.deps.logParams(),
+					message: "fokos/repartition: a target restarts to restore the snapshot.",
+					repartitionId: row.id,
+					target: target.partitionId,
+				});
+			}
+		}
+		// After a restart, this call starts the target: the restore deleted its alarm, and no route points at it.
+		result ??= await this.#forkCall(peer.fokosRpc("fork", { ...base, kind: "status", final }));
+		switch (result?.outcome) {
+			case "ready":
+			case "pages":
+				return result.outcome;
+			case "restored":
+				return final ? "restored" : "scheduled";
+			case "not_landed":
+				return "none";
+			case undefined:
+				return undefined;
+		}
+	}
+
+	/** The answer of a `fork` action, or undefined when the target restarted or gave no answer in time. */
+	async #forkCall(call: Promise<FokosForkResult>): Promise<FokosForkResult | undefined> {
+		try {
+			return await this.#inTime(call);
+		} catch (error) {
+			if (isForkRestart(error)) {
+				return undefined;
+			}
+			throw error;
+		}
+	}
+
+	/** The result of `call`, or undefined after `forkCallTimeoutMs`. The write pause must end, so no call can hold it. */
+	async #inTime<T>(call: Promise<T>): Promise<T | undefined> {
+		const { platform } = this.deps;
+		let timer: FokosTimer | undefined;
+		const timeout = new Promise<undefined>((resolve) => {
+			timer = platform.setTimeout(() => resolve(undefined), this.deps.config().forkCallTimeoutMs);
+		});
+		try {
+			return await Promise.race([call, timeout]);
+		} finally {
+			platform.clearTimeout(timer);
+		}
+	}
+
+	#setCopyState(row: RepartitionRow, target: RepartitionTargetRow, copyState: FokosTargetCopyState): void {
+		this.store.transactionSync(() => {
+			this.store.setTargetCopyState(row.id, target.partitionId, copyState);
+			this.store.refreshRepartitionDue(row.id, this.deps.platform.now());
+		});
 	}
 
 	/**
@@ -807,9 +1033,21 @@ export class RepartitionSource {
 		}
 	}
 
-	/** Tells a target that prepared its snapshot whether it owns its slice. It writes nothing. */
-	acceptForkReady(req: FokosForkReadyRequest): FokosForkReadyResult {
-		return { cutOver: cutOver(this.#requireTarget(req.repartitionId, req.target).row.state) };
+	/**
+	 * Records that a target prepared its snapshot, and tells it whether it owns its slice. The last target makes
+	 * the cutover due. When the alarm write fails, the target sends its message again.
+	 */
+	async acceptForkReady(req: FokosForkReadyRequest, now = this.deps.platform.now()): Promise<FokosForkReadyResult> {
+		const { row, target } = this.#requireTarget(req.repartitionId, req.target);
+		if (row.state === "copying") {
+			this.#setCopyState(row, target, "ready");
+			try {
+				await this.deps.ensureAlarmSet(now);
+			} finally {
+				this.deps.scheduleWork();
+			}
+		}
+		return { cutOver: cutOver(row.state) };
 	}
 
 	/**
@@ -1275,7 +1513,8 @@ export class RepartitionTarget {
 		if (req.kind === "status") {
 			return req.final ? this.#usePages() : { outcome: "not_landed" };
 		}
-		const { snapshots, restart, blockConcurrencyWhile } = this.deps.fork;
+		const { snapshots, blockConcurrencyWhile } = this.deps;
+		const { restart } = this.deps.fork;
 		if (!this.deps.hooks.migration.fork || !snapshots.canSnapshot()) {
 			return this.#usePages();
 		}
@@ -1318,7 +1557,8 @@ export class RepartitionTarget {
 	 * It runs in the constructor, before the migrations of the host, so it changes no table of the host.
 	 */
 	adoptFork(marker: FokosForkMarker, source: RepartitionIdentity, now = this.deps.platform.now()): void {
-		const { actorId, actorIdOf, databaseSize } = this.deps.fork;
+		const { databaseSize } = this.deps;
+		const { actorId, actorIdOf } = this.deps.fork;
 		this.store.transactionSync(() => {
 			const row = this.store.getRepartition(marker.repartitionId);
 			invariant(row?.state === "copying", () => `fokos/repartition.adoptFork: ${marker.repartitionId} is in ${row?.state}, not in copying`);
@@ -1390,7 +1630,8 @@ export class RepartitionTarget {
 			case "headroom": {
 				const trim = this.store.getTrim();
 				invariant(trim, "fokos/repartition: a target in staging has a trim record");
-				const { databaseSize, maxSizeBytes } = this.deps.fork;
+				const { databaseSize } = this.deps;
+				const { maxSizeBytes } = this.deps.fork;
 				const limit = maxSizeBytes();
 				const size = databaseSize();
 				const headroom = Math.min(config.prepareTrimMaxBytes, (limit * config.prepareTrimPercent) / 100);
@@ -1655,6 +1896,7 @@ function targetInitRequest(
 		slice: materializeSlice(target.slice, source.identity),
 		...(planned.rangeDepth === undefined ? {} : { rangeDepth: planned.rangeDepth }),
 		...(planned.rangeAncestors === undefined ? {} : { rangeAncestors: planned.rangeAncestors }),
+		...(planned.copy === undefined ? {} : { copy: planned.copy }),
 	};
 }
 
@@ -1735,12 +1977,13 @@ export function toStatusEntry(r: RepartitionStatusRow, shardGroup: string): Foko
 	return {
 		repartition: { id: r.id, seq: r.seq, kind: r.kind, state: r.state, routingHash: r.routingHash, origin: r.origin },
 		target:
-			r.targetIndex < 0 || r.partitionId === null || r.initialization === null
+			r.targetIndex < 0 || r.partitionId === null || r.initialization === null || r.copyState === null
 				? null
 				: {
 						index: r.targetIndex,
 						ref: partitionRefOf(shardGroup, r.partitionId),
 						initialization: r.initialization,
+						copyState: r.copyState,
 						acknowledged: r.acknowledged,
 					},
 	};

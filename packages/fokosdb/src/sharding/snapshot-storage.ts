@@ -8,7 +8,10 @@ import type { FokosSnapshotHandle } from "../protocol/sharding/control.js";
 export interface FokosSnapshotStorage {
 	/** False when the storage has no snapshot methods, or after a call that threw because the back-end has no snapshots. */
 	canSnapshot(): boolean;
-	/** A snapshot of the storage of this object, which another object can restore. Call it only when `canSnapshot()` is true. */
+	/**
+	 * A snapshot of the storage of this object, which another object can restore. It has each write from before
+	 * the call. Call it only when `canSnapshot()` is true.
+	 */
 	snapshot(): Promise<FokosSnapshotHandle>;
 	/**
 	 * Schedules a restore for the next start of this object. It replaces all storage, then writes `kvData`,
@@ -39,7 +42,13 @@ export function makeSnapshotStorage(storage: DurableObjectStorage): FokosSnapsho
 	};
 	return {
 		canSnapshot: () => !unsupported && typeof platform.snapshot === "function" && typeof platform.onNextSessionRestore === "function",
-		snapshot: () => attempt(async () => await platform.snapshot!()),
+		snapshot: () =>
+			attempt(async () => {
+				// Both calls make sure that each earlier write is committed, so the snapshot has it.
+				await storage.sync();
+				await storage.getCurrentBookmark();
+				return await platform.snapshot!();
+			}),
 		scheduleRestore: (snapshot, kvData) => attempt(async () => await platform.onNextSessionRestore!(snapshot, { kvData })),
 	};
 }

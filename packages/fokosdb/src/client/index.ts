@@ -146,7 +146,15 @@ export type {
 	RepartitionStatus,
 	StatusTarget,
 } from "./admin.js";
-export type { FokosImportState, RepartitionKind, RepartitionState, TargetInitialization } from "../protocol/sharding/control.js";
+export type {
+	FokosCopyChoice,
+	FokosCopyMethod,
+	FokosImportState,
+	FokosTargetCopyState,
+	RepartitionKind,
+	RepartitionState,
+	TargetInitialization,
+} from "../protocol/sharding/control.js";
 
 // ─── Table options ────────────────────────────────────────────────────────────
 
