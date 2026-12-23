@@ -156,3 +156,21 @@ export type CallPartitionOptions<Ops extends FokosCustomOperationSpec, K extends
 
 /** The result of `callPartition`: the value that the handler returned, and the partition that ran it. */
 export type CallPartitionResult<Res> = { value: Res; meta: SinglePartitionMeta };
+
+/**
+ * The argument of `fokosTrimStep()` of a partition class. `C` is the type of the cursor, which must be data
+ * that structured clone can copy.
+ */
+export type FokosTrimStep<C> = {
+	/** The cursor that the last step returned. Null in the first step. */
+	readonly cursor: C | null;
+	/** The number of rows that one step must not exceed. */
+	readonly maxRows: number;
+	/**
+	 * True when this partition owns the key. Give the route key of the operation that wrote the row, with its
+	 * sort key when it had one: a very large hash key gets range partitions of its own, and each one owns a range
+	 * of its sort keys. With no sort key, only the first one of them answers true. It throws for an invalid key.
+	 * A BLOB column gives an `ArrayBuffer`, so make a `Uint8Array` from it first.
+	 */
+	readonly owns: (key: { hashKey: HashKey; sortKey?: SortKey }) => boolean;
+};

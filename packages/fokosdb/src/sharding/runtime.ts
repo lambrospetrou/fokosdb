@@ -12,7 +12,7 @@
 import { FokosError, FokosInternalError, FokosUnavailableError, FokosValidationError } from "../shared/errors.js";
 import invariant from "../shared/invariant.js";
 import { DESTROY_ABORT_SENTINEL, FORK_RESTART_SENTINEL } from "../shared/cf-utils.js";
-import { throttleTrailing } from "../shared/tsutils.js";
+import { isThenable, throttleTrailing } from "../shared/tsutils.js";
 import { AddResult } from "../shared/bloom-filter.js";
 import { attachRouting, envelope, RouteCollector, routedError } from "./envelope.js";
 import {
@@ -3774,10 +3774,6 @@ function storedPolicyOf<TPolicy>(routeCtx: FokosRouteContext<TPolicy>): FokosSto
 
 function routeContextOf<TPolicy>(identity: FokosPartitionIdentity, stored: FokosStoredPolicy<TPolicy>): FokosRouteContext<TPolicy> {
 	return { protocol: FOKOS_PROTOCOL_LEVEL, ...identity.ref, topology: identity.topology, ...stored };
-}
-
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-	return typeof value === "object" && value !== null && typeof (value as { then?: unknown }).then === "function";
 }
 
 /** True when the digits of a routingHash follow the whole path a hash partition id encodes: the root index, then one child index per level. */

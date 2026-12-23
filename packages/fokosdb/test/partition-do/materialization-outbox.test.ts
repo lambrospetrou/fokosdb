@@ -69,6 +69,7 @@ describe("FokosMigrationHost — the export fences of the outbox stream", () => 
 			captureChanges: () => true,
 			selfId: () => selfId,
 			routingHashForKey: partitionRoutingHashOf(state),
+			trimSubclassStep: () => null,
 		});
 	}
 

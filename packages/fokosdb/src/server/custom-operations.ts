@@ -2,6 +2,7 @@
  * The custom operations of a partition class: the checks of their declarations, their registry
  * entries, and the run of one handler call with its context and its local API.
  */
+import { isThenable } from "../shared/tsutils.js";
 import type { FokosCustomOperation, FokosCustomOperationContext, FokosLocalItemsAPI } from "../shared/custom-operation-types.js";
 import type { BatchGetItemsOptions, BatchWriteItemsOptions } from "../shared/batch-api-types.js";
 import type {
@@ -530,10 +531,4 @@ class CustomOperationCall {
 		const { meta: _meta, ...result } = batchWriteItemsResult(opts, [part]);
 		return result;
 	}
-}
-
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-	return (
-		(typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function"
-	);
 }

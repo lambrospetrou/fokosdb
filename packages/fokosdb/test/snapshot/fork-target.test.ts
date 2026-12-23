@@ -90,6 +90,68 @@ describe.each<RepartitionKind>(["hash_split", "range_split", "key_promotion"])("
 	});
 });
 
+describe.each<RepartitionKind>(["hash_split", "range_split", "key_promotion"])("the tables of a subclass after a %s", (kind) => {
+	type Row = { id: number; hk: string; sk: string };
+	const rowsOf = async (doName: string) =>
+		await on(doName, (_i, s) => s.storage.sql.exec<Row>(`SELECT id, hk, sk FROM audit ORDER BY id`).toArray());
+
+	it("keeps the rows of the target only, in steps that continue after an error and a restart", async ({ expect }) => {
+		const { source, keys, hashKey } = await makeCase(kind);
+		await on(source.doName, (_i, { storage }) => {
+			storage.sql.exec(`CREATE TABLE audit (id INTEGER PRIMARY KEY, hk TEXT NOT NULL, sk TEXT NOT NULL)`);
+			keys.forEach(([hk, sk]) => storage.sql.exec(`INSERT INTO audit (hk, sk) VALUES (?, ?)`, hk, sk));
+		});
+		const before = await rowsOf(source.doName);
+		const fork = await Fork.start(source, kind, hashKey);
+		const snapshot = await fork.snapshot();
+		const cursorsOf = new Map<ForkTarget, (number | null)[]>();
+		for (const target of fork.targets) {
+			const cursors: (number | null)[] = [];
+			cursorsOf.set(target, cursors);
+			// The headroom deletes each foreign item before the cutover.
+			configure(target.ctx, {
+				runtimeConfig: { prepareTrimMaxBytes: 1e9, prepareTrimPercent: 100, trimStepRows: 5, fastPathDelayMs: 1, fallbackAlarmMs: 1 },
+			});
+			snapshotTestSettings.get(target.ctx.doName)!.trimStep = ({ cursor, maxRows, owns }, { sql }) => {
+				cursors.push(cursor);
+				const rows = sql.exec<Row>(`SELECT id, hk, sk FROM audit WHERE id > ? ORDER BY id LIMIT ?`, cursor ?? 0, maxRows).toArray();
+				rows
+					.filter((row) => !owns({ hashKey: row.hk, sortKey: row.sk }))
+					.forEach((row) => sql.exec(`DELETE FROM audit WHERE id = ?`, row.id));
+				if (cursors.length === 2) {
+					throw new Error("trim step failed");
+				}
+				const next = rows.length < maxRows ? null : { cursor: rows.at(-1)!.id };
+				return cursors.length === 3 ? (Promise.resolve(next) as never) : next;
+			};
+			await target.schedule(snapshot);
+			await target.awaitPrepared();
+			expect(cursors).toEqual([]);
+		}
+		await fork.cutover();
+		const kept: Row[] = [];
+		for (const [target, cursors] of cursorsOf) {
+			await target.startImport();
+			await target.awaitTrimmed(async () => {
+				if (cursors.length === 4) {
+					await restart(target.ctx.doName);
+				}
+			});
+			// The second step ran three times: an error and a promise roll its writes back.
+			expect(cursors.slice(0, 5)).toEqual([null, 5, 5, 5, 10]);
+			expect(cursors.length).toBe(Math.floor(before.length / 5) + 3);
+			const rows = await rowsOf(target.ctx.doName);
+			await on(target.ctx.doName, (instance) => {
+				const owns = fokosOf(instance).ownerCheck();
+				expect(rows.filter((row) => !owns({ hashKey: kb(row.hk), sortKey: kb(row.sk) }))).toEqual([]);
+			});
+			kept.push(...rows);
+		}
+		expect(kept.sort((a, b) => a.id - b.id)).toEqual(before.filter((row) => hashKey === undefined || row.hk === hashKey));
+		expect(await rowsOf(source.doName)).toEqual(before);
+	});
+});
+
 /** A source with `count` hash keys, and its snapshot split in `copying`. */
 async function startHashSplit(count = 12, opts?: PartitionOptions) {
 	const source = makeSource(opts);

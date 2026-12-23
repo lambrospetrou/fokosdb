@@ -128,7 +128,8 @@ import {
 	unknownCustomOperation,
 	type CustomOperationHost,
 } from "./custom-operations.js";
-import type { FokosCustomOperations, FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
+import { isThenable } from "../shared/tsutils.js";
+import type { FokosCustomOperations, FokosCustomOperationSpec, FokosTrimStep } from "../shared/custom-operation-types.js";
 import {
 	CONFLICT_CODES,
 	FokosConflictError,
@@ -730,14 +731,51 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	 *
 	 * A handler must be synchronous, and must read and write items only through `opCtx.local`. A direct
 	 * write to `this.ctx.storage` skips the lock check, the change capture, the size checks, and the TTL,
-	 * and a row of a table of its own stays on the source after a split. A key outside the scope of the
-	 * call throws: check it with `opCtx.owns`, and clip a query with `opCtx.ownedSortKeyEnd`. All writes
-	 * of one call are one storage transaction, and a large one makes the other requests of the partition
-	 * wait. A custom operation is not retried automatically, so a handler that must be safe to repeat
+	 * and a split does not move the rows of a table of its own (see `fokosTrimStep`). A key outside the scope
+	 * of the call throws: check it with `opCtx.owns`, and clip a query with `opCtx.ownedSortKeyEnd`. All
+	 * writes of one call are one storage transaction, and a large one makes the other requests of the
+	 * partition wait. A custom operation is not retried automatically, so a handler that must be safe to repeat
 	 * stores its own idempotency key in an item.
 	 */
 	protected fokosCustomOperations(): FokosCustomOperations<FokosCustomOperationSpec> {
 		return {};
+	}
+
+	/**
+	 * Override to delete the rows of the other partitions from the tables of your own, after a repartition by
+	 * snapshot. The new partition starts with a copy of each table and each KV key of its source, and FokosDB
+	 * cleans its own tables only. FokosDB calls this method again and again in the background, after the new
+	 * partition takes its keys and FokosDB deleted the items of the other partitions. The README has an example.
+	 *
+	 * Return a cursor to get one more step, or null when no row is left to check. A step must be synchronous and
+	 * small. Its writes and its cursor commit in one transaction, so a restart continues from the last cursor.
+	 * When a step throws, its writes roll back and it runs again later. The partition cannot split or promote a
+	 * key until this method returns null. The rows also count for its size limit, so a step that always throws
+	 * can in the end stop the writes.
+	 *
+	 * The tables can have rows of other partitions at any time: a new partition has them until its cleanup ends,
+	 * and the source of a promotion keeps the rows of the promoted key. Thus always check `opCtx.owns` before you
+	 * use a row. A repartition by pages moves no row of these tables and does not call this method, and FokosDB
+	 * can use pages for each repartition. Thus keep in these tables only data that you can make again.
+	 */
+	protected fokosTrimStep(_step: FokosTrimStep<unknown>): { cursor: unknown } | null {
+		return null;
+	}
+
+	#trimSubclassStep(cursor: unknown, maxRows: number): { cursor: unknown } | null {
+		const owns = this.fokos.ownerCheck();
+		const next = this.fokosTrimStep({
+			cursor,
+			maxRows,
+			owns: ({ hashKey, sortKey }) => owns({ hashKey: KeyCodec.encode(hashKey), sortKey: KeyCodec.encodeOptional(sortKey) }),
+		});
+		if (isThenable(next)) {
+			// The throw rolls back the writes from before the first await of the step.
+			throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_local_must_be_sync, {
+				message: "fokosTrimStep must be synchronous",
+			});
+		}
+		return next;
 	}
 
 	/**
@@ -1156,6 +1194,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				captureChanges: () => this.#captureEnabled(),
 				selfId: () => this.#actorId,
 				routingHashForKey: (hashKey) => this.fokos.routingHashForKey(hashKey),
+				trimSubclassStep: (cursor, maxRows) => this.#trimSubclassStep(cursor, maxRows),
 			}),
 			// After the cutover the export claims skip the moved rows, so only the export calls from before
 			// the cutover can carry them. The raise commits with the cutover, so each of those calls has an

@@ -28,6 +28,7 @@ describe("FokosMigrationHost.validatePage", () => {
 				captureChanges: () => false,
 				selfId: () => "self",
 				routingHashForKey,
+				trimSubclassStep: () => null,
 			});
 			const slice = { kind: "promoted_routing_hash" as const, routingHash: routingHashForKey(kb("a")) };
 			const inSlice = (key: RouteKey) => KeyCodec.compare(key.hashKey, kb("a")) === 0;

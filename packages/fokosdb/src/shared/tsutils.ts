@@ -21,6 +21,12 @@ export function isArray(value: unknown): value is readonly unknown[] {
 	return Array.isArray(value);
 }
 
+export function isThenable(value: unknown): value is PromiseLike<unknown> {
+	return (
+		(typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function"
+	);
+}
+
 /**
  * Calls `fn` at most once per interval, at the end of the interval.
  *

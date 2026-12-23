@@ -5,7 +5,7 @@
  * find the classes its bindings name.
  */
 export { FokosDBPartitionDO } from "./do-partition.js";
-/** The types of the custom operations that a subclass returns from `fokosCustomOperations()`. */
+/** The types of the custom operations that a subclass returns from `fokosCustomOperations()`, and the argument of `fokosTrimStep()`. */
 export type {
 	FokosCustomOperation,
 	FokosCustomOperationContext,
@@ -13,6 +13,7 @@ export type {
 	FokosCustomOperationSpec,
 	FokosLocalItemsAPI,
 	FokosLocalItemsReader,
+	FokosTrimStep,
 } from "../shared/custom-operation-types.js";
 /** The return types of the `fokosConfig()` hook of each Durable Object class. */
 export type {

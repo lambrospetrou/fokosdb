@@ -20,7 +20,7 @@
  *
  * A target can also start from a snapshot of its source (`fork`). It then has every row of the source. The
  * `fix` steps change the small tables to the state that the streams above give, and the trim steps delete
- * the item rows of the other partitions.
+ * the item rows of the other partitions. The last trim steps are those of the tables of a subclass.
  */
 import { KeyCodec } from "../../sharding/key-codec.js";
 import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
@@ -96,6 +96,9 @@ type TrimCursor =
 	| { at: "promotions"; after: RoutingHash | null }
 	| { at: "buckets"; from: FokosCompositeKey | null };
 
+/** The position after the item rows: the cursor of the subclass, in its own tables. */
+type SubclassTrimCursor = { at: "subclass"; from: unknown };
+
 /** The first position of the storage order, and the interval of every row. */
 const FIRST_POSITION = { routingHash: asRoutingHash(new Uint8Array(ROUTING_HASH_BYTES)) };
 const ALL_ROWS: KeyRange = { start: FIRST_POSITION, end: null };
@@ -113,16 +116,29 @@ export type FokosMigrationHostDeps = {
 	selfId: () => string;
 	/** The routingHash of a hash key in the shard group of this partition. */
 	routingHashForKey: (hashKey: KeyBytes) => RoutingHash;
+	/** One step of the cleanup of the tables of a subclass, inside the transaction of the runtime. Null when it is complete. */
+	trimSubclassStep: (cursor: unknown, maxRows: number) => { cursor: unknown } | null;
 };
 
 export class FokosMigrationHost implements MigrationHost {
 	readonly fork: MigrationForkHost = {
 		promotionBytes: (routingHash) => estimate(ITEMS_MODEL, this.deps.store.itemStats.factsOf(routingHash)),
 		fixStep: (cursor, input) => this.#fixStep(cursor as FixCursor | null, input),
-		trimStep: (cursor, input) => trimForeignItems(this.deps.store, cursor, input),
+		trimStep: (cursor, input) => this.#trimStep(cursor as TrimCursor | SubclassTrimCursor | null, input),
 	};
 
 	constructor(private readonly deps: FokosMigrationHostDeps) {}
+
+	#trimStep(cursor: TrimCursor | SubclassTrimCursor | null, input: FokosForkInput): { nextCursor: unknown; foreignRowsLeft: boolean } {
+		if (cursor?.at !== "subclass") {
+			const step = trimForeignItems(this.deps.store, cursor, input);
+			// The subclass always starts in a step of its own. The step that deletes the last item can run before the
+			// cutover, and the work of the subclass must not delay the cutover.
+			return step.nextCursor === null ? { nextCursor: { at: "subclass", from: null }, foreignRowsLeft: false } : step;
+		}
+		const next = this.deps.trimSubclassStep(cursor.from, input.budget.rows);
+		return { nextCursor: next === null ? null : { at: "subclass", from: next.cursor }, foreignRowsLeft: false };
+	}
 
 	/**
 	 * Each key stream reads `interval`, the storage interval of the target, in storage order, and
