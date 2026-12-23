@@ -92,6 +92,11 @@ export type FokosLifecycle = {
 	 * its partitioned data. A promotion stops only the writes of its routingHash: see `writableCheck`.
 	 */
 	writesPaused: boolean;
+	/**
+	 * True while the targets of a split or of a promotion copy a snapshot of this partition. A local state change
+	 * that the targets must get can then be lost.
+	 */
+	snapshotCopyActive: boolean;
 	/** True after the `prepareDestroy` action. Every operation is refused, and a host job or timer must make no transition. */
 	destroying: boolean;
 };

@@ -14,6 +14,8 @@
  * is a router after the cutover, so its cursors do not change. A promotion source continues to send
  * its other keys, and its cursors move past the moved items. Thus the pages of a promotion use the
  * cursor snapshot that the cutover stored.
+ *
+ * A child can also start from a snapshot of its source (`fork`). It then has every row of the source.
  */
 import { KeyCodec } from "../../sharding/key-codec.js";
 import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
@@ -24,14 +26,15 @@ import {
 	collectStream,
 	comparePositions,
 	rowFilter,
+	trimForeignItems,
 	type StreamReader,
 } from "../../shared/partition/fokos-migration-host.js";
 import type { KeyRange, StorageCursor } from "../../shared/partition/partition-store.js";
 import type { FokosSlice } from "../../protocol/sharding/control.js";
-import type { MigrationHost, RouteKey } from "../../sharding/repartition-types.js";
+import type { MigrationForkHost, MigrationHost, RouteKey } from "../../sharding/repartition-types.js";
 import type { FokosMigrationPageBudget } from "../../sharding/runtime-config.js";
 import type { MaterializationStore, MigratedLatestItem, MigratedState } from "./materialization-store.js";
-import type { ItemFacts } from "../../shared/partition/item-size.js";
+import { estimate, LATEST_ITEMS_MODEL, type ItemFacts } from "../../shared/partition/item-size.js";
 
 /** The page size estimate of a position or of a `target_retry` row, beside the item. */
 const LINKED_ROW_BYTES = 64;
@@ -61,6 +64,19 @@ export type MaterializationMigrationHostDeps = {
 const STREAM_ORDER: Record<MaterializationHostCursor["stream"], number> = { items: 0, producer_fences: 1, state: 2 };
 
 export class MaterializationMigrationHost implements MigrationHost {
+	readonly fork: MigrationForkHost = {
+		promotionBytes: (routingHash) => estimate(LATEST_ITEMS_MODEL, this.deps.store.itemStats.factsOf(routingHash)),
+		fixStep: (cursor, { slice, sourceActorId, budget }) => {
+			const { store } = this.deps;
+			const nextCursor = store.adoptSnapshotStep(sourceActorId, (cursor as number | null) ?? 0, budget.rows);
+			if (nextCursor === null && slice.kind === "promoted_routing_hash") {
+				store.itemStats.createCopiedFirst(slice.routingHash);
+			}
+			return { nextCursor };
+		},
+		trimStep: (cursor, input) => trimForeignItems(this.deps.store, cursor, input),
+	};
+
 	constructor(private readonly deps: MaterializationMigrationHostDeps) {}
 
 	buildPage(

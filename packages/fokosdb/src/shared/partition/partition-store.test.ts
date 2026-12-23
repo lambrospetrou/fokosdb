@@ -1477,10 +1477,10 @@ describe("PartitionStore - deletion watermark", () => {
 			expect(before).toEqual({ maxDeleteTxOrderTs: 555, maxDeletedV: 2 });
 
 			// The cleanup a promotion runs over the routingHash it is moving.
-			store.deleteItemsBatchForRoutingHash(P(kb("alice")), 1000);
-			store.itemStats.remove(P(kb("alice")));
-
-			expect(store.hasItemsForRoutingHash(P(kb("alice")))).toBe(false);
+			expect(store.deleteForeignItems(rangeStorageInterval(P(kb("alice")), null, null), 1000, Infinity)).toMatchObject({
+				rows: 2,
+				done: true,
+			});
 			expect(store.getDeletionMetadata()).toEqual(before);
 		});
 	});

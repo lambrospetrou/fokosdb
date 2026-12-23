@@ -58,7 +58,7 @@
 			"tag": "v8",
 		},
 		{
-			"new_sqlite_classes": ["SnapshotTransactionCoordinatorDO"],
+			"new_sqlite_classes": ["SnapshotTransactionCoordinatorDO", "SnapshotMaterializationDO"],
 			"tag": "v9",
 		},
 	],
@@ -151,6 +151,10 @@
 			{
 				"class_name": "SnapshotTransactionCoordinatorDO",
 				"name": "SNAPSHOT_TRANSACTION_COORDINATOR_DO",
+			},
+			{
+				"class_name": "SnapshotMaterializationDO",
+				"name": "SNAPSHOT_MATERIALIZATION_DO",
 			},
 		],
 	},
