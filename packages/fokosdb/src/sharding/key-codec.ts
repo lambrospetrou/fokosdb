@@ -61,6 +61,10 @@ function encode(key: string | Uint8Array): KeyBytes {
 		}
 		return asKeyBytes(textEncoder.encode(key));
 	}
+	if (!(key instanceof Uint8Array)) {
+		// `set` below copies no byte of an `ArrayBuffer`, so all such keys of one length would be one key.
+		throw new TypeError("a key must be a string or a Uint8Array");
+	}
 	if (key.byteLength === 0) {
 		throw new FokosValidationError(SHARDING_VALIDATION_CODES.key_encode_empty, { message: "a key must not be an empty binary value" });
 	}
