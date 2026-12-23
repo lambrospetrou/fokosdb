@@ -43,6 +43,7 @@ export type RepartitionRefusal =
 	| "not_promoted"
 	| "split_in_progress"
 	| "promotion_in_progress"
+	| "trim_in_progress"
 	| "max_depth"
 	| "fewer_items"
 	| "not_supported"

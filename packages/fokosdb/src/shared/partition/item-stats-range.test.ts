@@ -525,4 +525,80 @@ describe("ItemStats on a range leaf, after a defect", () => {
 			});
 		}
 	});
+
+	describe("with the one bucket of a snapshot of a hash leaf", () => {
+		const total = 200;
+		const K = 4;
+
+		/** One bucket with `total` items, as a hash leaf keeps it. */
+		function oneBucket(store: PartitionStore, state: DurableObjectState): void {
+			importPage(store, HK_LOW, "a", total);
+			expect(buckets(state).map((r) => r.facts.itemCount)).toEqual([total]);
+		}
+
+		it("cuts K items from it at an insert, and reads a number of rows that does not depend on its size", async () => {
+			await withRangeLeaf(({ state, storeWith }) => {
+				oneBucket(storeWith(total), state);
+				const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+				const sql = {
+					exec: (query: string, ...bindings: unknown[]) => {
+						const cursor = state.storage.sql.exec(query, ...bindings);
+						cursors.push(cursor);
+						return cursor;
+					},
+				};
+				const recording = new Proxy(state.storage, {
+					get: (target, name) => {
+						const value: unknown = name === "sql" ? sql : Reflect.get(target, name, target);
+						return typeof value === "function" ? (value.bind(target) as unknown) : value;
+					},
+				});
+				const store = new PartitionStore(recording, { isRangeLeaf: () => true, rangeBucketMinItems: K });
+				for (let i = 0; i < 80; i++) {
+					cursors.length = 0;
+					// Each insert goes to the end, so it goes to the large bucket until that bucket is small.
+					put(store, HK_HIGH, `z${String(i).padStart(3, "0")}`, 10);
+					expect(cursors.reduce((n, c) => n + c.rowsRead, 0)).toBeLessThan(10 * K);
+					const counts = expectBuckets(state, K, total).map((r) => r.facts.itemCount);
+					if (i === 0) {
+						expect(counts).toEqual([K, total + 1 - K]);
+					}
+				}
+				expectBuckets(state, K);
+			});
+		});
+
+		it("cuts it completely in steps of a limited size", async () => {
+			await withRangeLeaf(({ state, storeWith }) => {
+				oneBucket(storeWith(total), state);
+				const store = storeWith(K);
+				let from: FokosCompositeKey | null = null;
+				let steps = 0;
+				do {
+					from = store.itemStats.cutLargeBuckets(RH, from, 20);
+					steps++;
+					expectBuckets(state, K, total);
+				} while (from !== null);
+				expectBuckets(state, K);
+				// Each step moves 20 items, and the last bucket keeps at most 2K items.
+				expect(steps).toBe(10);
+			});
+		});
+
+		it("creates the first bucket of a small routingHash, which has none on a hash leaf", async () => {
+			await withRangeLeaf(({ state, storeWith }) => {
+				const store = storeWith(K);
+				store.itemStats.createCopiedFirst(RH);
+				expect(buckets(state)).toEqual([]);
+				importPage(store, HK_LOW, "a", 3);
+				state.storage.sql.exec(`DELETE FROM item_stats`);
+				store.itemStats.createCopiedFirst(RH);
+				const [first] = expectBuckets(state, K);
+				expect(first.facts.itemCount).toBe(3);
+				// A second call changes nothing.
+				store.itemStats.createCopiedFirst(RH);
+				expect(expectBuckets(state, K)).toEqual([first]);
+			});
+		});
+	});
 });

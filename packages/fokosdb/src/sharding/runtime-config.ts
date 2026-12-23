@@ -69,7 +69,10 @@ export type FokosRuntimeConfig = Readonly<{
 	 * delay in the same isolate, with a timer. It does not wait for the alarm.
 	 */
 	fastPathDelayMs: number;
-	/** The maximum number of pages that a target copies from its source in one run of background work. */
+	/**
+	 * The maximum number of pages that a target copies from its source in one run of background work. For a
+	 * target that prepares a restored snapshot, it is the maximum number of prepare steps.
+	 */
 	importPagesPerPass: number;
 	/**
 	 * The memory of the router cache. A router keeps the deeper hash partitions that it learns from the
@@ -159,6 +162,27 @@ export type FokosRuntimeConfig = Readonly<{
 	promotionsPageEntries: number;
 	/** The maximum estimated size of one page of the `promotions` action. */
 	promotionsPageBytes: number;
+	/**
+	 * A target that restored a snapshot of its source starts with the size of the source. Before it becomes
+	 * the owner of its slice, it deletes rows of the other partitions until its database is smaller by the
+	 * lower of these two values: a number of bytes, and a percentage of the size limit of the partition. The
+	 * writes that arrive after the cutover then have free space.
+	 */
+	prepareTrimMaxBytes: number;
+	prepareTrimPercent: number;
+	/**
+	 * The maximum number of rows, and of item bytes, in one step of a target that prepares a restored
+	 * snapshot. No request runs in this time, so the values are higher than those of `trimStepRows`.
+	 */
+	prepareStepRows: number;
+	prepareStepBytes: number;
+	/**
+	 * After the cutover, the target deletes the other rows that are not its own in the background. These are
+	 * the maximum number of rows, and of item bytes, in one step. Requests run between two steps, and the
+	 * target waits at least `fastPathDelayMs` between them.
+	 */
+	trimStepRows: number;
+	trimStepBytes: number;
 }>;
 
 export type FokosRuntimeConfigOverrides = Partial<FokosRuntimeConfig>;
@@ -190,6 +214,12 @@ export const DEFAULT_RUNTIME_CONFIG: FokosRuntimeConfig = Object.freeze({
 	migrationScanRows: 100_000,
 	promotionsPageEntries: 1_000,
 	promotionsPageBytes: 20 * 1024 * 1024,
+	prepareTrimMaxBytes: 100 * 1024 * 1024,
+	prepareTrimPercent: 20,
+	prepareStepRows: 100_000,
+	prepareStepBytes: 64 * 1024 * 1024,
+	trimStepRows: 5_000,
+	trimStepBytes: 8 * 1024 * 1024,
 });
 
 const RUNTIME_CONFIG_KEYS = Object.keys(DEFAULT_RUNTIME_CONFIG) as (keyof FokosRuntimeConfig)[];
@@ -219,6 +249,12 @@ const MINIMUMS: { [K in keyof FokosRuntimeConfig]?: number } = {
 	migrationScanRows: 1,
 	promotionsPageEntries: 1,
 	promotionsPageBytes: 1,
+	prepareTrimMaxBytes: 0,
+	prepareTrimPercent: 0,
+	prepareStepRows: 1,
+	prepareStepBytes: 1,
+	trimStepRows: 1,
+	trimStepBytes: 1,
 };
 
 /**
@@ -267,6 +303,7 @@ function validate(c: FokosRuntimeConfig): void {
 		c.promotionsPageBytes <= RPC_MESSAGE_MAX_BYTES,
 		() => `promotionsPageBytes must be at most ${RPC_MESSAGE_MAX_BYTES}, got ${c.promotionsPageBytes}`,
 	);
+	check(c.prepareTrimPercent <= 100, () => `prepareTrimPercent must be at most 100, got ${c.prepareTrimPercent}`);
 	check(c.sourceRetryBaseMs <= c.sourceRetryMaxMs, () => "sourceRetryBaseMs must be at most sourceRetryMaxMs");
 	check(c.importRetryBaseMs <= c.importRetryMaxMs, () => "importRetryBaseMs must be at most importRetryMaxMs");
 }

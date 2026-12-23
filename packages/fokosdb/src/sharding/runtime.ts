@@ -11,11 +11,17 @@
  */
 import { FokosError, FokosInternalError, FokosUnavailableError, FokosValidationError } from "../shared/errors.js";
 import invariant from "../shared/invariant.js";
-import { DESTROY_ABORT_SENTINEL } from "../shared/cf-utils.js";
+import { DESTROY_ABORT_SENTINEL, FORK_RESTART_SENTINEL } from "../shared/cf-utils.js";
 import { throttleTrailing } from "../shared/tsutils.js";
 import { AddResult } from "../shared/bloom-filter.js";
 import { attachRouting, envelope, RouteCollector, routedError } from "./envelope.js";
-import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES, SHARDING_VALIDATION_CODES } from "./errors.js";
+import {
+	isAwaitingData,
+	SHARDING_INTERNAL_CODES,
+	SHARDING_ROUTING_CODES,
+	SHARDING_UNAVAILABLE_CODES,
+	SHARDING_VALIDATION_CODES,
+} from "./errors.js";
 import { FOKOS_PROTOCOL_LEVEL, type FokosLevelStep } from "../protocol/sharding/level.js";
 import { checkProtocolLevel, runAtLevel } from "./protocol-level.js";
 import {
@@ -46,7 +52,8 @@ import {
 	resolveRangePartitionContext,
 } from "./partition-id.js";
 import { isStrictSubSlice, planRangeFrontier, segmentIntersects, startCmp, endCmp, type FrontierBase } from "./range-frontier.js";
-import { RepartitionSource, RepartitionTarget, toStatusEntry, type RepartitionCommonDeps } from "./repartition-flow.js";
+import { cutOver, RepartitionSource, RepartitionTarget, toStatusEntry, type RepartitionCommonDeps } from "./repartition-flow.js";
+import { makeSnapshotStorage } from "./snapshot-storage.js";
 import { nextRoutingHash, storagePositionOf, type CompositeInterval } from "./storage-position.js";
 import {
 	compositeInInterval,
@@ -144,6 +151,8 @@ type AdminRefusal = { reason: string; row?: { id: string; state: RepartitionStat
  */
 const RPC_OPERATION_NAMES: { readonly [A in FokosShardingAction]: `fokosRpc.${A}` } = {
 	init: "fokosRpc.init",
+	fork: "fokosRpc.fork",
+	forkReady: "fokosRpc.forkReady",
 	startImport: "fokosRpc.startImport",
 	migrationPull: "fokosRpc.migrationPull",
 	migrationAck: "fokosRpc.migrationAck",
@@ -163,7 +172,7 @@ const RPC_OPERATION_NAMES: { readonly [A in FokosShardingAction]: `fokosRpc.${A}
 const CONTROL_LEVEL_STEPS: { readonly [A in FokosShardingAction]?: readonly FokosLevelStep[] } = {};
 
 /** The names of the built-in jobs. They run first, in this order. */
-const BUILTIN_JOBS = ["target_import", "target_ack", "source_repartition", "source_cleanup", "admin_outbox"] as const;
+const BUILTIN_JOBS = ["target_import", "target_ack", "trim", "source_repartition", "source_cleanup", "admin_outbox"] as const;
 
 /** The most outbox rows that one step of the `admin_outbox` job sends. */
 const ADMIN_OUTBOX_BATCH = 16;
@@ -438,6 +447,16 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			...deps,
 			hasIdentity: () => this.#identity !== undefined,
 			applyTargetIdentity: (req) => this.#applyTargetIdentity(req),
+			fork: {
+				snapshots: makeSnapshotStorage(opts.ctx.storage),
+				restart: () => opts.ctx.abort(FORK_RESTART_SENTINEL),
+				blockConcurrencyWhile: (fn) => opts.ctx.blockConcurrencyWhile(fn),
+				actorId: this.#actorId,
+				// The policy of a stored context is the policy of this table.
+				actorIdOf: (ctx, ref) => this.#stub(ctx as FokosRouteContext<TPolicy>, ref.doName).id.toString(),
+				databaseSize: () => opts.ctx.storage.sql.databaseSize,
+				maxSizeBytes: () => this.#maxSizeBytes(),
+			},
 		});
 		this.#scheduler = new FokosScheduler({
 			storage: opts.ctx.storage,
@@ -455,6 +474,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			// The sharding store migrates first, before the host runs its own migrations.
 			try {
 				this.#store.runMigrations();
+				await this.#adoptFork();
 				const identity = this.#store.getIdentity();
 				const stored = this.#store.getPolicy<TPolicy>();
 				if (identity && stored) {
@@ -986,14 +1006,13 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const retry = (opts: ResolveOptions) => (bloomOnRetry ? opts : HINTED_NO_BLOOM);
 		const notInitialized = FokosError.isCode(e, SHARDING_ROUTING_CODES.range_partition_not_initialized);
 		const notCutOver = FokosError.isCode(e, SHARDING_UNAVAILABLE_CODES.repartition_not_cut_over);
-		const awaitingData = isAwaitingData(e);
 		if (hint.learned && notInitialized) {
 			this.#store.deleteLearnedRangeSlice(routingHash, hint.learned);
 			return retry({ bloom: hint.via === "bloom", learnedRange: true });
 		}
 		// A Bloom hit can name the range root of a key whose promotion has not cut over. The exact
 		// resolution reads the route overrides, so it names the partition that owns the key now.
-		if (hint.via === "bloom" && (notInitialized || awaitingData || (readOnly && notCutOver))) {
+		if (hint.via === "bloom" && (notInitialized || isAwaitingData(e) || (readOnly && notCutOver))) {
 			return retry({ bloom: false, learnedRange: true });
 		}
 		if (hint.via === "hash" && (hint.relDepth ?? 1) > 1 && FokosError.isCode(e, SHARDING_ROUTING_CODES.hash_partition_not_initialized)) {
@@ -1615,7 +1634,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				if (activeRepartition === undefined) {
 					const active = store.firstActiveRepartition();
 					activeRepartition =
-						active && (active.state === "queued" || active.state === "planned" || active.state === "cutover")
+						active && active.state !== "completed" && active.state !== "cleaned"
 							? { id: active.id, kind: active.kind, state: active.state }
 							: null;
 				}
@@ -1837,6 +1856,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * - `init`: creates this partition as the target of a repartition, or confirms an identical
 	 *   earlier call. Only this action creates a range partition, and only this action tells a hash
 	 *   child that it exists.
+	 * - `fork`: asks this target to replace its storage with a snapshot of its source and to restart, or
+	 *   asks for the result of an earlier restore.
+	 * - `forkReady`: a target tells this source that its restored data is prepared, and learns whether it
+	 *   owns its slice.
 	 * - `startImport`: asks this target to start its import now, instead of at its own fallback alarm.
 	 * - `migrationPull`: serves one bounded migration page to a target that is still catching up.
 	 * - `migrationAck`: records that one target holds a complete copy of its slice.
@@ -1868,6 +1891,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 						switch (call.action) {
 							case "init":
 								return await this.#target.initAsTarget(call.req);
+							case "fork":
+								return await this.#target.fork(call.req);
+							case "forkReady":
+								return this.#source.acceptForkReady(call.req);
 							case "startImport":
 								return await this.#target.startImport(call.req);
 							case "migrationPull":
@@ -2053,6 +2080,9 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				attributes: { operation },
 			});
 		}
+		if (this.#store.hasTrim()) {
+			return { reason: "trim_in_progress" };
+		}
 		const identity = this.identity();
 		const policy = this.policy();
 		let check: FokosRepartitionCheck<TPolicy>;
@@ -2134,7 +2164,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			return { queued: false, ref, reason: refusal.reason };
 		}
 		const repeated = refusal.reason === "already_split" || refusal.reason === "already_promoted";
-		if (repeated && (row.state === "queued" || row.state === "planned" || row.state === "cutover")) {
+		if (repeated && row.state !== "completed" && row.state !== "cleaned") {
 			await this.#scheduler.ensureAlarmAtMost(this.#platform.now() + this.#config().fallbackAlarmMs);
 			this.#scheduler.wake();
 		}
@@ -2174,7 +2204,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			role: first !== undefined && cutOver(first.state) ? "router" : "owner",
 			destroying: this.#store.isDestroying(),
 			databaseSizeBytes: this.#ctx.storage.sql.databaseSize,
-			maxSizeBytes: this.#hooks.maxSizeBytes?.({ identity, policy: stored.policy }) ?? 0,
+			maxSizeBytes: this.#maxSizeBytes(),
 			import: record && record.state !== "active" ? { state: record.state, source: this.#target.sourceRef(record) } : null,
 			split: first
 				? {
@@ -2367,6 +2397,37 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	// ═══ identity ═══════════════════════════════════════════════════════════
 
 	/**
+	 * Completes a restore. With a fork marker, the storage is a copy of the storage of the source, and it has
+	 * the identity of the source.
+	 *
+	 * The alarm comes first, because the restore deleted it: it starts the prepare steps, and it retries the
+	 * initialization when the adoption fails.
+	 */
+	async #adoptFork(): Promise<void> {
+		const marker = this.#hooks.migration.fork && this.#store.getForkMarker();
+		if (!marker) {
+			return;
+		}
+		await this.#scheduler.ensureAlarmAtMost(this.#platform.now());
+		const identity = this.#store.getIdentity();
+		const stored = this.#store.getPolicy<TPolicy>();
+		invariant(identity && stored, "fokos/runtime: the restored snapshot has no identity");
+		this.#target.adoptFork(marker, { ctx: routeContextOf(identity, stored), identity });
+		console.log({
+			actorId: this.#actorId,
+			actorName: this.#ctx.id.name,
+			message: "fokos/runtime: the partition adopted a snapshot of its source.",
+			repartitionId: marker.repartitionId,
+			source: identity.ref.doName,
+		});
+	}
+
+	/** The size limit that this partition enforces with its stored policy, or 0 when it has no limit. */
+	#maxSizeBytes(): number {
+		return this.#hooks.maxSizeBytes?.({ identity: this.identity(), policy: this.policy() }) ?? 0;
+	}
+
+	/**
 	 * Validates the route context of a request against the stored identity, and stores the policy of a
 	 * request with a higher `policyVersion`. A root hash partition without an identity takes it from its first request. Every other
 	 * partition is created by the `init` action only. Synchronous: the `prepareDestroy` and `init` actions call
@@ -2478,7 +2539,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	#setIdentity(identity: FokosPartitionIdentity, stored: FokosStoredPolicy<TPolicy>): void {
 		this.#identity = identity;
 		this.#stored = stored;
-		this.#routeCtx = { protocol: FOKOS_PROTOCOL_LEVEL, ...identity.ref, topology: identity.topology, ...stored };
+		this.#routeCtx = routeContextOf(identity, stored);
 		// The own slice is not in the list: a learner decodes it from the partition ID of the node.
 		this.#rangeAncestors = identity.range?.ancestors ?? [];
 	}
@@ -3261,6 +3322,11 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		if (this.#store.getSplitRepartition() !== undefined) {
 			return;
 		}
+		// The database size includes the rows that the trim deletes, so the decision would be wrong. The end
+		// of the trim signals `evaluateSplit`.
+		if (this.#store.hasTrim()) {
+			return;
+		}
 		const identity = this.identity();
 		const decision = this.#hooks.evaluateSplit({ identity, policy: this.policy() });
 		if (decision === false) {
@@ -3320,13 +3386,16 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	#builtinJobs(): FokosJob[] {
 		const canRun = () => this.#identity !== undefined;
 		const importRecord = () => this.#target.importRecord();
+		// The repartition rows of a restored snapshot belong to the source until the prepare steps clean them.
+		// A target in `staging` always has a trim record, so no other partition reads its import record here.
+		const staging = () => this.#store.hasTrim() && importRecord()?.state === "staging";
 		const jobs: Record<(typeof BUILTIN_JOBS)[number], FokosJob> = {
 			target_import: {
 				name: "target_import",
 				canRun,
 				deadline: () => {
 					const rec = importRecord();
-					return rec && (rec.state === "awaiting_data" || rec.state === "importing") ? rec.nextAttemptAt : null;
+					return rec && rec.state !== "imported" && rec.state !== "active" ? rec.nextAttemptAt : null;
 				},
 				runStep: async () => {
 					const pages = this.#config().importPagesPerPass;
@@ -3334,7 +3403,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 						if (this.#store.isDestroying()) {
 							break;
 						}
-						if ((await this.#target.importOnePage()) !== "progressed") {
+						if ((await (staging() ? this.#target.prepareStep() : this.#target.importOnePage())) !== "progressed") {
 							break;
 						}
 					}
@@ -3353,10 +3422,22 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					return { nextRunAt: null };
 				},
 			},
+			trim: {
+				name: "trim",
+				canRun,
+				// In `staging`, the prepare steps trim.
+				deadline: () => (this.#store.hasTrim() && !staging() ? this.#store.getTrim()!.nextStepAt : null),
+				runStep: async () => {
+					if (this.#target.trimStep()) {
+						await this.#applySignals([{ evaluateSplit: true }]);
+					}
+					return { nextRunAt: null };
+				},
+			},
 			source_repartition: {
 				name: "source_repartition",
 				canRun,
-				deadline: () => this.#store.earliestRepartitionDeadline(),
+				deadline: () => (staging() ? null : this.#store.earliestRepartitionDeadline()),
 				runStep: async () => {
 					await this.#source.sourceStep();
 					return { nextRunAt: null };
@@ -3365,7 +3446,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			source_cleanup: {
 				name: "source_cleanup",
 				canRun,
-				deadline: () => this.#store.earliestCleanupDeadline(),
+				deadline: () => (staging() ? null : this.#store.earliestCleanupDeadline()),
 				runStep: () => {
 					this.#source.sourceCleanupStep();
 					return { nextRunAt: null };
@@ -3616,8 +3697,8 @@ function storedPolicyOf<TPolicy>(routeCtx: FokosRouteContext<TPolicy>): FokosSto
 	return { rangeConfig: routeCtx.rangeConfig, policy: routeCtx.policy, policyVersion: routeCtx.policyVersion };
 }
 
-function cutOver(state: RepartitionState): boolean {
-	return state === "cutover" || state === "completed" || state === "cleaned";
+function routeContextOf<TPolicy>(identity: FokosPartitionIdentity, stored: FokosStoredPolicy<TPolicy>): FokosRouteContext<TPolicy> {
+	return { protocol: FOKOS_PROTOCOL_LEVEL, ...identity.ref, topology: identity.topology, ...stored };
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -3640,19 +3721,6 @@ function hashPathOwns(idBytes: Uint8Array, routingHash: RoutingHash, topology: {
 		}
 	}
 	return true;
-}
-
-/**
- * True when the lifecycle gate of a target in `awaiting_data` refused the request. The gate refuses
- * before any handler runs, so nothing applied.
- *
- * The error can come from a partition below the one that the sender called. For example, a range root
- * cuts over and splits, and its range child stays in `awaiting_data` until its first page arrives. The
- * fallback is still safe: the exact resolution names the same range root again, and the error of the
- * second forward goes to the caller. The node of the child stays in the routing of the request.
- */
-function isAwaitingData(e: unknown): boolean {
-	return FokosError.isCode(e, SHARDING_UNAVAILABLE_CODES.partition_migrating) && e.attributes.importState === "awaiting_data";
 }
 
 function isBloomHit(resolution: Resolution): resolution is RemoteResolution {

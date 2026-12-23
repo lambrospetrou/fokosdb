@@ -64,6 +64,8 @@ const sqlMigrations: SQLSchemaMigration[] = [
 /**
  * The bucket size `K` of a range leaf: a bucket holds `K` to `2K` items. An insert splits a bucket
  * above `2K` items, and a delete merges two neighbour buckets that hold fewer than `K` items together.
+ * A range leaf that starts from a snapshot of a hash leaf has one bucket with all its items, and cuts it
+ * in steps.
  * The split planner reads the items of at most one bucket for each boundary, so at most 4,096 items.
  * A smaller value makes more `item_stats` rows, and more splits and merges.
  */
@@ -210,6 +212,9 @@ export type ItemStatsOptions = {
  * On a range leaf:
  * - The bucket of an item is the bucket with the greatest bound at or below the key of the item.
  * - An insert splits a bucket above `2K` items at its middle item.
+ * - A bucket above `4K` items comes from a snapshot of a hash leaf. An insert into it, and each step of
+ *   `cutLargeBuckets`, moves its first `K` items to a bucket of their own, so the number of items that one
+ *   write reads does not depend on the size of the bucket.
  * - A delete merges a bucket below `K` items with its smaller neighbour, when the two buckets hold
  *   fewer than `K` items together.
  * - Each bound is the key of an item that existed at the split. Thus the items of a bucket are one key
@@ -438,6 +443,50 @@ export class ItemStats {
 		return violations;
 	}
 
+	/**
+	 * Creates the first bucket of `routingHash` on a range leaf that starts from a snapshot of a hash leaf.
+	 * A hash leaf keeps no bucket only for a routingHash with few items, so it reads at most these items.
+	 */
+	createCopiedFirst(routingHash: RoutingHash): void {
+		if (this.#lastBucket(routingHash) !== undefined) {
+			return;
+		}
+		const facts = this.#opts.items.countFacts(routingHash, FIRST_BOUND, null);
+		if (facts.itemCount > 0) {
+			this.#putAt(routingHash, FIRST_BOUND, facts);
+		}
+	}
+
+	/**
+	 * Cuts the buckets of `routingHash` above `2K` items, from the bucket at `from` on, until it moved
+	 * `maxItems` items or more. Each cut moves the first `K` items of a bucket to a bucket of their own.
+	 * Returns the bound where the next call continues, or null when no such bucket is left.
+	 */
+	cutLargeBuckets(routingHash: RoutingHash, from: FokosCompositeKey | null, maxItems: number): FokosCompositeKey | null {
+		let bound = from ?? FIRST_BOUND;
+		for (let moved = 0; ; moved += this.#opts.rangeBucketMinItems) {
+			const large = tryOne(
+				this.#storage.sql.exec<BucketRow>(
+					`SELECT lower_hk, lower_sk, ${COLUMNS} FROM item_stats
+					  WHERE routing_hash = ?1 AND (lower_hk, lower_sk) >= (?2, ?3) AND item_count > ?4
+					  ORDER BY lower_hk, lower_sk LIMIT 1`,
+					routingHash,
+					bound.hk,
+					bound.sk,
+					2 * this.#opts.rangeBucketMinItems,
+				),
+			);
+			if (large === undefined) {
+				return null;
+			}
+			bound = boundOf(large);
+			if (moved >= maxItems) {
+				return bound;
+			}
+			this.#cutFirst(routingHash, large);
+		}
+	}
+
 	/** Deletes the buckets of `routingHash`, one key range of the primary key. */
 	remove(routingHash: RoutingHash): void {
 		this.#storage.sql.exec(`DELETE FROM item_stats WHERE routing_hash = ?1`, routingHash);
@@ -589,9 +638,13 @@ export class ItemStats {
 	/**
 	 * Runs after an insert on a range leaf. While the bucket of `key` holds more than `2K` items, it
 	 * splits that bucket at its middle item. It counts the facts of both halves from the items, so a
-	 * split also corrects wrong facts.
+	 * split also corrects wrong facts. It cuts a bucket above `4K` items one time only.
 	 */
 	#split(routingHash: RoutingHash, key: FokosCompositeKey, row: WrittenRow): void {
+		if (row.item_count > 4 * this.#opts.rangeBucketMinItems) {
+			this.#cutFirst(routingHash, row);
+			return;
+		}
 		let bucket = row;
 		while (bucket.item_count > 2 * this.#opts.rangeBucketMinItems) {
 			const lower = boundOf(bucket);
@@ -608,6 +661,25 @@ export class ItemStats {
 			const upperRow = this.#putAt(routingHash, middle, this.#opts.items.countFacts(routingHash, middle, upper));
 			bucket = KeyCodec.compareComposite(key, middle) >= 0 ? upperRow : lowerRow;
 		}
+	}
+
+	/**
+	 * Divides a bucket above `2K` items after its first `K` items. It counts only these items, and the new
+	 * bucket above them gets the other facts of the bucket.
+	 */
+	#cutFirst(routingHash: RoutingHash, bucket: BucketRow): void {
+		const K = this.#opts.rangeBucketMinItems;
+		const lower = boundOf(bucket);
+		const next = this.#neighbour(routingHash, lower, "next");
+		const cut = this.#opts.items.itemAt(routingHash, lower, next ? boundOf(next) : null, K);
+		if (cut === undefined) {
+			// The bucket holds fewer items than its count.
+			this.#repairRange(routingHash, lower, factsOfRow(bucket), NO_FACTS);
+			return;
+		}
+		const first = this.#opts.items.countFacts(routingHash, lower, null, K);
+		this.#putAt(routingHash, lower, first);
+		this.#putAt(routingHash, cut, subtractFacts(factsOfRow(bucket), first));
 	}
 
 	/**

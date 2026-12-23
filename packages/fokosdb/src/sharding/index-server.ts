@@ -100,17 +100,23 @@ export type {
 } from "./repartition-flow.js";
 export { sliceIncludesHashKey, sliceIncludesItem } from "./repartition-slice.js";
 export type {
+	FokosForkInput,
 	FokosImportRecord,
 	FokosPartitionControlRpc,
 	FokosRepartitionPeer,
 	FokosShardingRpc,
 	FokosShardingRpcCaller,
 	FokosStoredRepartitionPlan,
+	MigrationForkHost,
 	MigrationHost,
 } from "./repartition-types.js";
 export type { FokosSlice } from "../protocol/sharding/control.js";
 export type {
 	FokosExecuteLocalRequest,
+	FokosForkReadyRequest,
+	FokosForkReadyResult,
+	FokosForkRequest,
+	FokosForkResult,
 	FokosInitRequest,
 	FokosMigrationAckRequest,
 	FokosMigrationCursor,
@@ -123,6 +129,7 @@ export type {
 	FokosShardingAction,
 	FokosShardingActions,
 	FokosShardingRpcRequest,
+	FokosSnapshotHandle,
 	FokosStartImportRequest,
 	FokosPromotionsCursor,
 	FokosPromotionsPage,

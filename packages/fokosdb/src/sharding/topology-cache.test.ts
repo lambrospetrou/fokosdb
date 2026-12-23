@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { FokosInternalError } from "../shared/errors.js";
+import { FokosInternalError, FokosUnavailableError } from "../shared/errors.js";
 import { systemPlatform } from "../shared/platform.js";
 import { FokosShardingClient } from "./client.js";
-import { SHARDING_ROUTING_CODES } from "./errors.js";
+import { SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
 import { KeyCodec } from "./key-codec.js";
 import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { PartitionIdHelper, resolveRangePartitionContext } from "./partition-id.js";
@@ -73,7 +73,7 @@ function hashBody(opts: {
  */
 function setup(
 	bodies: Map<string, () => Uint8Array>,
-	failAt: (doName: string) => FokosInternalError | null = () => null,
+	failAt: (doName: string) => Error | null = () => null,
 	overrides: Partial<FokosTopologyCacheOptions> = {},
 	shardGroup = newShardGroup(),
 ) {
@@ -550,26 +550,37 @@ describe("topology cache — range entries", () => {
 		expect(t.client.entryOf({ kind: "position", position: { routingHash, hk: hashKey } }).doName).toBe(f.name(null, "g"));
 	});
 
-	it("completes through the hash path when the range root of a Bloom hit does not exist", async () => {
-		const f = fixture(null);
-		const t = setup(
-			f.bodies,
-			(doName) =>
-				doName === f.name(null, null)
-					? new FokosInternalError(SHARDING_ROUTING_CODES.range_partition_not_initialized, {
-							message: "no identity",
-							attributes: { doName },
-						})
-					: null,
-			{},
-			f.shardGroup,
-		);
-		t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
-		await t.settle();
-		const result = await t.client.call("op", { kind: "item", key: { hashKey, sortKey: k("h") } }, { n: 1 });
-		expect(result.clientRpcs).toBe(2);
-		expect(result.value).toBe(PartitionIdHelper.hashId(t.shardGroup, childOf(t.shardGroup, hashKey).root).doName);
-	});
+	it.each([
+		[
+			"does not exist",
+			(doName: string) =>
+				new FokosInternalError(SHARDING_ROUTING_CODES.range_partition_not_initialized, { message: "no identity", attributes: { doName } }),
+		],
+		...(["awaiting_data", "staging"] as const).map((importState) => [
+			`refuses a write in ${importState}`,
+			() =>
+				new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, { message: "migrating", attributes: { importState } }),
+		]),
+		[
+			"sent a read to a source that did not cut over",
+			() =>
+				new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.repartition_not_cut_over, {
+					message: "not cut over",
+					attributes: { repartitionId: "r" },
+				}),
+		],
+	] as Array<[string, (doName: string) => Error]>)(
+		"completes through the hash path when the range root of a Bloom hit %s",
+		async (_name, error) => {
+			const f = fixture(null);
+			const t = setup(f.bodies, (doName) => (doName === f.name(null, null) ? error(doName) : null), {}, f.shardGroup);
+			t.client.entryOf({ kind: "item", key: { hashKey, sortKey: k("h") } });
+			await t.settle();
+			const result = await t.client.call("op", { kind: "item", key: { hashKey, sortKey: k("h") } }, { n: 1 });
+			expect(result.clientRpcs).toBe(2);
+			expect(result.value).toBe(PartitionIdHelper.hashId(t.shardGroup, childOf(t.shardGroup, hashKey).root).doName);
+		},
+	);
 
 	it.each(["list", "bloom"] as const)("starts one range fetch on a positive %s answer, and none on a negative", async (promotedAs) => {
 		const shardGroup = newShardGroup();

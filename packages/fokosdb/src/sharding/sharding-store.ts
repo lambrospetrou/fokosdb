@@ -25,7 +25,7 @@ import type { HashTopologySnapshot } from "./hash-topology.js";
 import type { PartialRangeTopologySnapshot } from "./partial-range-topology.js";
 import type { FokosPartitionIdentity, FokosStoredPartitionIdentity, FokosStoredPolicy } from "./route-context.js";
 import { partitionRefOf } from "./partition-id.js";
-import type { FokosImportRecord, FokosStoredRepartitionPlan } from "./repartition-types.js";
+import type { FokosForkMarker, FokosImportRecord, FokosStoredRepartitionPlan, FokosTrimRecord } from "./repartition-types.js";
 import type {
 	FokosRepartitionOrigin,
 	PromotedKeyCursor,
@@ -45,6 +45,10 @@ export const FOKOS_KV_KEYS = {
 	POLICY: "__fokos/policy",
 	/** `FokosImportRecord`: the whole durable import state of a target. */
 	IMPORT: "__fokos/import",
+	/** `FokosForkMarker`: a restore wrote it over a snapshot of the source. The next constructor deletes it. */
+	FORK: "__fokos/fork",
+	/** `FokosTrimRecord`: this partition still trims the rows that it got with a snapshot. */
+	TRIM: "__fokos/trim",
 	/** `true` after the `prepareDestroy` action fences the partition. */
 	DESTROYING: "__fokos/destroying",
 	/** `FokosStoredJobsRecord`: the next run of every job that a request or a pass scheduled. */
@@ -228,11 +232,12 @@ function fromSqlBytes(value: ArrayBuffer | Uint8Array): Uint8Array {
 
 /**
  * Throws `stored_record_schema_unknown` when the record under `key` exists and its `schema` is not
- * `expected`. A newer version of the code can write a record with a higher schema. Older code that
- * reads it, for example after a rollback, must stop and not read the record wrong.
+ * `expected` or one of `older`, the earlier schemas that the caller can read. A newer version of the code
+ * can write a record with a higher schema. Older code that reads it, for example after a rollback, must
+ * stop and not read the record wrong.
  */
-export function checkSchema(key: string, record: { schema: number } | undefined, expected: number): void {
-	if (record === undefined || record.schema === expected) {
+export function checkSchema(key: string, record: { schema: number } | undefined, expected: number, ...older: number[]): void {
+	if (record === undefined || record.schema === expected || older.includes(record.schema)) {
 		return;
 	}
 	const attributes = { key, schema: record.schema, expected };
@@ -242,7 +247,7 @@ export function checkSchema(key: string, record: { schema: number } | undefined,
 		...attributes,
 	});
 	throw new FokosInternalError(SHARDING_INTERNAL_CODES.stored_record_schema_unknown, {
-		message: `the stored record ${key} has the schema ${record.schema}, and this code knows only ${expected}`,
+		message: `the stored record ${key} has the schema ${record.schema}, and this code knows only ${[expected, ...older].join(", ")}`,
 		attributes,
 	});
 }
@@ -490,9 +495,9 @@ const sqlMigrations: SQLSchemaMigration[] = [
 /**
  * For each DurableObjectStorage, whether it may hold a route override. It is kept for the storage and not for one
  * store instance, so every instance on the same storage sees an insert. The first lookup reads it.
- * Only `insertRouteOverride` adds a row, and no statement deletes one, so after the first read only
- * that method changes the answer. An insert that rolls back leaves the value true, and true only
- * costs the usual read.
+ * Only `insertRouteOverride` adds a row, so after the first read only that method can make the answer
+ * true. An insert that rolls back, or a delete of the last row, leaves the value true, and true only costs
+ * the usual read.
  */
 const mayHaveRouteOverrides = new WeakMap<DurableObjectStorage, boolean>();
 
@@ -505,17 +510,20 @@ const mayHaveRouteOverrides = new WeakMap<DurableObjectStorage, boolean>();
 const rangeHierarchyRows = new WeakMap<DurableObjectStorage, number>();
 
 /**
- * For each storage, the destroy fence as this isolate last read or wrote it. Each request and each pass
- * reads the fence, and only `setDestroying` writes it. It is kept for the storage and not for one store
- * instance, so every instance on the same storage sees the write.
+ * For each storage, the destroy fence and the presence of the trim record, as this isolate last read or
+ * wrote them. Each request or each pass reads them, and only the setters below write them. They are kept for
+ * the storage and not for one store instance, so every instance on the same storage sees the write.
  *
- * A fence that a rolled-back transaction wrote would stay true in memory, and the partition would then
+ * For example, a fence that a rolled-back transaction wrote would stay true in memory, and the partition would then
  * refuse every request. So `transactionSync` deletes the value when its function throws, and the next
  * read goes to storage. A write outside a transaction that fails resets the object, and the value goes
  * with it.
  */
-type KvCopies = { destroying?: boolean };
+type KvCopies = { destroying?: boolean; trimming?: boolean };
 const kvCopies = new WeakMap<DurableObjectStorage, KvCopies>();
+
+/** The import record before the copy by snapshot. Each import that it holds is a page copy. */
+type ImportRecordSchema2 = Omit<FokosImportRecord, "schema" | "copy" | "prepare"> & { schema: 2 };
 
 export class FokosShardingStore {
 	#storage: DurableObjectStorage;
@@ -588,13 +596,52 @@ export class FokosShardingStore {
 	// ─── KV: import, plan, destroy fence ────────────────────────────────────
 
 	getImport(): FokosImportRecord | undefined {
-		const record = this.#storage.kv.get<FokosImportRecord>(FOKOS_KV_KEYS.IMPORT);
-		checkSchema(FOKOS_KV_KEYS.IMPORT, record, 2);
+		const record = this.#storage.kv.get<FokosImportRecord | ImportRecordSchema2>(FOKOS_KV_KEYS.IMPORT);
+		checkSchema(FOKOS_KV_KEYS.IMPORT, record, 3, 2);
+		return record?.schema === 2 ? Object.assign(record, { schema: 3, copy: "pages", prepare: null } as const) : record;
+	}
+
+	/**
+	 * Stores the record of a page copy with schema 2, which has no `copy` and no `prepare`. Thus older code
+	 * can read each record except one of a copy by snapshot.
+	 */
+	putImport(record: FokosImportRecord): void {
+		const { copy, prepare: _prepare, ...pages } = record;
+		this.#storage.kv.put<FokosImportRecord | ImportRecordSchema2>(
+			FOKOS_KV_KEYS.IMPORT,
+			copy === "pages" ? { ...pages, schema: 2 } : record,
+		);
+	}
+
+	getForkMarker(): FokosForkMarker | undefined {
+		const marker = this.#storage.kv.get<FokosForkMarker>(FOKOS_KV_KEYS.FORK);
+		checkSchema(FOKOS_KV_KEYS.FORK, marker, 1);
+		return marker;
+	}
+
+	deleteForkMarker(): void {
+		this.#storage.kv.delete(FOKOS_KV_KEYS.FORK);
+	}
+
+	getTrim(): FokosTrimRecord | undefined {
+		const record = this.#storage.kv.get<FokosTrimRecord>(FOKOS_KV_KEYS.TRIM);
+		checkSchema(FOKOS_KV_KEYS.TRIM, record, 1);
 		return record;
 	}
 
-	putImport(record: FokosImportRecord): void {
-		this.#storage.kv.put<FokosImportRecord>(FOKOS_KV_KEYS.IMPORT, record);
+	/** Whether `getTrim` gives a record. Each write and each pass asks it. */
+	hasTrim(): boolean {
+		return (this.#kvCopies().trimming ??= this.#storage.kv.get(FOKOS_KV_KEYS.TRIM) !== undefined);
+	}
+
+	putTrim(record: FokosTrimRecord): void {
+		this.#kvCopies().trimming = true;
+		this.#storage.kv.put<FokosTrimRecord>(FOKOS_KV_KEYS.TRIM, record);
+	}
+
+	deleteTrim(): void {
+		this.#kvCopies().trimming = false;
+		this.#storage.kv.delete(FOKOS_KV_KEYS.TRIM);
 	}
 
 	getPlanHead<TPolicy = unknown>(repartitionId: string): FokosStoredRepartitionPlan<TPolicy> | undefined {
@@ -620,21 +667,21 @@ export class FokosShardingStore {
 
 	/** True after the `prepareDestroy` action fences this partition. Every transition must then stop. */
 	isDestroying(): boolean {
-		let fenced = kvCopies.get(this.#storage)?.destroying;
-		if (fenced === undefined) {
-			fenced = this.#storage.kv.get<boolean>(FOKOS_KV_KEYS.DESTROYING) === true;
-			const copy = kvCopies.get(this.#storage) ?? {};
-			copy.destroying = fenced;
-			kvCopies.set(this.#storage, copy);
-		}
-		return fenced;
+		return (this.#kvCopies().destroying ??= this.#storage.kv.get<boolean>(FOKOS_KV_KEYS.DESTROYING) === true);
 	}
 
 	setDestroying(): void {
-		const copy = kvCopies.get(this.#storage) ?? {};
-		copy.destroying = true;
-		kvCopies.set(this.#storage, copy);
+		this.#kvCopies().destroying = true;
 		this.#storage.kv.put<boolean>(FOKOS_KV_KEYS.DESTROYING, true);
+	}
+
+	#kvCopies(): KvCopies {
+		let copies = kvCopies.get(this.#storage);
+		if (copies === undefined) {
+			copies = {};
+			kvCopies.set(this.#storage, copies);
+		}
+		return copies;
 	}
 
 	// ─── KV: jobs ───────────────────────────────────────────────────────────
@@ -689,7 +736,10 @@ export class FokosShardingStore {
 
 	// ─── fokos_repartitions ─────────────────────────────────────────────────
 
-	/** The sequence of the next local repartition. Rows are permanent, so a value never repeats. */
+	/**
+	 * The sequence of the next local repartition. A partition never deletes a row that it queued, so its own
+	 * values never repeat.
+	 */
 	nextRepartitionSeq(): number {
 		const row = this.#storage.sql.exec<{ next: number }>(`SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM fokos_repartitions`).one();
 		return row.next;
@@ -728,6 +778,27 @@ export class FokosShardingStore {
 		return row && toRepartitionRow(row);
 	}
 
+	/** One page of the repartitions in `seq` order, strictly after `afterSeq`. */
+	listRepartitionsAfter(afterSeq: number, limit: number): RepartitionRow[] {
+		return this.#storage.sql
+			.exec<SqlRepartitionRow>(`${REPARTITION_SELECT} WHERE r.seq > ?1 ORDER BY r.seq LIMIT ?2`, afterSeq, limit)
+			.toArray()
+			.map(toRepartitionRow);
+	}
+
+	/**
+	 * Deletes a repartition that a snapshot copied from the source, with its targets, its route override, and
+	 * its plan chain. A partition never deletes a repartition that it queued.
+	 */
+	deleteCopiedRepartition(row: Pick<RepartitionRow, "id" | "routingHash">): void {
+		if (row.routingHash !== null) {
+			this.#storage.sql.exec(`DELETE FROM fokos_route_overrides WHERE routing_hash = ?1 AND repartition_id = ?2`, row.routingHash, row.id);
+		}
+		this.#storage.sql.exec(`DELETE FROM fokos_repartition_targets WHERE repartition_id = ?1`, row.id);
+		this.#storage.sql.exec(`DELETE FROM fokos_repartitions WHERE id = ?1`, row.id);
+		this.deletePlanChain(row.id);
+	}
+
 	/**
 	 * The one split row of this source, if it has ever queued one. A split source becomes a router and
 	 * owns nothing, so it never queues a second split.
@@ -743,7 +814,7 @@ export class FokosShardingStore {
 	firstActiveRepartition(): RepartitionRow | undefined {
 		const row = tryOne(
 			this.#storage.sql.exec<SqlRepartitionRow>(
-				`${REPARTITION_SELECT} WHERE r.state IN ('queued', 'planned', 'cutover')
+				`${REPARTITION_SELECT} WHERE r.state IN ('queued', 'planned', 'copying', 'cutover')
 				  ORDER BY (r.kind = 'key_promotion'), r.seq LIMIT 1`,
 			),
 		);
@@ -755,7 +826,9 @@ export class FokosShardingStore {
 		return this.#storage.sql
 			.exec<{
 				n: number;
-			}>(`SELECT COUNT(*) AS n FROM fokos_repartitions WHERE kind = 'key_promotion' AND state IN ('queued', 'planned', 'cutover')`)
+			}>(
+				`SELECT COUNT(*) AS n FROM fokos_repartitions WHERE kind = 'key_promotion' AND state IN ('queued', 'planned', 'copying', 'cutover')`,
+			)
 			.one().n;
 	}
 
@@ -774,7 +847,10 @@ export class FokosShardingStore {
 	hasUnfinishedPromotion(): boolean {
 		return (
 			this.#storage.sql
-				.exec(`SELECT 1 FROM fokos_repartitions WHERE kind = 'key_promotion' AND state IN ('queued', 'planned', 'cutover') LIMIT 1`)
+				.exec(
+					`SELECT 1 FROM fokos_repartitions
+					  WHERE kind = 'key_promotion' AND state IN ('queued', 'planned', 'copying', 'cutover') LIMIT 1`,
+				)
 				.toArray().length > 0
 		);
 	}

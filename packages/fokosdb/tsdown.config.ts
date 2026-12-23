@@ -70,7 +70,7 @@ function isUnlistedShared(id: string): boolean {
 const CLIENT_MAX_BYTES = 144 * 1024;
 
 /** Upper bound for the sharding client entry and every chunk that it imports, in MINIFIED bytes. */
-const SHARDING_CLIENT_MAX_BYTES = 52 * 1024;
+const SHARDING_CLIENT_MAX_BYTES = 53 * 1024;
 
 export default defineConfig({
 	entry: {
