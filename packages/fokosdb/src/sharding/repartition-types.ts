@@ -8,9 +8,10 @@
  * application defines its own streams.
  */
 import type { FokosMigrationPageBudget } from "./runtime-config.js";
-import type { KeyBytes } from "../protocol/sharding/keys.js";
+import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import type { FokosPartitionRef, RangeAncestorInfo } from "../protocol/sharding/route-context.js";
 import type {
+	FokosCopyMethod,
 	FokosImportState,
 	FokosMigrationCursor,
 	FokosShardingAction,
@@ -62,13 +63,20 @@ export type FokosStoredRepartitionPlan<TPolicy = unknown> = {
  * causes another acknowledgement attempt rather than a silent loss. `active` means the source
  * accepted that acknowledgement.
  *
+ * `staging` exists only for a target that restored a snapshot of its source. The target has the data of
+ * its slice there, and `prepare` holds the work that is left before it can own the slice.
+ *
  * `source` is a reference: the target reaches the source through its own stored route context, so
  * it needs no stored remote context. It has no DO name: the source is in the shard group of the
  * target, so the target makes the DO name from that group and the partition ID.
  */
 export type FokosImportRecord = {
-	schema: 2;
+	schema: 3;
 	state: FokosImportState;
+	/** How this target gets its data. It changes only from `snapshot` to `pages`. */
+	copy: FokosCopyMethod;
+	/** The current prepare phase in `staging`, and the position in it. Null when the target is prepared, and in each other state. */
+	prepare: { phase: FokosPreparePhase; cursor: unknown } | null;
 	repartitionId: string;
 	source: Pick<FokosPartitionRef, "partitionId">;
 	slice: FokosSlice;
@@ -76,6 +84,39 @@ export type FokosImportRecord = {
 	attempts: number;
 	nextAttemptAt: number;
 	updatedAt: number;
+};
+
+/**
+ * The phases that prepare a restored snapshot, in order:
+ *
+ * - `sharding`: the runtime deletes the copied repartition state that is not for this target.
+ * - `fix`: the host changes its small tables to the state that a page copy gives.
+ * - `headroom`: the host deletes rows of other partitions until the database has free space for writes.
+ */
+export type FokosPreparePhase = "sharding" | "fix" | "headroom";
+
+/**
+ * The KV value that a restore writes over the snapshot, under `__fokos/fork`. With it, the constructor knows
+ * that the storage is a copy of the storage of the source. A restore takes only a small value, so the target
+ * reads its identity from the copied repartition rows.
+ */
+export type FokosForkMarker = {
+	schema: 1;
+	repartitionId: string;
+};
+
+/**
+ * The state of the trim, under `__fokos/trim`: the delete of the rows that the snapshot has and that this
+ * partition does not own. The record exists from the restore until the host has no trim work left.
+ */
+export type FokosTrimRecord = {
+	schema: 1;
+	/** Data of the host: the position of the next step. Null is the start. */
+	cursor: unknown;
+	/** The size of the database at the restore. */
+	startSize: number;
+	/** The earliest time of the next background step. Requests run in the time between two steps. */
+	nextStepAt: number;
 };
 
 /**
@@ -95,10 +136,12 @@ export interface FokosShardingRpc extends FokosShardingRpcCaller {
 }
 
 /** Everything one partition calls on another to run a repartition. */
-export type FokosPartitionControlRpc = FokosShardingRpcCaller<"init" | "startImport" | "migrationPull" | "migrationAck" | "executeLocal">;
+export type FokosPartitionControlRpc = FokosShardingRpcCaller<
+	"init" | "fork" | "forkReady" | "startImport" | "migrationPull" | "migrationAck" | "executeLocal"
+>;
 
-/** The four actions the flow itself calls. It never reads through a peer; the runtime owns that path. */
-export type FokosRepartitionPeer = FokosShardingRpcCaller<"init" | "startImport" | "migrationPull" | "migrationAck">;
+/** The actions the flow itself calls. It never reads through a peer; the runtime owns that path. */
+export type FokosRepartitionPeer = FokosShardingRpcCaller<"init" | "forkReady" | "startImport" | "migrationPull" | "migrationAck">;
 
 // ─── the application boundary ────────────────────────────────────────────────
 
@@ -142,4 +185,42 @@ export interface MigrationHost {
 	): { page: unknown; nextCursor: unknown };
 	applyPage(page: unknown, slice: FokosSlice): void;
 	validatePage(cursor: unknown, page: unknown, nextCursor: unknown, inSlice: (key: RouteKey) => boolean): void;
+	/** Absent: a target of this host never restores a snapshot, and each target uses the page copy. */
+	fork?: MigrationForkHost;
 }
+
+/**
+ * The part of the host in the copy by snapshot. A target that restored a snapshot has every row of its source.
+ * Each method is one bounded, synchronous step that runs inside a transaction of the runtime, and the runtime
+ * stores `nextCursor` in the same transaction. A null cursor starts, and a null `nextCursor` ends.
+ */
+export interface MigrationForkHost {
+	/**
+	 * Changes each table except the item rows to the state that a page copy gives. It runs before the target
+	 * owns its slice, so its work must depend on the size of the small tables only, not on the number of items.
+	 */
+	fixStep(cursor: unknown, input: FokosForkInput): { nextCursor: unknown };
+	/**
+	 * Deletes a chunk of the item rows that the target does not own. The delete is not a change of the data:
+	 * the item still exists on its owner. After `foreignRowsLeft` is false, the host can still return a cursor,
+	 * for work that must not delay the cutover.
+	 */
+	trimStep(cursor: unknown, input: FokosForkInput): { nextCursor: unknown; foreignRowsLeft: boolean };
+}
+
+export type FokosForkInput = {
+	slice: FokosSlice;
+	/** The storage interval of the target. A row outside it belongs to another partition. */
+	interval: FokosStorageInterval;
+	/** True for a key that the target owns. It is false for a key of an inherited promotion inside `interval`. */
+	belongsToTarget: (key: RouteKey) => boolean;
+	/**
+	 * The first inherited promotion of `interval` after `routingHash`, or the first one for null. A range tree
+	 * owns each row of its routingHash.
+	 */
+	nextInheritedPromotion: (after: RoutingHash | null) => RoutingHash | null;
+	/** The maximum number of rows and of item bytes of the step. */
+	budget: { rows: number; bytes: number };
+	/** The `DurableObjectId` of the source, in hex. */
+	sourceActorId: string;
+};

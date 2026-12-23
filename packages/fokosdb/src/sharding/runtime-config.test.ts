@@ -34,6 +34,11 @@ describe("resolveRuntimeConfig", () => {
 		[{ cutoverHoldRetryMs: 0 }, /cutoverHoldRetryMs must be an integer of at least 1/],
 		[{ migrationPageRows: 0 }, /migrationPageRows must be an integer of at least 1/],
 		[{ promotionsPageEntries: 0 }, /promotionsPageEntries must be an integer of at least 1/],
+		[{ prepareTrimMaxBytes: -1 }, /prepareTrimMaxBytes must be an integer of at least 0/],
+		[{ prepareTrimPercent: -1 }, /prepareTrimPercent must be an integer of at least 0/],
+		[{ prepareTrimPercent: 101 }, /prepareTrimPercent must be at most 100/],
+		[{ prepareStepRows: 0 }, /prepareStepRows must be an integer of at least 1/],
+		[{ trimStepBytes: 0 }, /trimStepBytes must be an integer of at least 1/],
 	])("rejects a value below its range: %o", (overrides, detail) => {
 		expect(() => resolveRuntimeConfig(overrides)).toThrow(invariantFailure(detail));
 	});

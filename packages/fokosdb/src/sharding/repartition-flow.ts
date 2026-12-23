@@ -11,12 +11,18 @@
  * The source and the target run separate state machines:
  *
  *   source: (none) -> queued -> planned -> cutover -> completed -> cleaned
- *   target: init -> awaiting_data -> importing -> imported -> active
+ *   target: init -> awaiting_data -> importing -> imported -> active      (a page copy)
+ *   target: init -> awaiting_data -> staging -> imported -> active        (a snapshot of the source)
  *
  * The source persists the plan and every target before it sends the `init` action, persists `initializing`
  * before each call, and changes routing only once every target is `initialized`. The target commits
  * one bounded page with its cursor at a time, persists `imported` before it acknowledges, and then
  * retries that acknowledgement until the source accepts it.
+ *
+ * A target of a snapshot restores the storage of its source with the `fork` action, and restarts. Its
+ * constructor finds the fork marker, takes its own identity from the copied plan (`adoptFork`), and goes
+ * to `staging`. It then prepares the copy, and asks the source with `forkReady` whether it owns its slice.
+ * It deletes most rows of the other partitions after the cutover (`trimStep`).
  *
  * The two roles are two classes, both in this file. They share no in-memory state and never call each
  * other: the only thing they have in common is the `FokosShardingStore`. A partition holds one of each,
@@ -47,8 +53,13 @@ import {
 import { selectRangeAncestors } from "./range-ancestors.js";
 import { FokosInternalError, FokosUnavailableError, FokosError } from "../shared/errors.js";
 import { SHARDING_INTERNAL_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
+import { FOKOS_KV_KEYS } from "./sharding-store.js";
 import type { FokosShardingStore, RepartitionRow, RepartitionSlice, RepartitionStatusRow, RepartitionTargetRow } from "./sharding-store.js";
 import type {
+	FokosForkReadyRequest,
+	FokosForkReadyResult,
+	FokosForkRequest,
+	FokosForkResult,
 	FokosImportState,
 	FokosInitRequest,
 	FokosMigrationAckRequest,
@@ -66,7 +77,16 @@ import type {
 } from "../protocol/sharding/control.js";
 import { hashStorageInterval, rangeStorageInterval, sliceIncludesRoutingHash, sliceIncludesItem } from "./repartition-slice.js";
 import { compareRoutingHashes, routingHashOf, type RoutingHashSeedResolver } from "./hash-primitives.js";
-import type { FokosImportRecord, FokosRepartitionPeer, FokosStoredRepartitionPlan, RouteKey } from "./repartition-types.js";
+import type {
+	FokosForkInput,
+	FokosForkMarker,
+	FokosImportRecord,
+	FokosPreparePhase,
+	FokosRepartitionPeer,
+	FokosStoredRepartitionPlan,
+	RouteKey,
+} from "./repartition-types.js";
+import type { FokosSnapshotStorage } from "./snapshot-storage.js";
 import type { FokosRepartitionPlan, FokosShardingHooks, FokosStorageInterval } from "./runtime-types.js";
 import type { FokosMigrationPageBudget, FokosRuntimeConfig } from "./runtime-config.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
@@ -130,6 +150,19 @@ export type RepartitionTargetDeps = RepartitionCommonDeps & {
 	 * after that transaction commits.
 	 */
 	applyTargetIdentity: (req: FokosInitRequest) => () => void;
+	fork: {
+		snapshots: FokosSnapshotStorage;
+		/** Aborts this instance, so that the next one starts with the scheduled restore. */
+		restart: () => void;
+		blockConcurrencyWhile: DurableObjectState["blockConcurrencyWhile"];
+		/** The `DurableObjectId` of this object, in hex. */
+		actorId: string;
+		/** The `DurableObjectId` of a partition of the shard group of `ctx`, in hex. */
+		actorIdOf: (ctx: FokosRouteContext<unknown>, ref: FokosPartitionRef) => string;
+		databaseSize: () => number;
+		/** The size limit of this partition, or 0 when it has no limit. */
+		maxSizeBytes: () => number;
+	};
 };
 
 /** What one source or target step did, so the caller can decide whether to keep going. */
@@ -172,15 +205,7 @@ export class RepartitionSource {
 		if (!row) {
 			return false;
 		}
-		switch (row.state) {
-			case "queued":
-			case "planned":
-				return false;
-			case "cutover":
-			case "completed":
-			case "cleaned":
-				return true;
-		}
+		return cutOver(row.state);
 	}
 
 	/**
@@ -206,7 +231,7 @@ export class RepartitionSource {
 	/** Whether the range tree, not this partition, owns the routingHash. True from cutover onwards. */
 	ownedByRangeTree(routingHash: RoutingHash): boolean {
 		const state = this.overrideFor(routingHash);
-		return state === "cutover" || state === "completed" || state === "cleaned";
+		return state !== undefined && cutOver(state);
 	}
 
 	/**
@@ -493,7 +518,7 @@ export class RepartitionSource {
 
 		const planned = this.#head(row.id).planned;
 		invariant(planned, () => `fokos/repartition.initializeTargets: ${row.id} has no planned head`);
-		const { ctx } = this.deps.identity();
+		const source = this.deps.identity();
 
 		this.store.transactionSync(() => {
 			for (const target of due) {
@@ -509,15 +534,7 @@ export class RepartitionSource {
 		const results = await Promise.allSettled(
 			due.map(async (target) => {
 				const peer = this.deps.getPeer(this.#targetRef(target.partitionId));
-				await peer.fokosRpc("init", {
-					protocol: FOKOS_PROTOCOL_LEVEL,
-					repartitionId: row.id,
-					source: refOf(ctx),
-					target: this.#targetContext(ctx, target),
-					slice: this.materializeSlice(target.slice),
-					...(planned.rangeDepth === undefined ? {} : { rangeDepth: planned.rangeDepth }),
-					...(planned.rangeAncestors === undefined ? {} : { rangeAncestors: planned.rangeAncestors }),
-				});
+				await peer.fokosRpc("init", { protocol: FOKOS_PROTOCOL_LEVEL, ...targetInitRequest(source, row.id, target, planned) });
 			}),
 		);
 
@@ -664,32 +681,8 @@ export class RepartitionSource {
 		return Math.min(step, cleanup);
 	}
 
-	/**
-	 * Adds the depth a stored hash-child slice does not carry. The depth of a hash child is the source
-	 * depth plus one, which only the source knows, so it fills it in on the way out.
-	 */
 	materializeSlice(stored: RepartitionSlice): FokosSlice {
-		if (stored.kind !== "hash_child") {
-			return stored;
-		}
-		return { kind: "hash_child", childIndex: stored.childIndex, depth: identityDepth(this.deps.identity().identity) + 1 };
-	}
-
-	/**
-	 * Rebuilds a target's context from this source's CURRENT context and the target's stored immutable
-	 * slice. A stored context is a snapshot: forwarding it would hand the target split thresholds an
-	 * operator has since changed, and the target would persist those stale values as its own.
-	 */
-	#targetContext(ctx: FokosRouteContext<unknown>, target: RepartitionTargetRow): FokosRouteContext<unknown> {
-		if (target.slice.kind === "hash_child") {
-			const child = resolveHashChildPartitionContexts(ctx).find((c) => c.partitionId === target.partitionId);
-			invariant(child, () => `fokos/repartition: no hash child matches target ${target.partitionId}`);
-			return child;
-		}
-		const slice = target.slice;
-		const start = slice.kind === "range" ? slice.start : null;
-		const end = slice.kind === "range" ? slice.end : null;
-		return resolveRangePartitionContext(ctx, slice.routingHash, start, end);
+		return materializeSlice(stored, this.deps.identity().identity);
 	}
 
 	#deferSource(row: RepartitionRow, now: number, delayMs: number): void {
@@ -773,7 +766,7 @@ export class RepartitionSource {
 	async acceptAck(req: FokosMigrationAckRequest, now = this.deps.platform.now()): Promise<void> {
 		const cleanupAt = this.store.transactionSync((): number | null => {
 			const { row } = this.#requireTarget(req.repartitionId, req.target);
-			if (row.state === "queued" || row.state === "planned") {
+			if (!cutOver(row.state)) {
 				throw notCutOver(row.id);
 			}
 			// A repeated acknowledgement in cutover, completed or cleaned is a success: the target retries
@@ -814,13 +807,18 @@ export class RepartitionSource {
 		}
 	}
 
+	/** Tells a target that prepared its snapshot whether it owns its slice. It writes nothing. */
+	acceptForkReady(req: FokosForkReadyRequest): FokosForkReadyResult {
+		return { cutOver: cutOver(this.#requireTarget(req.repartitionId, req.target).row.state) };
+	}
+
 	/**
 	 * The slice a read-through caller owns. The source answers only for it, so a target cannot read a
 	 * sibling's keys or keys this partition has already given to a range tree.
 	 */
 	resolveCallerSlice(repartitionId: string, caller: FokosPartitionRef): FokosSlice {
 		const { row, target } = this.#requireTarget(repartitionId, caller);
-		if (row.state === "queued" || row.state === "planned") {
+		if (!cutOver(row.state)) {
 			throw notCutOver(row.id);
 		}
 		// A split source keeps its item rows for life, so it can still answer a read from them. A
@@ -871,7 +869,7 @@ export class RepartitionSource {
 	 */
 	servePage(req: FokosMigrationPullRequest): FokosMigrationPage {
 		const { row, target } = this.#requireTarget(req.repartitionId, req.target);
-		if (row.state === "queued" || row.state === "planned") {
+		if (!cutOver(row.state)) {
 			throw notCutOver(row.id);
 		}
 		if (row.state === "completed" || row.state === "cleaned") {
@@ -893,40 +891,13 @@ export class RepartitionSource {
 			pageRows: config.migrationPageRows,
 			scanRows: config.migrationScanRows,
 		};
-		const interval = this.#targetInterval(slice, target.partitionId);
+		const interval = targetInterval(slice, target.partitionId, this.deps.identity().ctx.topology);
 		const { page, nextCursor } = this.deps.hooks.migration.buildPage(cursor.inner, slice, this.belongsToTarget(slice), budget, interval);
 		return { phase: "host", page, nextCursor: nextCursor === null ? null : { phase: "host", inner: nextCursor } };
 	}
 
-	/**
-	 * The storage interval of one validated target: the node interval of a hash child, the composite
-	 * interval of a range slice, or every row of a promoted routingHash.
-	 */
-	#targetInterval(slice: FokosSlice, targetPartitionId: string): FokosStorageInterval {
-		const { topology } = this.deps.identity().ctx;
-		switch (slice.kind) {
-			case "hash_child": {
-				const { start, end } = PartitionIdHelper.routingHashInterval(targetPartitionId, topology);
-				return hashStorageInterval(start, end);
-			}
-			case "range":
-				return rangeStorageInterval(slice.routingHash, slice.start, slice.end);
-			case "promoted_routing_hash":
-				return rangeStorageInterval(slice.routingHash, null, null);
-		}
-	}
-
-	/**
-	 * The ownership function of one target slice. A key with a terminal route override belongs to a
-	 * range tree and not to the hash child that inherits the override: the child receives the forward
-	 * pointer in the overrides phase and no data copy.
-	 */
 	belongsToTarget(slice: FokosSlice): (key: RouteKey) => boolean {
-		const topology = this.deps.identity().ctx.topology;
-		const seedResolver = this.deps.routingHashSeedResolver;
-		return (key) =>
-			sliceIncludesItem(slice, key.hashKey, key.sortKey, topology, seedResolver) &&
-			!(slice.kind === "hash_child" && this.store.hasTerminalRouteOverride(routingHashOf(key.hashKey, topology.shardGroup, seedResolver)));
+		return targetOwnership(this.store, slice, this.deps.identity().ctx.topology, this.deps.routingHashSeedResolver);
 	}
 
 	/**
@@ -985,7 +956,7 @@ export class RepartitionTarget {
 	 */
 	async importOnePage(now = this.deps.platform.now()): Promise<StepOutcome> {
 		const rec = this.importRecord();
-		if (!rec || rec.state === "imported" || rec.state === "active") {
+		if (!rec || !importsPages(rec.state)) {
 			return "idle";
 		}
 		if (rec.nextAttemptAt > now) {
@@ -1052,7 +1023,7 @@ export class RepartitionTarget {
 			// revived after eviction, can hold a page the durable cursor has already moved past; applying
 			// it would re-insert rows a user deleted after the import finished.
 			const current = this.importRecord();
-			if (!current || current.state === "imported" || current.state === "active") {
+			if (!current || !importsPages(current.state)) {
 				return false;
 			}
 			if (current.repartitionId !== rec.repartitionId || !cursorsEqual(current.cursor, rec.cursor)) {
@@ -1068,6 +1039,7 @@ export class RepartitionTarget {
 			this.#putImport({
 				...current,
 				state: page.nextCursor === null ? "imported" : "importing",
+				copy: "pages",
 				cursor: page.nextCursor,
 				attempts: 0,
 				nextAttemptAt: now,
@@ -1086,23 +1058,23 @@ export class RepartitionTarget {
 			return "stopped";
 		}
 		if (page.nextCursor === null) {
-			this.#optimizeAfterImport(rec);
+			this.#optimizeAfterImport();
 		}
 		return "progressed";
 	}
 
 	/**
-	 * The import filled the tables of this partition from empty, so the query planner statistics are
-	 * old. `imported` is already durable, so a failure here only logs: the import does not run again.
+	 * The import filled the tables of this partition from empty, or the trim deleted most of a snapshot, so
+	 * the query planner statistics are old. The end of that work is already durable, so a failure here only logs.
 	 */
-	#optimizeAfterImport(rec: FokosImportRecord): void {
+	#optimizeAfterImport(): void {
 		try {
 			this.store.optimize();
 		} catch (error) {
 			console.warn({
 				...this.deps.logParams(),
 				message: "fokos/repartition: PRAGMA optimize failed after the import.",
-				repartitionId: rec.repartitionId,
+				repartitionId: this.importRecord()?.repartitionId,
 				error: String(error),
 			});
 		}
@@ -1165,7 +1137,7 @@ export class RepartitionTarget {
 	/** True while this partition's copy is incomplete: it cannot serve its own reads or accept a write. */
 	isImporting(): boolean {
 		const state = this.importState();
-		return state === "awaiting_data" || state === "importing";
+		return state !== null && (importsPages(state) || state === "staging");
 	}
 
 	/**
@@ -1198,8 +1170,10 @@ export class RepartitionTarget {
 			this.store.transactionSync(() => {
 				commitIdentity = this.deps.applyTargetIdentity(req);
 				this.#putImport({
-					schema: 2,
+					schema: 3,
 					state: "awaiting_data",
+					copy: req.copy ?? "pages",
+					prepare: null,
 					repartitionId: req.repartitionId,
 					source: { partitionId: req.source.partitionId },
 					slice: req.slice,
@@ -1240,20 +1214,7 @@ export class RepartitionTarget {
 
 	/** Asks this target to begin importing now, instead of waiting for its own fallback alarm. */
 	async startImport(req: FokosStartImportRequest, now = this.deps.platform.now()): Promise<void> {
-		const rec = this.importRecord();
-		if (!rec || rec.repartitionId !== req.repartitionId) {
-			throw new FokosInternalError(SHARDING_INTERNAL_CODES.repartition_unknown, {
-				message: "this partition holds no import for that repartition",
-				attributes: { repartitionId: req.repartitionId },
-			});
-		}
-		const source = this.sourceRef(rec);
-		if (source.partitionId !== req.source.partitionId || source.doName !== req.source.doName) {
-			throw new FokosInternalError(SHARDING_INTERNAL_CODES.partition_context_mismatch, {
-				message: "the startImport action came from a different source than the stored one",
-				attributes: { repartitionId: req.repartitionId, stored: source.doName, received: req.source.doName },
-			});
-		}
+		const rec = this.#requireImport(req.repartitionId, req.source, "startImport");
 		if (rec.state === "imported" || rec.state === "active") {
 			return;
 		}
@@ -1265,10 +1226,281 @@ export class RepartitionTarget {
 			if (!current || current.state === "imported" || current.state === "active") {
 				return;
 			}
-			this.#putImport({ ...current, attempts: 0, nextAttemptAt: now, updatedAt: now });
+			const next: FokosImportRecord = { ...current, attempts: 0, nextAttemptAt: now, updatedAt: now };
+			if (current.state === "staging") {
+				// A target that is not prepared learns of the cutover from the answer to its `forkReady`.
+				this.#putImport(current.prepare === null ? { ...next, state: "imported" } : next);
+			} else {
+				this.#putImport({ ...next, copy: "pages" });
+			}
 		});
 		await this.deps.ensureAlarmSet(now + this.deps.config().importRetryBaseMs);
 		this.deps.scheduleWork();
+	}
+
+	/** The import of `repartitionId` from `source`. A request of another repartition or source is a defect. */
+	#requireImport(repartitionId: string, source: FokosPartitionRef, action: string): FokosImportRecord {
+		const rec = this.importRecord();
+		if (!rec || rec.repartitionId !== repartitionId) {
+			throw new FokosInternalError(SHARDING_INTERNAL_CODES.repartition_unknown, {
+				message: "this partition holds no import for that repartition",
+				attributes: { repartitionId },
+			});
+		}
+		const stored = this.sourceRef(rec);
+		if (stored.partitionId !== source.partitionId || stored.doName !== source.doName) {
+			throw new FokosInternalError(SHARDING_INTERNAL_CODES.partition_context_mismatch, {
+				message: `the ${action} action came from a different source than the stored one`,
+				attributes: { repartitionId, stored: stored.doName, received: source.doName },
+			});
+		}
+		return rec;
+	}
+
+	/**
+	 * Schedules the restore of a snapshot of the source and restarts, or answers where this target stands.
+	 *
+	 * The restore replaces all storage of this partition. Thus only a target in `awaiting_data` with the copy
+	 * method `snapshot` accepts it, because it has no data. After the target stores `pages`, no later request
+	 * can replace the pages that it imports.
+	 */
+	async fork(req: FokosForkRequest): Promise<FokosForkResult> {
+		const rec = this.#requireImport(req.repartitionId, req.source, "fork");
+		if (rec.copy === "pages") {
+			return { outcome: "pages" };
+		}
+		if (rec.state !== "awaiting_data") {
+			return { outcome: rec.prepare === null ? "ready" : "restored" };
+		}
+		if (req.kind === "status") {
+			return req.final ? this.#usePages() : { outcome: "not_landed" };
+		}
+		const { snapshots, restart, blockConcurrencyWhile } = this.deps.fork;
+		if (!this.deps.hooks.migration.fork || !snapshots.canSnapshot()) {
+			return this.#usePages();
+		}
+		// Nothing else runs between the schedule and the restart. The restart deletes each write of this time,
+		// for example an imported page or the destroy fence. The platform also ends a block that hangs.
+		return await blockConcurrencyWhile(async () => {
+			const log = { ...this.deps.logParams(), repartitionId: rec.repartitionId };
+			try {
+				const marker: FokosForkMarker = { schema: 1, repartitionId: rec.repartitionId };
+				const undoBookmark = await snapshots.scheduleRestore(req.snapshot, { [FOKOS_KV_KEYS.FORK]: marker });
+				console.log({ ...log, message: "fokos/repartition: a restore of the source snapshot is scheduled.", undoBookmark });
+			} catch (error) {
+				console.warn({ ...log, message: "fokos/repartition: the restore of the source snapshot failed.", error: String(error) });
+				if (!snapshots.canSnapshot()) {
+					return this.#usePages();
+				}
+				// The failed call can have scheduled the restore, so this instance must also end.
+			}
+			restart();
+			// The caller gets the error of the abort, and not this one.
+			throw new Error("fokos/repartition.fork: the partition restarts to restore a snapshot of its source");
+		});
+	}
+
+	/** Changes a target with no data to the page copy. */
+	#usePages(): FokosForkResult {
+		this.store.transactionSync(() => {
+			const current = this.importRecord();
+			invariant(current?.state === "awaiting_data", "fokos/repartition.fork: only a target with no data changes its copy method");
+			this.#putImport({ ...current, copy: "pages", updatedAt: this.deps.platform.now() });
+		});
+		return { outcome: "pages" };
+	}
+
+	/**
+	 * Changes a storage that is a copy of the source into the storage of this target. It takes the identity
+	 * and the slice from the copied plan, and it deletes the state of the source that must not run here. A
+	 * failed check rolls everything back, and the marker stays.
+	 *
+	 * It runs in the constructor, before the migrations of the host, so it changes no table of the host.
+	 */
+	adoptFork(marker: FokosForkMarker, source: RepartitionIdentity, now = this.deps.platform.now()): void {
+		const { actorId, actorIdOf, databaseSize } = this.deps.fork;
+		this.store.transactionSync(() => {
+			const row = this.store.getRepartition(marker.repartitionId);
+			invariant(row?.state === "copying", () => `fokos/repartition.adoptFork: ${marker.repartitionId} is in ${row?.state}, not in copying`);
+			// The comparison uses the ID, because the platform gives no complete name for a name above 1,024 bytes.
+			const target = this.store
+				.listRepartitionTargets(row.id, row.kind)
+				.find((t) => actorIdOf(source.ctx, partitionRefOf(source.ctx.topology.shardGroup, t.partitionId)) === actorId);
+			const planned = this.store.getPlanHead(row.id)?.planned;
+			invariant(target && planned, () => `fokos/repartition.adoptFork: the plan of ${row.id} has no target with the ID of this object`);
+			const req = targetInitRequest(source, row.id, target, planned);
+
+			this.store.deleteCopiedRepartition(row);
+			this.store.putJobs({});
+			this.store.deleteAllAdminOutbox();
+
+			// The constructor reads the stored identity after this transaction, so the in-memory step is not necessary.
+			this.deps.applyTargetIdentity(req);
+			// It replaces the copied import record of the source.
+			this.store.putImport({
+				schema: 3,
+				state: "staging",
+				copy: "snapshot",
+				prepare: { phase: "sharding", cursor: null },
+				repartitionId: row.id,
+				source: { partitionId: source.identity.ref.partitionId },
+				slice: req.slice,
+				cursor: null,
+				attempts: 0,
+				nextAttemptAt: now,
+				updatedAt: now,
+			});
+			this.store.putTrim({ schema: 1, cursor: null, startSize: databaseSize(), nextStepAt: now });
+			this.store.deleteForkMarker();
+		});
+	}
+
+	/**
+	 * Runs one bounded prepare step of a target in `staging`. A prepared target asks its source whether the
+	 * cutover occurred, and becomes the owner of its slice when it did.
+	 */
+	async prepareStep(now = this.deps.platform.now()): Promise<StepOutcome> {
+		const rec = this.importRecord();
+		if (rec?.state !== "staging" || rec.nextAttemptAt > now) {
+			return "idle";
+		}
+		if (rec.prepare === null) {
+			return await this.#sendForkReady(rec, now);
+		}
+		const prepare = rec.prepare;
+		this.store.transactionSync(() => {
+			this.#putImport({ ...rec, prepare: this.#prepare(rec, prepare), attempts: 0, nextAttemptAt: now, updatedAt: now });
+		});
+		return "progressed";
+	}
+
+	/** Runs one step of a prepare phase, and returns the position after it. Null when the target is prepared. */
+	#prepare(rec: FokosImportRecord, { phase, cursor }: { phase: FokosPreparePhase; cursor: unknown }): FokosImportRecord["prepare"] {
+		const config = this.deps.config();
+		const budget = { rows: config.prepareStepRows, bytes: config.prepareStepBytes };
+		switch (phase) {
+			case "sharding": {
+				const nextCursor = this.#keepInheritedPromotions(rec.slice, cursor as number | null);
+				return nextCursor === null ? { phase: "fix", cursor: null } : { phase, cursor: nextCursor };
+			}
+			case "fix": {
+				const { nextCursor } = this.#forkHost().fixStep(cursor, this.#forkInput(rec, budget));
+				return nextCursor === null ? { phase: "headroom", cursor: null } : { phase, cursor: nextCursor };
+			}
+			case "headroom": {
+				const trim = this.store.getTrim();
+				invariant(trim, "fokos/repartition: a target in staging has a trim record");
+				const { databaseSize, maxSizeBytes } = this.deps.fork;
+				const limit = maxSizeBytes();
+				const size = databaseSize();
+				const headroom = Math.min(config.prepareTrimMaxBytes, (limit * config.prepareTrimPercent) / 100);
+				if (headroom === 0 || trim.startSize - size >= headroom || size <= limit - headroom) {
+					return null;
+				}
+				const { nextCursor, foreignRowsLeft } = this.#forkHost().trimStep(trim.cursor, this.#forkInput(rec, budget));
+				// The background trim deletes the record. When this step was the last one, that trim repeats it.
+				this.store.putTrim({ ...trim, cursor: nextCursor ?? trim.cursor });
+				return foreignRowsLeft ? { phase, cursor: null } : null;
+			}
+		}
+	}
+
+	/**
+	 * Keeps the finished promotions of the source that this target inherits, and deletes each other copied
+	 * repartition. Returns the cursor of the next batch, or null after the last one.
+	 */
+	#keepInheritedPromotions(slice: FokosSlice, afterSeq: number | null): number | null {
+		const topology = this.deps.identity().ctx.topology;
+		const rows = this.store.listRepartitionsAfter(afterSeq ?? -1, COPIED_REPARTITIONS_BATCH);
+		for (const row of rows) {
+			const inherited =
+				row.routingHash !== null &&
+				(row.state === "completed" || row.state === "cleaned") &&
+				sliceIncludesRoutingHash(slice, row.routingHash, topology);
+			if (!inherited) {
+				this.store.deleteCopiedRepartition(row);
+			} else if (row.state === "completed") {
+				// The source still has to clean this promotion up. The trim deletes its rows here.
+				this.store.deletePlanChain(row.id);
+				this.store.setRepartitionState(row.id, "cleaned");
+			}
+		}
+		return rows.length < COPIED_REPARTITIONS_BATCH ? null : rows[rows.length - 1].seq;
+	}
+
+	#forkHost(): NonNullable<FokosShardingHooks<unknown>["migration"]["fork"]> {
+		const host = this.deps.hooks.migration.fork;
+		invariant(host, "fokos/repartition: a target of a snapshot needs the fork hooks of its host");
+		return host;
+	}
+
+	#forkInput(rec: FokosImportRecord, budget: FokosForkInput["budget"]): FokosForkInput {
+		const { ctx } = this.deps.identity();
+		return {
+			slice: rec.slice,
+			interval: targetInterval(rec.slice, ctx.partitionId, ctx.topology),
+			belongsToTarget: targetOwnership(this.store, rec.slice, ctx.topology, this.deps.routingHashSeedResolver),
+			nextInheritedPromotion: (after) => {
+				if (rec.slice.kind !== "hash_child") {
+					return null;
+				}
+				const { start, end } = PartitionIdHelper.routingHashInterval(ctx.partitionId, ctx.topology);
+				return this.store.queryTerminalRouteOverridesPage(after && { routingHash: after }, 1, start, end)[0]?.routingHash ?? null;
+			},
+			budget,
+			sourceActorId: this.deps.fork.actorIdOf(ctx, this.sourceRef(rec)),
+		};
+	}
+
+	/** Tells the source that this target is prepared. The answer says whether this target owns its slice. */
+	async #sendForkReady(rec: FokosImportRecord, now: number): Promise<StepOutcome> {
+		let answer: FokosForkReadyResult;
+		try {
+			answer = await this.deps.getPeer(this.sourceRef(rec)).fokosRpc("forkReady", {
+				protocol: FOKOS_PROTOCOL_LEVEL,
+				repartitionId: rec.repartitionId,
+				target: refOf(this.deps.identity().ctx),
+			});
+		} catch (error) {
+			this.#deferImport(rec, now, error);
+			return "stopped";
+		}
+		this.store.transactionSync(() => {
+			const current = this.importRecord();
+			// The `startImport` action can arrive during the call, and it also ends `staging`.
+			if (current?.state !== "staging") {
+				return;
+			}
+			this.#putImport({
+				...current,
+				...(answer.cutOver ? { state: "imported" } : {}),
+				attempts: 0,
+				nextAttemptAt: answer.cutOver ? now : now + this.deps.config().notCutOverRetryMs,
+				updatedAt: now,
+			});
+		});
+		return answer.cutOver ? "progressed" : "stopped";
+	}
+
+	/** Runs one bounded step of the background trim. Returns true when the trim is complete. */
+	trimStep(now = this.deps.platform.now()): boolean {
+		const { trimStepRows, trimStepBytes, fastPathDelayMs } = this.deps.config();
+		const done = this.store.transactionSync((): boolean => {
+			const rec = this.importRecord();
+			const trim = this.store.getTrim();
+			invariant(rec && trim, "fokos/repartition: the trim job runs only with an import record and a trim record");
+			const { nextCursor } = this.#forkHost().trimStep(trim.cursor, this.#forkInput(rec, { rows: trimStepRows, bytes: trimStepBytes }));
+			if (nextCursor !== null) {
+				this.store.putTrim({ ...trim, cursor: nextCursor, nextStepAt: now + fastPathDelayMs });
+				return false;
+			}
+			this.store.deleteTrim();
+			return true;
+		});
+		if (done) {
+			this.#optimizeAfterImport();
+		}
+		return done;
 	}
 
 	/**
@@ -1352,6 +1584,7 @@ export class RepartitionTarget {
 			message: "fokos/repartition: an import step failed.",
 			repartitionId: rec.repartitionId,
 			source: this.sourceRef(rec).doName,
+			state: rec.state,
 			phase: rec.cursor?.phase ?? "overrides",
 			cursor: rec.cursor,
 			attempts,
@@ -1387,7 +1620,103 @@ function retryDelay(
 
 const PHASE_ORDER: Record<FokosMigrationCursor["phase"], number> = { overrides: 0, host: 1 };
 
-const IMPORT_ORDER: Record<FokosImportState, number> = { awaiting_data: 0, importing: 1, imported: 2, active: 3 };
+const IMPORT_ORDER: Record<FokosImportState, number> = { awaiting_data: 0, importing: 1, staging: 2, imported: 3, active: 4 };
+
+/** The number of copied repartitions that one prepare step reads. */
+const COPIED_REPARTITIONS_BATCH = 1_000;
+
+/** Whether the targets of a repartition own their slices. False for each state before the cutover. */
+export function cutOver(state: RepartitionState): boolean {
+	return state === "cutover" || state === "completed" || state === "cleaned";
+}
+
+/** Whether a target in this state pulls pages from its source. */
+function importsPages(state: FokosImportState): boolean {
+	return state === "awaiting_data" || state === "importing";
+}
+
+/**
+ * The `init` request of one target. A target that adopts a snapshot of its source makes the same request
+ * from the copied plan, so both ways give the target the same identity.
+ *
+ * The context of the target comes from the CURRENT context of the source and the stored immutable slice. A
+ * stored context would hand the target split thresholds that an operator has since changed.
+ */
+function targetInitRequest(
+	source: RepartitionIdentity,
+	repartitionId: string,
+	target: RepartitionTargetRow,
+	planned: NonNullable<FokosStoredRepartitionPlan["planned"]>,
+): FokosInitRequest {
+	return {
+		repartitionId,
+		source: refOf(source.ctx),
+		target: targetContext(source.ctx, target),
+		slice: materializeSlice(target.slice, source.identity),
+		...(planned.rangeDepth === undefined ? {} : { rangeDepth: planned.rangeDepth }),
+		...(planned.rangeAncestors === undefined ? {} : { rangeAncestors: planned.rangeAncestors }),
+	};
+}
+
+function targetContext(ctx: FokosRouteContext<unknown>, target: RepartitionTargetRow): FokosRouteContext<unknown> {
+	const slice = target.slice;
+	if (slice.kind === "hash_child") {
+		const child = resolveHashChildPartitionContexts(ctx).find((c) => c.partitionId === target.partitionId);
+		invariant(child, () => `fokos/repartition: no hash child matches target ${target.partitionId}`);
+		return child;
+	}
+	const start = slice.kind === "range" ? slice.start : null;
+	const end = slice.kind === "range" ? slice.end : null;
+	return resolveRangePartitionContext(ctx, slice.routingHash, start, end);
+}
+
+/**
+ * Adds the depth a stored hash-child slice does not carry. The depth of a hash child is the source
+ * depth plus one, which only the source knows, so it fills it in on the way out.
+ */
+function materializeSlice(stored: RepartitionSlice, source: FokosPartitionIdentity): FokosSlice {
+	if (stored.kind !== "hash_child") {
+		return stored;
+	}
+	return { kind: "hash_child", childIndex: stored.childIndex, depth: identityDepth(source) + 1 };
+}
+
+/**
+ * The storage interval of one validated target: the node interval of a hash child, the composite
+ * interval of a range slice, or every row of a promoted routingHash.
+ */
+function targetInterval(
+	slice: FokosSlice,
+	targetPartitionId: string,
+	topology: FokosRouteContext<unknown>["topology"],
+): FokosStorageInterval {
+	switch (slice.kind) {
+		case "hash_child": {
+			const { start, end } = PartitionIdHelper.routingHashInterval(targetPartitionId, topology);
+			return hashStorageInterval(start, end);
+		}
+		case "range":
+			return rangeStorageInterval(slice.routingHash, slice.start, slice.end);
+		case "promoted_routing_hash":
+			return rangeStorageInterval(slice.routingHash, null, null);
+	}
+}
+
+/**
+ * The ownership function of one target slice. A key with a terminal route override belongs to a
+ * range tree and not to the hash child that inherits the override: the child receives the forward
+ * pointer in the overrides phase and no data copy.
+ */
+function targetOwnership(
+	store: FokosShardingStore,
+	slice: FokosSlice,
+	topology: FokosRouteContext<unknown>["topology"],
+	seedResolver: RoutingHashSeedResolver,
+): (key: RouteKey) => boolean {
+	return (key) =>
+		sliceIncludesItem(slice, key.hashKey, key.sortKey, topology, seedResolver) &&
+		!(slice.kind === "hash_child" && store.hasTerminalRouteOverride(routingHashOf(key.hashKey, topology.shardGroup, seedResolver)));
+}
 
 /** True when `next` is strictly after `requested` in the `routing_hash` order of the overrides stream. */
 function overridesCursorAfter(next: PromotedKeyCursor | null, requested: PromotedKeyCursor | null): boolean {

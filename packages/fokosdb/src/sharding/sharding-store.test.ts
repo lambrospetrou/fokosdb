@@ -1,5 +1,5 @@
 import { runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { FokosDBPartitionDO } from "../server/do-partition.js";
 import { testPartitionStub } from "../../test/stub-helpers.js";
 import { KeyCodec } from "./key-codec.js";
@@ -301,8 +301,10 @@ describe("FokosShardingStore - KV records", () => {
 			expect(state.storage.kv.get(FOKOS_KV_KEYS.JOBS)).toBeUndefined();
 
 			store.putImport({
-				schema: 2,
+				schema: 3,
 				state: "awaiting_data",
+				copy: "pages",
+				prepare: null,
 				repartitionId: "r1",
 				source,
 				slice: { kind: "hash_child", childIndex: 0, depth: 1 },
@@ -313,6 +315,13 @@ describe("FokosShardingStore - KV records", () => {
 			});
 			expect(store.getImport()?.state).toBe("awaiting_data");
 			expect(state.storage.kv.get(FOKOS_KV_KEYS.IMPORT)).toBeDefined();
+			// Code that does not know the copy by snapshot can read the record of a page copy.
+			const imported = store.getImport()!;
+			expect(imported).toMatchObject({ schema: 3, copy: "pages", prepare: null });
+			const { copy: _copy, prepare: _prepare, ...schema2 } = imported;
+			expect(state.storage.kv.get(FOKOS_KV_KEYS.IMPORT)).toEqual({ ...schema2, schema: 2 });
+			store.putImport({ ...imported, copy: "snapshot" });
+			expect(state.storage.kv.get(FOKOS_KV_KEYS.IMPORT)).toEqual({ ...imported, copy: "snapshot" });
 
 			store.setDestroying();
 			expect(store.isDestroying()).toBe(true);
@@ -324,18 +333,38 @@ describe("FokosShardingStore - KV records", () => {
 		await withStore((store, state) => {
 			const planKey = FOKOS_KV_KEYS.planHead("r1");
 			state.storage.kv.put(FOKOS_KV_KEYS.IDENTITY, { schema: 2 });
-			state.storage.kv.put(FOKOS_KV_KEYS.IMPORT, { schema: 3 });
+			state.storage.kv.put(FOKOS_KV_KEYS.IMPORT, { schema: 4 });
 			state.storage.kv.put(planKey, { schema: 2, nextKey: null });
 
 			expect(() => store.getIdentity()).toThrow(
-				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.IDENTITY, schema: 2, expected: 1 }),
+				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.IDENTITY, schema: 2, expected: "1" }),
 			);
 			expect(() => store.getImport()).toThrow(
-				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.IMPORT, schema: 3, expected: 2 }),
+				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.IMPORT, schema: 4, expected: "2, 3" }),
 			);
 			expect(() => store.getPlanHead("r1")).toThrow(
-				fokosErrorWith("stored_record_schema_unknown", { key: planKey, schema: 2, expected: 1 }),
+				fokosErrorWith("stored_record_schema_unknown", { key: planKey, schema: 2, expected: "1" }),
 			);
+		});
+	});
+
+	it("keeps the presence of the trim record in memory, and reads it again after a rollback", async () => {
+		await withStore((store, state) => {
+			const get = vi.spyOn(state.storage.kv, "get");
+			expect([store.hasTrim(), store.hasTrim()]).toEqual([false, false]);
+			expect(get).toHaveBeenCalledTimes(1);
+			expect(() =>
+				store.transactionSync(() => {
+					store.putTrim({ schema: 1, cursor: null, startSize: 1, nextStepAt: 1 });
+					expect(store.hasTrim()).toBe(true);
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+			expect(store.hasTrim()).toBe(false);
+			store.putTrim({ schema: 1, cursor: null, startSize: 1, nextStepAt: 1 });
+			expect(new FokosShardingStore(state.storage).hasTrim()).toBe(true);
+			store.deleteTrim();
+			expect(store.hasTrim()).toBe(false);
 		});
 	});
 

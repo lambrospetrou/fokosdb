@@ -251,6 +251,19 @@ export function makeCluster(opts: ClusterOptions = {}): Cluster {
 			partitionIdentityFrom(ctx, testRoutingHashSeedResolver, isRangePartition(ctx) ? { depth: 0, ancestors: [] } : undefined);
 		return {
 			platform: systemPlatform,
+			fork: {
+				snapshots: {
+					canSnapshot: () => false,
+					snapshot: () => Promise.reject(new Error("unused")),
+					scheduleRestore: () => Promise.reject(new Error("unused")),
+				},
+				blockConcurrencyWhile: (fn) => fn(),
+				actorId: "unused",
+				actorIdOf: () => "unused",
+				restart: () => {},
+				databaseSize: () => store.databaseSize,
+				maxSizeBytes: () => 0,
+			},
 			// A target exists as soon as its source names it, exactly as a real DO does: a Durable Object
 			// is created by the first call that reaches it, not registered in advance.
 			getPeer: (ref) => cluster.node({ ...base, doName: ref.doName, partitionId: ref.partitionId }).peer,

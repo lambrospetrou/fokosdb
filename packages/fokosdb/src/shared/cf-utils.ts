@@ -8,6 +8,12 @@
 export const DESTROY_ABORT_SENTINEL = "__special_destroy_sentinel";
 
 /**
+ * The message passed to `ctx.abort()` when a DO restarts to apply the snapshot restore that it scheduled.
+ * The caller gets it as an error. The next instance then tells whether the restore landed.
+ */
+export const FORK_RESTART_SENTINEL = "__special_fork_restart_sentinel";
+
+/**
  * True for the error `ctx.abort(DESTROY_ABORT_SENTINEL)` raises on the caller side. The runtime builds
  * that error, so it can carry no code and the match is on its text. A wrapper keeps it as `cause`, so the
  * match also walks the cause chain.

@@ -31,11 +31,18 @@ export type FokosSlice =
 export type RepartitionKind = "hash_split" | "range_split" | "key_promotion";
 
 /**
- * The source lifecycle, identical for all three kinds. `completed` means every target acknowledged
+ * The source lifecycle, identical for all three kinds. In `copying`, the targets restore a snapshot of
+ * the source, and the source still owns the slice. `completed` means every target acknowledged
  * and source cleanup is pending; `cleaned` means that cleanup finished and is terminal. A split has
  * nothing to reclaim, so it passes through `completed` and reaches `cleaned` on the next pass.
  */
-export type RepartitionState = "queued" | "planned" | "cutover" | "completed" | "cleaned";
+export type RepartitionState = "queued" | "planned" | "copying" | "cutover" | "completed" | "cleaned";
+
+/**
+ * How a target gets its data. `pages`: it pulls bounded pages from its source. `snapshot`: it restores a
+ * snapshot of the whole storage of its source, and then deletes the rows of the other partitions.
+ */
+export type FokosCopyMethod = "pages" | "snapshot";
 
 /** Where one target stands in the source's initialization fan-out. */
 export type TargetInitialization = "pending" | "initializing" | "initialized";
@@ -43,7 +50,11 @@ export type TargetInitialization = "pending" | "initializing" | "initialized";
 /** Scan checkpoint of the route-override stream, in `routing_hash` order. */
 export type PromotedKeyCursor = { routingHash: RoutingHash };
 
-export type FokosImportState = "awaiting_data" | "importing" | "imported" | "active";
+/**
+ * The states of the import of a target. A page copy goes through `importing`. A target that restored a
+ * snapshot of its source goes through `staging`: it has the data, and it prepares it for the cutover.
+ */
+export type FokosImportState = "awaiting_data" | "importing" | "staging" | "imported" | "active";
 
 /**
  * Where an import has got to. A null record cursor means the start of the `overrides` phase, and a
@@ -65,7 +76,45 @@ export type FokosInitRequest = {
 	slice: FokosSlice;
 	rangeDepth?: number;
 	rangeAncestors?: RangeAncestorInfo[];
+	/** How this target gets its data. Absent: `pages`. */
+	copy?: FokosCopyMethod;
 };
+
+/**
+ * The `DurableObjectSnapshot` of the platform, which only a storage method reads. The generated types of a
+ * Worker have that name only with the snapshot compatibility flag, so a published type cannot use it.
+ */
+export type FokosSnapshotHandle = object;
+
+/**
+ * Asks a target to restore a snapshot of its source, or asks for the result of an earlier restore.
+ *
+ * - `schedule`: the target schedules the restore of `snapshot` and restarts, so the call ends in an error.
+ *   A `status` request then tells whether the restore landed.
+ * - `status`: the target answers where it stands. With `final`, a target with no restored data changes to
+ *   the page copy, and no later `schedule` restores it.
+ */
+export type FokosForkRequest = {
+	repartitionId: string;
+	source: FokosPartitionRef;
+} & ({ kind: "schedule"; snapshot: FokosSnapshotHandle } | { kind: "status"; final: boolean });
+
+/**
+ * - `ready`: the restored data is prepared, and the source can cut over.
+ * - `restored`: the target has the restored data, and still prepares it.
+ * - `not_landed`: the target has no restored data. The source can send `schedule` again.
+ * - `pages`: the target uses the page copy.
+ */
+export type FokosForkResult = { outcome: "ready" | "restored" | "not_landed" | "pages" };
+
+/** A target that restored a snapshot tells its source that its data is prepared. */
+export type FokosForkReadyRequest = {
+	repartitionId: string;
+	target: FokosPartitionRef;
+};
+
+/** `cutOver` is true when the target owns its slice. When it is false, the target sends the request again later. */
+export type FokosForkReadyResult = { cutOver: boolean };
 
 export type FokosStartImportRequest = {
 	repartitionId: string;
@@ -194,7 +243,7 @@ export type FokosRepartitionStatus = {
 		/** The children, in `index` order. The list is empty before the plan step. */
 		children: { index: number; ref: FokosPartitionRef; initialization: TargetInitialization; acknowledged: boolean }[];
 	};
-	/** The count of key promotions in `queued`, `planned`, or `cutover`. */
+	/** The count of key promotions in `queued`, `planned`, `copying`, or `cutover`. */
 	unfinishedPromotions: number;
 	/**
 	 * Only for a `hash_leaf` target. The promotion of the routingHash of the key, or null when it has no
@@ -211,6 +260,8 @@ export type FokosRepartitionStatus = {
 /** The request and the result of each control-plane action, without the level of the sender. */
 type FokosShardingActionShapes = {
 	init: { req: FokosInitRequest; res: void };
+	fork: { req: FokosForkRequest; res: FokosForkResult };
+	forkReady: { req: FokosForkReadyRequest; res: FokosForkReadyResult };
 	startImport: { req: FokosStartImportRequest; res: void };
 	migrationPull: { req: FokosMigrationPullRequest; res: FokosMigrationPage };
 	migrationAck: { req: FokosMigrationAckRequest; res: void };

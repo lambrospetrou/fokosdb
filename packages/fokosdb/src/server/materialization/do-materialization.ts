@@ -414,7 +414,7 @@ export class FokosDBMaterializationDO extends DurableObject<Env> implements Mate
 		if (lifecycle.destroying || lifecycle.role === "router") {
 			return false;
 		}
-		return lifecycle.import === null || (lifecycle.import.state !== "awaiting_data" && lifecycle.import.state !== "importing");
+		return lifecycle.import === null || lifecycle.import.state === "imported" || lifecycle.import.state === "active";
 	}
 
 	/**

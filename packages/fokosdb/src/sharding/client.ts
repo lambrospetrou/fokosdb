@@ -4,7 +4,7 @@ import invariant from "../shared/invariant.js";
 import { routedError } from "./envelope.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { tryWhile } from "durable-utils/retries";
-import { SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
+import { isAwaitingData, SHARDING_ROUTING_CODES, SHARDING_UNAVAILABLE_CODES } from "./errors.js";
 import { KeyCodec } from "./key-codec.js";
 import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import {
@@ -163,11 +163,6 @@ const MAX_TOPOLOGY_FALLBACKS = 16;
 /** True when the partition `doName` answered that it has no identity. Nothing ran on it. */
 function notInitializedAt(e: unknown, code: FokosCodeDef, doName: string): boolean {
 	return FokosError.isCode(e, code) && e.attributes.doName === doName;
-}
-
-/** True when a target in `awaiting_data` refused the request before any handler ran. */
-function awaitingData(e: unknown): boolean {
-	return FokosError.isCode(e, SHARDING_UNAVAILABLE_CODES.partition_migrating) && e.attributes.importState === "awaiting_data";
 }
 
 /** The empty key: the minimum `hk` or `sk` of a position. */
@@ -365,7 +360,10 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 						root,
 						next: (e) => {
 							const missing = notInitializedAt(e, SHARDING_ROUTING_CODES.range_partition_not_initialized, ctx.doName);
-							if (target.rank === 0 && (missing || awaitingData(e))) {
+							// Before its cutover, the range root refuses a write itself, and its source refuses the read
+							// that the range root sends to it.
+							const notCutOver = isAwaitingData(e) || FokosError.isCode(e, SHARDING_UNAVAILABLE_CODES.repartition_not_cut_over);
+							if (target.rank === 0 && (missing || notCutOver)) {
 								return this.#resolveKey(routingHash, rangeLookup, false, speculative);
 							}
 							if (!missing || !range) {
@@ -643,7 +641,7 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 		}
 		for await (const { repartition, target } of this.#targets(stub, status.split)) {
 			const via = { ref: refOf(ctx), via: repartition.kind };
-			const targetCutOver = repartition.state !== "queued" && repartition.state !== "planned";
+			const targetCutOver = repartition.state !== "queued" && repartition.state !== "planned" && repartition.state !== "copying";
 			yield* this.#walkFrom(this.#targetContext(target.ref), via, targetCutOver, ownersOnly, seen);
 		}
 	}

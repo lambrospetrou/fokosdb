@@ -490,5 +490,5 @@ export function installFakeSnapshots(ctx: DurableObjectState): void {
 	};
 
 	Object.defineProperty(ctx.storage, "snapshot", { configurable: true, value: snapshot });
-	Object.defineProperty(ctx.storage, "onNextSessionRestore", { configurable: true, value: onNextSessionRestore });
+	Object.defineProperty(ctx.storage, "onNextSessionRestore", { configurable: true, writable: true, value: onNextSessionRestore });
 }

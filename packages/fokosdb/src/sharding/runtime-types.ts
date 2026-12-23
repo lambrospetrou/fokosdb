@@ -86,7 +86,7 @@ export type FokosLifecycle = {
 	role: "owner" | "router";
 	/** The import this partition was created by, or null for a root. `source` is the partition it imports from. */
 	import: null | { state: FokosImportState; source: FokosPartitionRef; slice: FokosSlice };
-	activeRepartition: null | { id: string; kind: RepartitionKind; state: "queued" | "planned" | "cutover" };
+	activeRepartition: null | { id: string; kind: RepartitionKind; state: "queued" | "planned" | "copying" | "cutover" };
 	/** True after the `prepareDestroy` action. Every operation is refused, and a host job or timer must make no transition. */
 	destroying: boolean;
 };

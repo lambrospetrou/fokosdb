@@ -1690,6 +1690,63 @@ export class PartitionStore implements ItemSource {
 	}
 
 	/**
+	 * Deletes the first rows of `interval`, which another partition owns, and subtracts their facts. It stops
+	 * after `maxRows` rows, or after the row that reaches `maxBytes` of item bytes. `done` is true when no row
+	 * of the interval is left.
+	 *
+	 * It captures no change and raises no deletion metadata, because the items still exist on their owner. It
+	 * finds the last row of the chunk first, so that one range delete frees whole pages.
+	 */
+	deleteForeignItems(interval: KeyRange, maxRows: number, maxBytes: number): { rows: number; bytes: number; done: boolean } {
+		const sql = this.#storage.sql;
+		const all = intervalTerms(ITEM_KEY_COLUMNS, interval, null);
+		let rows = 0;
+		let bytes = 0;
+		let last: { routing_hash: ArrayBuffer; hk: ArrayBuffer; sk: ArrayBuffer } | undefined;
+		for (const row of sql.exec<{ routing_hash: ArrayBuffer; hk: ArrayBuffer; sk: ArrayBuffer; item_bytes: number }>(
+			`SELECT routing_hash, hk, sk, item_bytes FROM items WHERE ${all.conds.join(" AND ")} ORDER BY routing_hash, hk, sk LIMIT ?`,
+			...all.params,
+			maxRows,
+		)) {
+			rows++;
+			bytes += row.item_bytes;
+			last = row;
+			if (bytes >= maxBytes) {
+				break;
+			}
+		}
+		if (last === undefined) {
+			return { rows, bytes, done: true };
+		}
+		const start = intervalTerms(ITEM_KEY_COLUMNS, { start: interval.start, end: null }, null);
+		const deleted = sql.exec<{
+			routing_hash: ArrayBuffer;
+			hk: ArrayBuffer;
+			sk: ArrayBuffer;
+			item_bytes: number;
+			ttl_epoch_utc_seconds: number | null;
+		}>(
+			`DELETE FROM items WHERE ${start.conds.join(" AND ")} AND (routing_hash, hk, sk) <= (?, ?, ?)
+			 RETURNING routing_hash, hk, sk, item_bytes, ttl_epoch_utc_seconds`,
+			...start.params,
+			last.routing_hash,
+			last.hk,
+			last.sk,
+		);
+		const facts = (row: { item_bytes: number; ttl_epoch_utc_seconds: number | null }, hk: KeyBytes, sk: KeyBytes) =>
+			this.#facts(hk, sk, row.item_bytes, row.ttl_epoch_utc_seconds);
+		const keyed = function* () {
+			for (const row of deleted) {
+				const hk = fromSqlKey(row.hk);
+				const sk = fromSqlKey(row.sk);
+				yield { routingHash: asRoutingHash(new Uint8Array(row.routing_hash)), hk, sk, facts: facts(row, hk, sk) };
+			}
+		};
+		this.itemStats.subtractRows(keyed());
+		return { rows, bytes, done: rows < maxRows && bytes < maxBytes };
+	}
+
+	/**
 	 * Pages `items` with the statement of `itemsPageStatement`. The generator reads and decodes one row
 	 * each time the caller asks for the next row, so a caller that stops early reads no payload past
 	 * its stop. Read it in one synchronous block, and do not write to `items` while it is open.
@@ -2370,14 +2427,17 @@ export class PartitionStore implements ItemSource {
 
 	/**
 	 * The broken rules of the item facts, for `fokosInspect`: the rules of `ItemStats.selfCheck`, and on a
-	 * range leaf, each routingHash with items has a bucket. It writes nothing.
+	 * range leaf, each routingHash of `owned` with items has a bucket. A range leaf can hold rows outside its
+	 * interval from a snapshot of a hash leaf, which can have no bucket for them. It writes nothing.
 	 */
-	statsSelfCheck(): string[] {
+	statsSelfCheck(owned: KeyRange): string[] {
 		const violations = this.itemStats.selfCheck();
+		const { conds, params } = intervalTerms(ITEM_KEY_COLUMNS, owned, null);
 		const unbucketed = this.#storage.sql
 			.exec<{ routing_hash: ArrayBuffer }>(
 				`SELECT DISTINCT routing_hash FROM items i
-				  WHERE NOT EXISTS (SELECT 1 FROM item_stats s WHERE s.routing_hash = i.routing_hash)`,
+				  WHERE ${conds.join(" AND ")} AND NOT EXISTS (SELECT 1 FROM item_stats s WHERE s.routing_hash = i.routing_hash)`,
+				...params,
 			)
 			.toArray();
 		// A hash leaf can keep no bucket for a routingHash. A partition with items has an identity, so the
@@ -2450,6 +2510,22 @@ export class PartitionStore implements ItemSource {
 			row.revision,
 			row.is_deleted,
 		);
+	}
+
+	/** Changes an outbox row that a snapshot copied from the source to the form of `insertMigratedOutboxRow`. */
+	resetCopiedOutboxRow(routingHash: RoutingHash, hk: KeyBytes, sk: KeyBytes): void {
+		this.#storage.sql.exec(
+			`UPDATE materialization_outbox SET is_local_only = 0, next_attempt_at = 0
+			  WHERE routing_hash = ? AND hk = ? AND sk = ? AND (is_local_only != 0 OR next_attempt_at != 0)`,
+			routingHash,
+			hk,
+			sk,
+		);
+	}
+
+	/** Deletes an outbox row that a snapshot copied from the source, for a key of another partition. */
+	deleteCopiedOutboxRow(routingHash: RoutingHash, hk: KeyBytes, sk: KeyBytes): void {
+		this.#storage.sql.exec(`DELETE FROM materialization_outbox WHERE routing_hash = ? AND hk = ? AND sk = ?`, routingHash, hk, sk);
 	}
 
 	/**
@@ -2671,6 +2747,19 @@ export class PartitionStore implements ItemSource {
 				untilId,
 			);
 		}
+	}
+
+	/**
+	 * Replaces the export state that a snapshot copied from the source with the state of a new target: its own
+	 * first epoch, and the export fences for the copied outbox rows. The caller deletes the outbox rows of
+	 * other partitions first.
+	 */
+	replaceCopiedExportState(sourceId: string): void {
+		const { epoch } = this.exportState();
+		const inherited = this.exportFences();
+		this.#storage.sql.exec(`DELETE FROM ancestor_fences`);
+		this.#storage.sql.exec(`UPDATE materialization_export_state SET epoch = 1, is_call_open = 0 WHERE id = 1`);
+		this.importExportFences(sourceId, epoch, inherited);
 	}
 
 	// ─── deletion_metadata ──────────────────────────────────────────────────

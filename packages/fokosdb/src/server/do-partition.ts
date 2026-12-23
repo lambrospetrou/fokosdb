@@ -498,7 +498,12 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			res.jobs = { alarmAt, entries: this.fokos.inspectJobs() };
 		}
 		if (parsed.what.has("selfCheck")) {
-			res.selfCheck = { violations: capViolations([...this.#store.statsSelfCheck(), ...this.#store.lockSelfCheck()]) };
+			res.selfCheck = {
+				violations: capViolations([
+					...(initialized ? this.#store.statsSelfCheck(this.fokos.storageInterval()) : []),
+					...this.#store.lockSelfCheck(),
+				]),
+			};
 		}
 		const cursor = encodeInspectCursor(next);
 		if (cursor !== undefined) {
@@ -807,7 +812,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		if (lifecycle.destroying || lifecycle.role === "router") {
 			return false;
 		}
-		return lifecycle.import === null || (lifecycle.import.state !== "awaiting_data" && lifecycle.import.state !== "importing");
+		return lifecycle.import === null || lifecycle.import.state === "imported" || lifecycle.import.state === "active";
 	}
 
 	// ═══ operations ══════════════════════════════════════════════════════════

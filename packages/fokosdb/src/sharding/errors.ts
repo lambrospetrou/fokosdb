@@ -13,6 +13,7 @@ import {
 	defineCategoryGuard,
 	defineCodes,
 	type FokosCodesOf,
+	FokosError,
 	FokosInternalError,
 	FokosThrottledError,
 	FokosUnavailableError,
@@ -117,3 +118,19 @@ export type FokosShardingAnyError =
 	| FokosInternalError<FokosCodesOf<typeof SHARDING_ROUTING_CODES>>
 	| FokosUnavailableError<FokosCodesOf<typeof SHARDING_UNAVAILABLE_CODES>>
 	| FokosInternalError<FokosCodesOf<typeof SHARDING_INTERNAL_CODES>>;
+
+/**
+ * True when the lifecycle gate of a target in `awaiting_data` or in `staging` refused the request. The gate
+ * refuses before any handler runs, so nothing applied.
+ *
+ * The error can come from a partition below the one that the sender called. For example, a range root
+ * cuts over and splits, and its range child stays in `awaiting_data` until its first page arrives. The
+ * fallback is still safe: the exact resolution names the same range root again, and the error of the
+ * second forward goes to the caller. The node of the child stays in the routing of the request.
+ */
+export function isAwaitingData(e: unknown): boolean {
+	return (
+		FokosError.isCode(e, SHARDING_UNAVAILABLE_CODES.partition_migrating) &&
+		(e.attributes.importState === "awaiting_data" || e.attributes.importState === "staging")
+	);
+}

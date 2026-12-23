@@ -17,9 +17,13 @@
  *
  * The two never merge into one page: `items` holds committed state only, and a pending lock is a
  * separate row that commit or cancel resolves later.
+ *
+ * A target can also start from a snapshot of its source (`fork`). It then has every row of the source. The
+ * `fix` steps change the small tables to the state that the streams above give, and the trim steps delete
+ * the item rows of the other partitions.
  */
 import { KeyCodec } from "../../sharding/key-codec.js";
-import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
+import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import invariant from "../invariant.js";
 import { collectBatch } from "../../sharding/batch-scan.js";
 import { estimateItemBytes } from "./item-wire-bytes.js";
@@ -36,8 +40,9 @@ import {
 	type StorageCursor,
 } from "./partition-store.js";
 import type { FokosSlice } from "../../protocol/sharding/control.js";
-import { compareRoutingHashes } from "../../sharding/hash-primitives.js";
-import type { MigrationHost, RouteKey } from "../../sharding/repartition-types.js";
+import { asRoutingHash, compareRoutingHashes, ROUTING_HASH_BYTES } from "../../sharding/hash-primitives.js";
+import { rangeStorageInterval } from "../../sharding/repartition-slice.js";
+import type { FokosForkInput, MigrationForkHost, MigrationHost, RouteKey } from "../../sharding/repartition-types.js";
 import type { FokosMigrationPageBudget } from "../../sharding/runtime-config.js";
 import type { ItemFacts } from "./item-size.js";
 
@@ -73,6 +78,30 @@ export type FokosDBHostPage =
 			fences?: { sourceId: string; epoch: number; inherited: ExportFence[] };
 	  };
 
+/** The streams of the `fix` phase, in order. The last step has no cursor of its own. */
+type FixCursor =
+	| { stream: "locks"; cursor: PendingTransactionCursor | null }
+	| { stream: "outbox"; cursor: StorageCursor | null }
+	| { stream: "last" };
+
+/**
+ * The position of the trim: the rows below the interval of the target, the rows above it, the rows of the
+ * inherited promotions inside it, and then the large buckets. The first three hold no key, because each step
+ * deletes the first rows that are left.
+ */
+type TrimCursor =
+	| { at: "below" }
+	| { at: "above" }
+	| { at: "promotions"; after: RoutingHash | null }
+	| { at: "buckets"; from: FokosCompositeKey | null };
+
+/** The first position of the storage order, and the interval of every row. */
+const FIRST_POSITION = { routingHash: asRoutingHash(new Uint8Array(ROUTING_HASH_BYTES)) };
+const ALL_ROWS: KeyRange = { start: FIRST_POSITION, end: null };
+
+/** The maximum number of rows that one `fix` step holds in memory. */
+const FIX_STEP_ROWS = 1_000;
+
 export type FokosMigrationHostDeps = {
 	store: PartitionStore;
 	/** The log fields of this partition, with its `doName` and `partitionId`, as `TtlExpiry` takes them. */
@@ -86,6 +115,11 @@ export type FokosMigrationHostDeps = {
 };
 
 export class FokosMigrationHost implements MigrationHost {
+	readonly fork: MigrationForkHost = {
+		fixStep: (cursor, input) => this.#fixStep(cursor as FixCursor | null, input),
+		trimStep: (cursor, input) => this.#trimStep(cursor as TrimCursor | null, input),
+	};
+
 	constructor(private readonly deps: FokosMigrationHostDeps) {}
 
 	/**
@@ -280,6 +314,81 @@ export class FokosMigrationHost implements MigrationHost {
 		this.#logQuarantinedLocks(page.pendingTransactions);
 	}
 
+	// ─── the copy by snapshot ─────────────────────────────────────────────────
+
+	/** `deletion_metadata`, the item ID counter, and `producer_fences` stay: a page copy also gives them whole. */
+	#fixStep(cursor: FixCursor | null, input: FokosForkInput): { nextCursor: FixCursor | null } {
+		const { store } = this.deps;
+		const from = cursor ?? { stream: "locks", cursor: null };
+		const owned = rowFilter(input.slice, input.belongsToTarget);
+		const limit = Math.min(input.budget.rows, FIX_STEP_ROWS);
+		switch (from.stream) {
+			case "locks": {
+				// Only the keys stay in memory, because a lock can hold the data of its item.
+				const rows = Array.from(store.queryPendingTxPage(from.cursor, limit, ALL_ROWS), (row) => ({ ...row, data: null }));
+				for (const row of rows.filter((row) => !owned(row))) {
+					store.deletePendingTxKeys(row.transaction_id, [{ routingHash: row.routingHash, hashKey: row.hk, sortKey: row.sk }]);
+				}
+				this.#logQuarantinedLocks(rows.filter(owned));
+				if (rows.length < limit) {
+					return { nextCursor: { stream: "outbox", cursor: null } };
+				}
+				const { routingHash, hk, sk, transaction_id } = rows[rows.length - 1];
+				return { nextCursor: { stream: "locks", cursor: { routingHash, hk, sk, transaction_id } } };
+			}
+			case "outbox": {
+				const captures = this.deps.captureChanges();
+				const rows = [...store.queryOutboxPage(from.cursor, limit, ALL_ROWS)];
+				for (const { routingHash, hk, sk } of rows) {
+					// A table that does not capture its changes sends no outbox row to a target.
+					if (captures && owned({ hk, sk })) {
+						store.resetCopiedOutboxRow(routingHash, hk, sk);
+					} else {
+						store.deleteCopiedOutboxRow(routingHash, hk, sk);
+					}
+				}
+				if (rows.length < limit) {
+					return { nextCursor: { stream: "last" } };
+				}
+				const { routingHash, hk, sk } = rows[rows.length - 1];
+				return { nextCursor: { stream: "outbox", cursor: { routingHash, hk, sk } } };
+			}
+			case "last":
+				store.replaceCopiedExportState(input.sourceActorId);
+				if (input.slice.kind === "promoted_routing_hash") {
+					store.itemStats.createCopiedFirst(input.slice.routingHash);
+				}
+				return { nextCursor: null };
+		}
+	}
+
+	#trimStep(cursor: TrimCursor | null, input: FokosForkInput): { nextCursor: TrimCursor | null; foreignRowsLeft: boolean } {
+		const { store } = this.deps;
+		const { slice } = input;
+		let from: TrimCursor = cursor ?? { at: "below" };
+		if (from.at === "buckets") {
+			invariant(slice.kind !== "hash_child", "fokos/migration-host: a hash leaf has no large bucket");
+			const next = store.itemStats.cutLargeBuckets(slice.routingHash, from.from, input.budget.rows);
+			return { nextCursor: next && { at: "buckets", from: next }, foreignRowsLeft: false };
+		}
+		let { rows, bytes } = input.budget;
+		while (rows > 0 && bytes > 0) {
+			const region = trimRegion(from, input);
+			if (region === null) {
+				// A hash leaf has one bucket for each routingHash. Only a range leaf divides its items.
+				return { nextCursor: slice.kind === "hash_child" ? null : { at: "buckets", from: null }, foreignRowsLeft: false };
+			}
+			const deleted = region.rows ? store.deleteForeignItems(region.rows, rows, bytes) : { rows: 0, bytes: 0, done: true };
+			// A region with no row also costs one seek.
+			rows -= Math.max(1, deleted.rows);
+			bytes -= deleted.bytes;
+			if (deleted.done) {
+				from = region.next;
+			}
+		}
+		return { nextCursor: from, foreignRowsLeft: true };
+	}
+
 	/**
 	 * Logs each quarantined lock that this page brings. The stale scan skips a guarded row, and the
 	 * guard writes its line only on the partition where the quarantine starts. This line gives the
@@ -325,6 +434,26 @@ export class FokosMigrationHost implements MigrationHost {
 			} catch {
 				// The log sink failed. The page must apply all the same.
 			}
+		}
+	}
+}
+
+/**
+ * The rows that the trim deletes at `from`, and the position after them. Null `rows` is an empty region, and
+ * the answer is null after the last region.
+ */
+function trimRegion(
+	from: Exclude<TrimCursor, { at: "buckets" }>,
+	{ interval, nextInheritedPromotion }: FokosForkInput,
+): { rows: KeyRange | null; next: Exclude<TrimCursor, { at: "buckets" }> } | null {
+	switch (from.at) {
+		case "below":
+			return { rows: { start: FIRST_POSITION, end: interval.start }, next: { at: "above" } };
+		case "above":
+			return { rows: interval.end && { start: interval.end, end: null }, next: { at: "promotions", after: null } };
+		case "promotions": {
+			const routingHash = nextInheritedPromotion(from.after);
+			return routingHash && { rows: rangeStorageInterval(routingHash, null, null), next: { at: "promotions", after: routingHash } };
 		}
 	}
 }
