@@ -3,7 +3,7 @@
 **State:** Under-review
 **Date:** 2026-12-24
 **Author:** Lambros Petrou
-**Status:** Nothing is built. A prototype outside the repository gave the measurements of Appendix A.
+**Status:** M1 is built. M2 to M6 are not built. A prototype outside the repository gave the measurements of Appendix A.
 
 ## Table of contents
 
@@ -81,7 +81,7 @@ Each milestone merges alone.
 
 | # | Delivers | Depends on |
 | --- | --- | --- |
-| M1 | The search of the history checker, as a pure module, with unit tests over written histories. | — |
+| M1 (DONE) | The search of the history checker, as a pure module, with unit tests over written histories. | — |
 | M2 | `history.test.ts` with no faults, and the seeded defects `joined-read` and `dirty-read`. | M1 |
 | M3 | Faults in `history.test.ts`: lost requests and lost answers. | M2 |
 | M4 | The end-state check in the suites that write transactions, and the seeded defect `lost-cancel`. | — |
@@ -116,7 +116,8 @@ end-state check finds a state that no answer shows.
 
 **Record.** A wrapper of `FokosDB` takes a number from one counter when a call starts, and again when it ends. Operation
 A comes before operation B when A ended before B started. Calls with one idempotency token are one operation, from the
-first start to the first definite answer. Each write stores a unique value. Each run ends with one `transactGetItems` of
+first start to the first definite answer. A refusal of a replay is not definite, because the first call can still apply.
+Each write stores a unique value. Each run ends with one `transactGetItems` of
 all its keys.
 
 **Outcomes.** Section 4.2.6 of the DST spec gives the outcome of each answer. A failed condition is also a read of its
@@ -127,7 +128,8 @@ key. A cancelled transaction gives one such read for each failed condition, beca
 1. The state is the model of `harness.ts`: the data and the version of each key.
 2. A candidate is an operation that started before the earliest end of the operations that remain and must apply.
 3. The search applies a candidate to the state. The candidate fails when its recorded answer does not agree.
-4. A read that agrees goes first, with no other branch, because it changes no value.
+4. A read that agrees and does not change the state goes first, with no other branch. A read that gives the exact
+   version of a new item changes the state, so it gets no preference.
 5. The memo holds each pair of applied operations and state, so the search visits a pair one time.
 6. The history passes when no operation that must apply remains. An operation with an unknown outcome can stay out.
 
@@ -135,10 +137,14 @@ key. A cancelled transaction gives one such read for each failed condition, beca
 
 - **Each key: linearizable.** All operations take part. A transaction gives its part for that key.
 - **All keys of the run: strictly serializable.** `transactWriteItems`, `transactGetItems`, and the writes of one item
-  take part. Plain reads do not, because they give no snapshot of a transaction.
+  take part. Plain reads do not, because they give no snapshot of a transaction. But a value in a plain read shows that
+  its write applied before the read ended. When only one operation wrote that value, the end of the read is also the
+  latest end of that operation.
 
-**Cost.** The search needs about 1 ms for each run of 48 operations. The cost grows with the unknown outcomes, so a run
-injects at most 4 of them. A search that goes above 200,000 states fails the run, and the message names the limit.
+**Cost.** On simulated correct histories of 48 operations with 4 unknown outcomes, the median search needs about 3 ms,
+and 95% need less than 25 ms. Many transactions and unknown outcomes make the search slow, so a run injects at most 4
+unknown outcomes. A search that goes above 1,000,000 states fails the run after some seconds, and the message names the
+limit.
 
 **Suite.** `history.test.ts` runs 6 clients with 8 operations each, on 4 keys. The table does not split. One property
 has no faults. The other loses requests and answers through the controls of `ControlledPartitionDO`, the commit calls
