@@ -416,7 +416,7 @@ fokosInspect(req: {
 | # | Operation | Guarantee |
 | --- | --- | --- |
 | 1a | `getItem`, `putItem`, `updateItem`, `deleteItem` | Linearizable, also during a split or a promotion. A retryable `partition_migrating` error means that the write did not apply. |
-| 1b | `transactWriteItems` | Strictly serializable with all the operations of this table: a transaction that got its answer before another operation started comes first in the serial order. |
+| 1b | `transactWriteItems` | Strictly serializable with `transactGetItems`, and with each write of one item, also in `batchWriteItems`. A transaction that got its answer before another operation started comes first in the serial order. |
 | 1c | `transactGetItems` | Strictly serializable when it succeeds. A `read_conflict` is allowed at any time. In a heal phase with no writer it must succeed. |
 | 1d | `batchGetItems`, `batchWriteItems` | Each item is linearizable alone. The batch is not atomic. |
 | 1e | `queryItems` | No snapshot across pages. Each item it returns had that value at some time during the query. A key that is present and not changed during the whole query is returned exactly one time, also when a split occurs between pages. |
@@ -429,10 +429,24 @@ of each participant. So the real-time commit order is a valid serial order
 (`docs/agent-plans/rejected/2026-09-05-item-timestamp-ordering-columns.md`). The timestamps only reject more
 transactions. They do not set the order.
 
-**Outcome unknown.** These answers do not say whether a write applied: `transaction_commit_pending`,
-`transaction_undecided`, `foreign_error`, and each error with `retryable: true` on a write. The checker accepts either
-result for the write. A later read or a replay of the token must agree with one of the two results. Real-time order
-applies only to a definite answer.
+**Plain reads.** `getItem`, `batchGetItems`, and `queryItems` do not look at the locks. They return only committed data,
+and they give no snapshot of a transaction. While a commit reaches its participants, a client can read the new value of
+one key, and then the old value of another key. For one key, the reads are linearizable with the transactions that write
+it. A read never returns a value of a cancelled transaction: prepare keeps its data out of `items`, and the coordinator
+stores `COMMITTING` before it sends the first commit.
+
+**The outcome of a write.** The checker uses the error code, and not `retryable`, because a refusal that applied nothing
+can also be retryable.
+
+| Answer | Outcome |
+| --- | --- |
+| Success | The write applied between its start and its answer. |
+| A cancel, a failed condition or update, a lock conflict, `partition_migrating`, `partition_over_size`, `overloaded` | The write applied nothing. |
+| `transaction_commit_pending` | The write applies, but no answer gives the time. |
+| `transaction_undecided`, `foreign_error`, the outcome `unknown` of a batch item | Unknown. The write can apply at any time after its start, or never. |
+
+For an unknown outcome, the checker accepts either result, and each later read or replay of the token must agree with one
+of the two. Real-time order applies only to a definite answer. The run fails on a code that the table does not have.
 
 #### 4.2.7 Checkers
 
