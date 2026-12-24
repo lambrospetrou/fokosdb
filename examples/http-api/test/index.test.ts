@@ -287,6 +287,21 @@ describe("http-api example worker", () => {
 		expect(body.meta.rowsReturned).toBe(3);
 	});
 
+	it("accepts a boundaryRestriction, and reports one that the client refuses as 400", async () => {
+		const table = `t-${crypto.randomUUID()}`;
+		const put = async (rangeSplitConditions: unknown) =>
+			await rpc(table, "putItem", { hashKey: "h", sortKey: "order#7", data: "x", partitionOptions: { rangeSplitConditions } });
+		const boundaryRestriction = { kind: "delimiter", delimiter: "#", depth: 2 };
+		expect((await put({ maxSizeMb: 500, boundaryRestriction })).status).toBe(200);
+
+		for (const refused of [{ boundaryRestriction }, { maxSizeMb: 500, boundaryRestriction: { ...boundaryRestriction, depth: 0 } }]) {
+			const res = await put(refused);
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({ code: "partition_context_options_invalid" });
+		}
+		expect((await put({ maxSizeMb: 500, boundaryRestriction: { ...boundaryRestriction, kind: "prefix" } })).status).toBe(400);
+	});
+
 	it("reports a validation failure as 400", async () => {
 		const res = await rpc(`t-${crypto.randomUUID()}`, "putItem", { hashKey: 42 });
 		expect(res.status).toBe(400);

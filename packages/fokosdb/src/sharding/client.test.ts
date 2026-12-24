@@ -130,6 +130,16 @@ describe("FokosShardingClient.send", () => {
 		});
 	});
 
+	it.each(["baseDelayMs", "maxDelayMs"])("refuses NaN for the %s of a retry policy, and sends nothing", async (option) => {
+		const { stub, calls } = scripted([]);
+		await expect(
+			makeClient(stub, { retry: { ...retryAll(2), [option]: Number.NaN } }).call("echo", itemSpan(key("a")), "r"),
+		).rejects.toMatchObject({
+			attributes: { option: `retry.${option}` },
+		});
+		expect(calls).toEqual([]);
+	});
+
 	it("does not retry without a policy", async () => {
 		const { stub, calls } = scripted([migrating(), { value: "ok", routing: routingOf(0) }]);
 		const client = makeClient(stub);

@@ -151,7 +151,7 @@ export type { FokosImportState, RepartitionKind, RepartitionState, TargetInitial
 // ─── Table options ────────────────────────────────────────────────────────────
 
 export type { FokosDBNamespaces, FokosTableIdentity, FokosTableOptions } from "../shared/partition-context.js";
-export type { SplitConditions } from "../protocol/fokosdb/policy.js";
+export type { RangeBoundaryRestriction, RangeSplitConditions, SplitConditions } from "../protocol/fokosdb/policy.js";
 export { DEFAULT_LIMITS } from "../shared/transaction-limits.js";
 export type { FokosDBLimitOverrides, FokosDBLimits } from "../protocol/fokosdb/policy.js";
 

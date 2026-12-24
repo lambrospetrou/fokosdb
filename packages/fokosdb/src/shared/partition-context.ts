@@ -14,18 +14,25 @@ import type { FokosDBAutoAdminDO } from "../server/do-auto-admin.js";
 import type { FokosRangeConfig, FokosTopology } from "../protocol/sharding/route-context.js";
 import { GOLDEN_RATIO_BIGINT, hash64, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
 import type { RoutingHash } from "../protocol/sharding/keys.js";
-import { validatePolicyVersion, validateRangeConfig, validateTopology } from "../sharding/route-context.js";
+import {
+	invalidPartitionContextOption as invalid,
+	validatePolicyVersion,
+	validateRangeConfig,
+	validateTopology,
+} from "../sharding/route-context.js";
 import { FokosValidationError, VALIDATION_CODES } from "./errors.js";
-import { SHARDING_VALIDATION_CODES } from "../sharding/errors.js";
 import invariant from "./invariant.js";
 import { isDurableObjectNamespace, NAMESPACE_FINGERPRINT_LENGTH, namespaceFingerprint, type FokosNamespaceRole } from "./namespaces.js";
 import { resolveLimits } from "./transaction-limits.js";
+import { utf8WithinLimit } from "./expression/utf8.js";
 import type {
 	FokosDBLimitOverrides,
 	FokosDBLimits,
 	FokosDBPolicy,
 	FokosDBRouteContext,
 	FokosDBTableConfig,
+	RangeBoundaryRestriction,
+	RangeSplitConditions,
 	SplitConditions,
 } from "../protocol/fokosdb/policy.js";
 
@@ -110,10 +117,21 @@ export function materializationShardGroup(topology: FokosTopology, fp: string): 
 
 /**
  * The configuration of the materialization group of a table. It has the topology, the range
- * configuration, and the policy of the partition group, with its own shard group name.
+ * configuration, and the policy of the partition group, with its own shard group name and no boundary
+ * restriction.
  */
 export function materializationTableConfig(table: FokosDBTableConfig, fp: string): FokosDBTableConfig {
-	return { ...table, topology: { ...table.topology, shardGroup: materializationShardGroup(table.topology, fp) } };
+	return {
+		...table,
+		topology: { ...table.topology, shardGroup: materializationShardGroup(table.topology, fp) },
+		policy: withoutBoundaryRestriction(table.policy),
+	};
+}
+
+/** `boundaryRestriction` is for the sort keys of the base table only, so its other shard groups do not get it. */
+function withoutBoundaryRestriction(policy: FokosDBPolicy): FokosDBPolicy {
+	const { boundaryRestriction: _restriction, ...rangeSplitConditions } = policy.rangeSplitConditions;
+	return { ...policy, rangeSplitConditions };
 }
 
 /**
@@ -187,11 +205,11 @@ export function gsiLimits(base: FokosDBLimits): FokosDBLimits {
 
 /**
  * The configuration of the GSI table `indexName`. It has the topology, the range configuration, and
- * the policy of the base table, with its own shard group, the GSI key limits, no change capture, and
- * no materialization group.
+ * the policy of the base table, with its own shard group, the GSI key limits, no change capture, no
+ * materialization group, and no boundary restriction.
  */
 export function gsiTableConfig(table: FokosDBTableConfig, indexName: string): FokosDBTableConfig {
-	const { captureChanges: _capture, nsMatFp: _nsMatFp, ...policy } = table.policy;
+	const { captureChanges: _capture, nsMatFp: _nsMatFp, ...policy } = withoutBoundaryRestriction(table.policy);
 	return {
 		...table,
 		topology: { ...table.topology, shardGroup: gsiShardGroup(table.topology, indexName) },
@@ -386,8 +404,8 @@ export type FokosTableOptions = {
 	hashSplitConditions?: SplitConditions;
 	/** The number of children of the next range split, from 2 to 255. It applies to later splits only. Default: 4. */
 	rangeSplitN?: number;
-	/** Default: `{ maxSizeMb: 500 }`. */
-	rangeSplitConditions?: SplitConditions;
+	/** Default: `{ maxSizeMb: 500 }`. `boundaryRestriction` needs `maxSizeMb`. */
+	rangeSplitConditions?: RangeSplitConditions;
 	/**
 	 * The ancestors that a new range child keeps, part of responses too for ancestors to learn about splits.
 	 * Default: `{ fromRoot: 0, fromLeaf: 3 }`.
@@ -432,10 +450,8 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	// object stays unchanged.
 	const hashSplitConditions = opts.hashSplitConditions ?? { maxSizeMb: 500 };
 	const rangeSplitN = opts.rangeSplitN ?? 4;
-	const rangeSplitConditions = opts.rangeSplitConditions ?? { maxSizeMb: 500 };
+	let rangeSplitConditions: RangeSplitConditions = opts.rangeSplitConditions ?? { maxSizeMb: 500 };
 	const rangeAncestors = opts.rangeAncestorsConfig ?? { fromRoot: 0, fromLeaf: 3 };
-	const invalid = (option: string, value: unknown, message: string) =>
-		new FokosValidationError(SHARDING_VALIDATION_CODES.partition_context_options_invalid, { message, attributes: { option, value } });
 
 	// No default: `hashSplitN` is part of the topology and must never change, so the caller states it.
 	if (!table.hashSplitN) {
@@ -477,8 +493,20 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	const rangeConfig: FokosRangeConfig = { rangeSplitN, rangeAncestors };
 	validateRangeConfig(rangeConfig);
 
-	validateSplitConditions("hashSplitConditions", hashSplitConditions, invalid);
-	validateSplitConditions("rangeSplitConditions", rangeSplitConditions, invalid);
+	validateSplitConditions("hashSplitConditions", hashSplitConditions);
+	validateSplitConditions("rangeSplitConditions", rangeSplitConditions);
+	if (rangeSplitConditions.boundaryRestriction !== undefined) {
+		// With no `maxSizeMb`, the range partitions have no size limit, which is easy to miss. The value 0 selects no limit.
+		if (rangeSplitConditions.maxSizeMb === undefined) {
+			throw invalid(
+				"rangeSplitConditions.maxSizeMb",
+				undefined,
+				"rangeSplitConditions.maxSizeMb must be provided with boundaryRestriction",
+			);
+		}
+		const boundaryRestriction = checkedBoundaryRestriction(rangeSplitConditions.boundaryRestriction);
+		rangeSplitConditions = { ...rangeSplitConditions, boundaryRestriction };
+	}
 
 	// Only the known overrides travel. An override equal to the default stays, so a pinned value does
 	// not change when a later version changes the default.
@@ -516,12 +544,37 @@ export function createTableConfig(opts: FokosTableOptions): FokosDBTableConfig {
 	return { topology, rangeConfig, policy, policyVersion };
 }
 
-function validateSplitConditions(
-	name: string,
-	conditions: SplitConditions,
-	invalid: (option: string, value: unknown, message: string) => FokosValidationError,
-): void {
-	if (conditions.maxSizeMb && conditions.maxSizeMb <= 0) {
-		throw invalid(`${name}.maxSizeMb`, conditions.maxSizeMb, `${name}.maxSizeMb must be greater than 0`);
+/** The policy travels in each request, so the delimiter must stay small. */
+const BOUNDARY_DELIMITER_MAX_BYTES = 16;
+const BOUNDARY_DEPTH_MAX = 255;
+
+function checkedBoundaryRestriction(restriction: RangeBoundaryRestriction | null): RangeBoundaryRestriction {
+	const name = "rangeSplitConditions.boundaryRestriction";
+	if (restriction?.kind !== "delimiter") {
+		throw invalid(`${name}.kind`, restriction?.kind, `${name}.kind must be "delimiter"`);
+	}
+	const { kind, delimiter, depth } = restriction;
+	const validDelimiter =
+		typeof delimiter === "string"
+			? delimiter.isWellFormed() && utf8WithinLimit(delimiter, BOUNDARY_DELIMITER_MAX_BYTES)
+			: delimiter instanceof Uint8Array && delimiter.length <= BOUNDARY_DELIMITER_MAX_BYTES;
+	if (!validDelimiter || delimiter.length === 0) {
+		throw invalid(
+			`${name}.delimiter`,
+			delimiter,
+			`${name}.delimiter must be a well-formed string or a Uint8Array of 1 to ${BOUNDARY_DELIMITER_MAX_BYTES} bytes`,
+		);
+	}
+	if (!Number.isInteger(depth) || depth < 1 || depth > BOUNDARY_DEPTH_MAX) {
+		throw invalid(`${name}.depth`, depth, `${name}.depth must be an integer from 1 to ${BOUNDARY_DEPTH_MAX}`);
+	}
+	// A byte array can be a view of a large buffer, and a request then carries the full buffer, so the policy gets a copy.
+	return { kind, delimiter: typeof delimiter === "string" ? delimiter : new Uint8Array(delimiter), depth };
+}
+
+function validateSplitConditions(name: string, { maxSizeMb }: SplitConditions): void {
+	// With NaN, a partition would split at each check, because no size is at or below NaN.
+	if (maxSizeMb !== undefined && (!Number.isFinite(maxSizeMb) || maxSizeMb < 0)) {
+		throw invalid(`${name}.maxSizeMb`, maxSizeMb, `${name}.maxSizeMb must be a finite number of at least 0`);
 	}
 }

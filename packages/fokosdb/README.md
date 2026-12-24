@@ -123,7 +123,9 @@ looks in `env` and `ctx.exports`. When it returns the namespace of another class
 All other options are outside `table` and can change: `rangeSplitN`, `hashSplitConditions`,
 `rangeSplitConditions`, `rangeAncestorsConfig`, `locationHint`, `limits`, `singlePartitionFastPath`,
 `retry` and `partitionMigratingRetryDeadlineMs`. A change to `rangeSplitN` applies only to the range
-splits that start after it. Never decrease a key size limit in `limits` after items with larger keys exist.
+splits that start after it. `rangeSplitConditions` can also
+[keep related sort keys together](#keep-related-sort-keys-together). Never decrease a key size limit in
+`limits` after items with larger keys exist.
 
 ### Change the table options during a deploy
 
@@ -152,6 +154,46 @@ const db = new FokosDB({
 > To go back to earlier options, deploy them with a higher `policyVersion`. If you roll back to a
 > Worker version with a lower `policyVersion`, the partitions that received the higher version keep
 > its options.
+
+### Keep related sort keys together
+
+When a hash key gets too large, FokosDB splits its items by sort key. By default, a split looks only at the size of the
+items, so it can put an order and its lines on two partitions. A transaction on that order then needs two-phase commit,
+and a custom operation cannot read the complete order.
+
+The option `boundaryRestriction` tells FokosDB which sort keys belong together:
+
+```ts
+const db = new FokosDB({
+	table: { name: "my-table", rootTreesN: 10, hashSplitN: 4 },
+	namespaces: { partitions: env.FOKOSDB_PARTITION_DO, transactionCoordinators: env.FOKOSDB_TRANSACTION_COORDINATOR_DO },
+	rangeSplitConditions: {
+		maxSizeMb: 500,
+		boundaryRestriction: { kind: "delimiter", delimiter: "#", depth: 2 },
+	},
+	policyVersion: 1,
+});
+```
+
+The items of one hash key that have the same part before delimiter number `depth` are a family. With depth 2,
+`order#7`, `order#7#line#1`, and `order#7#line#2` are the family `order#7`. A sort key with fewer delimiters is its own
+family prefix, so the parent `order#7` is in the family of its lines.
+
+| Field       | Value                                         |
+| ----------- | --------------------------------------------- |
+| `kind`      | `"delimiter"`.                                |
+| `delimiter` | A string or a `Uint8Array`, of 1 to 16 bytes. |
+| `depth`     | An integer from 1 to 255.                     |
+
+- **`maxSizeMb` is required with it.** The value `0` selects no size limit, and the partition then does not split by size.
+- **It is best effort.** A split keeps each family that is at most half of the size of one new partition. With
+  `maxSizeMb: 500` and `rangeSplitN: 4`, that is about 62 MB. A split can cut a larger family, and the partition then
+  logs the warning `a range split cuts a key family`. Do not use the option for correctness.
+- **Use a delimiter that sorts before the other bytes of your keys.** With `#`, the key `order#7!x` sorts between
+  `order#7` and `order#7#line#1`, because `!` is a lower byte. A split can then separate the order from its lines.
+- **It applies to later splits only.** FokosDB does not merge partitions, so a family that is already on two partitions
+  stays there. Set the option before the table has large hash keys. For an existing table, also increase `policyVersion`.
+- **It does not apply to GSIs.**
 
 ### Deploy a new release: the protocol level
 

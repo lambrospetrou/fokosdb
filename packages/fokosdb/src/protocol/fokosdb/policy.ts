@@ -16,9 +16,31 @@ export type FokosDBLimits = Readonly<{
 export type FokosDBLimitOverrides = Partial<FokosDBLimits>;
 
 export type SplitConditions = {
-	/** The size in megabytes that makes the partition split. */
+	/** The size in megabytes that makes the partition split. `0` or absent is no limit. */
 	maxSizeMb?: number;
 };
+
+/** The families of sort keys that a range split tries to keep on one partition. Each kind has its own fields. */
+export type RangeBoundaryRestriction = {
+	kind: "delimiter";
+	/** The bytes that separate the parts of a sort key. A string is its UTF-8 bytes. */
+	delimiter: string | Uint8Array;
+	/** The family of a sort key is the part before delimiter number `depth`, counted from 1. */
+	depth: number;
+};
+
+export type RangeSplitConditions =
+	| (SplitConditions & { boundaryRestriction?: undefined })
+	| {
+			/** The size in megabytes that makes the partition split. `0` is no limit. */
+			maxSizeMb: number;
+			/**
+			 * Keeps related sort keys together, for example an order and its lines. A range split puts a boundary
+			 * between two families when it can keep the children balanced, and cuts a family when it cannot. So
+			 * do not use it for correctness. It does not apply to a GSI.
+			 */
+			boundaryRestriction: RangeBoundaryRestriction;
+	  };
 
 /** One table configuration: what `FokosRouter` is built from. */
 export type FokosDBTableConfig = {
@@ -47,7 +69,7 @@ export type FokosDBPolicy = {
 	 */
 	locationHint?: DurableObjectLocationHint;
 	hashSplitConditions: SplitConditions;
-	rangeSplitConditions: SplitConditions;
+	rangeSplitConditions: RangeSplitConditions;
 	/**
 	 * The key size limits that the table overrides. Absent when the table uses the defaults, so a table
 	 * with no overrides sends no extra bytes. Only the client reads it, through `resolveLimits`.
