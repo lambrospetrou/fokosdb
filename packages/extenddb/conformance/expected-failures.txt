@@ -1,0 +1,27 @@
+# Tests of the ExtendDB v1.3.0 suite that fail for a reason that their message does not show.
+
+# They also fail on the SQLite backend of ExtendDB v1.3.0.
+test_batch::test_batch_type_fault_over_the_table_count[get_read_1]
+test_batch::test_batch_type_fault_over_the_table_count[get_read_TRUE]
+test_batch::test_batch_type_fault_over_the_table_count[get_read_false]
+test_batch::test_batch_type_fault_over_the_table_count[get_read_phrase]
+test_batch::test_batch_type_fault_over_the_table_count[write_array_request]
+test_batch::test_batch_type_fault_over_the_table_count[write_bool]
+test_batch::test_batch_type_fault_over_the_table_count[write_bs_second]
+test_batch::test_batch_type_fault_over_the_table_count[write_empty_number]
+test_batch::test_batch_type_fault_over_the_table_count[write_empty_value]
+test_batch::test_batch_type_fault_over_the_table_count[write_ns_second]
+test_batch::test_batch_type_fault_over_the_table_count[write_s_null]
+test_batch::test_batch_type_fault_over_the_table_count[write_second_array_request]
+test_batch::test_batch_type_fault_over_the_table_count[write_ss_second]
+test_batch::test_batch_type_fault_over_the_table_count[write_table_phrase]
+
+# They need streams. The request that the backend refuses is in an earlier step.
+test_update_table_status::test_describe_table_right_after_reports_the_same_status[stream_keys_only]
+test_update_table_status::test_describe_table_right_after_reports_the_same_status[stream_new_and_old]
+test_update_table_status::test_describe_table_right_after_reports_the_same_status[stream_new_image]
+test_update_table_status::test_describe_table_right_after_reports_the_same_status[stream_old_image]
+
+# They need transactions.
+test_transactions.TestTransactWriteItems::test_transact_write_cancellation_reasons
+test_transactions.TestTransactWriteItems::test_transact_write_condition_fail_rolls_back

@@ -1,0 +1,18 @@
+[package]
+name = "fokosdb-extenddb-evaluator"
+description = "The condition and update evaluator of ExtendDB, for the partitions of the bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+extenddb-core.workspace = true
+fokosdb-extenddb-wire = { path = "../wire" }
+
+[dev-dependencies]
+serde_json.workspace = true

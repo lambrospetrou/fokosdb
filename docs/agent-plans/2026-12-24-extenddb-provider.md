@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-12-24
 **Author:** Lambros
-**Status:** No milestone is built. An experiment tested the main design choices (section 1.4).
+**Status:** Milestone 1 is built, in `packages/extenddb`. Section 1.4 has the results of the experiment before it.
 
 ## Table of contents
 
@@ -131,9 +131,11 @@ The times are from a local run. TODO: measure the latency of a deployed bridge.
 
 1. **Items.** The provider crate, the bridge, the evaluator, and the operations on tables and items, with the envelope
    of section 4.2.3 and the table cleanup of section 4.2.8. Done when each failure of the `tests/python` suite is a
-   feature of a later milestone, is out of scope, or also occurs on the stock SQLite backend.
+   feature of a later milestone, is out of scope, or also occurs on the stock SQLite backend. Result, with ExtendDB
+   v1.3.0: 821 tests pass, 489 need a refused feature, and 14 also fail on the stock SQLite backend. The suite uses GSIs
+   in many shared tables, so milestone 3 also enables tests of the features of this milestone.
 2. **Transactions and TTL.** Sections 4.2.5 and 4.2.6.
-3. **GSIs.** Section 4.2.7. It needs the answers to sections 4.3.2 and 4.3.3.
+3. **GSIs.** Section 4.2.7. It waits for the work of sections 4.3.2 and 4.3.3 in FokosDB.
 4. **Deployment.** The latency and cost of a deployed bridge, and a guide.
 
 LSIs, transactions across tables, and streams each need their own specification.
@@ -181,8 +183,9 @@ behave as they do on every other backend. No other write can come between the re
   engine gives the client a `ValidationException` with the message.
 - The backup, restore, and snapshot methods that a client can reach also answer `Unsupported`. The SQLite engine has no
   items, so a call that reached it would make an empty backup and report success.
-- The configuration section is `[storage.fokosdb]`: the path of the catalog file, the URL of the bridge, and the name of
-  the environment variable that holds the secret.
+- `create_table` also refuses a GSI until milestone 3, and `update_ttl` refuses to enable TTL until milestone 2.
+- The configuration section is `[storage.fokosdb]`: the path of the catalog file, the URL of the bridge, the name of
+  the environment variable that holds the secret, and the delay of the table cleanup.
 
 #### 4.2.2 Tables and keys
 
@@ -201,6 +204,8 @@ The encoding of `N` is the one of the SQLite backend of ExtendDB. It gives `5` a
 
 A FokosDB string key and a FokosDB binary key are never equal. Thus the bridge uses string hash keys for its own
 records, and no item of a user can have the same key. A Scan drops the records, and reads on until the page is full.
+
+Each table has `rootTreesN: 10` and `hashSplitN: 4`. These values must never change, because they decide where an item is.
 
 The key limits of the table are 2,049 bytes for the hash key and 1,025 bytes for the sort key. These are the limits of
 DynamoDB plus the tag. FokosDB logs a warning for a limit above 2,048 bytes, and the warning is harmless here.
@@ -231,32 +236,37 @@ DynamoDB JSON can be many times larger than the DynamoDB size of an item. The ex
 | 390,000 random text characters    | 398,302       | 440,896            |
 | 390,000 control characters        | 2,340,008     | 228,072            |
 
-Each compressed value is below 1 MiB. A property test must search for an item that is not.
+Each compressed value is below 1 MiB, which is a constant in FokosDB (`MAX_ITEM_BYTES`). A test fills an item of 400 KB
+with nine shapes of values, and checks that each envelope fits. A higher limit in FokosDB cannot replace the
+compression: 190,000 `NULL` values are 2.66 MB, and the provider needs no change in FokosDB as it is.
 
 #### 4.2.4 Operations of the bridge
 
-Each request is one HTTPS `POST` with a JSON body, a protocol version, and the secret. The bridge compares the secret in
-constant time.
+Each request is one HTTPS `POST` to `/v1/<request>`, with a JSON body and the secret in the `Authorization` header. The
+bridge compares the secret in constant time, and it refuses each other protocol version.
 
 | Request    | FokosDB call                                | Notes                                              |
 | ---------- | ------------------------------------------- | -------------------------------------------------- |
-| `write`    | `callPartition` with the operation `ddbWrite` | Put, update, and delete, with an optional condition |
+| `write`    | `callPartition` with the operation `writeItem` | Put, update, and delete, with an optional condition |
 | `get`      | `getItem`                                   |                                                    |
 | `query`    | `queryItems`                                | The start key becomes a bound of the sort key range |
 | `scan`     | `scanItems`                                 | `exclusiveStartKey`, `segment`, `totalSegments`    |
 | `transact` | `transactGetItems` and `transactWriteItems` | Section 4.2.5                                      |
+| `in-segment` | `scanItems` with the limit 1              | Tells if a start key is in a scan segment          |
+| `cleanup-add`, `cleanup-list` | `putItem`, `queryItems`  | Section 4.2.8                                      |
 | `destroy`  | `destroy`                                   | Section 4.2.8                                      |
 
-`ddbWrite` returns the result, the old item, and the new item. The results are: written, deleted, nothing to write,
-condition failed, and validation error. A failed condition is a normal result, not an exception.
+`writeItem` returns one of three results: done, condition failed, and validation error. It returns the old item and the
+new item when the request asks for them, and the old item after a failed condition. A failed condition is a normal
+result, not an exception. A put or a delete with no condition does not run the evaluator.
 
 The syntax trees of ExtendDB cannot be serialized. A small crate, which the provider and the evaluator share, has a copy
 of the trees that can. A new kind of node in ExtendDB is then a compile error in that crate, not a wrong result.
 
 `query` and `scan` read one item more than the limit, so `LastEvaluatedKey` is absent on the last page.
 
-ExtendDB asks if a start key is in a scan segment (`scan_key_in_segment`). The bridge answers from the FokosDB error
-`scan_start_key_outside_segment`.
+ExtendDB asks if a start key is in a scan segment (`scan_key_in_segment`). The bridge answers `in-segment` from the
+FokosDB error `scan_start_key_outside_segment`.
 
 The provider maps the errors:
 
@@ -331,7 +341,7 @@ FokosDB cannot add a GSI to a table that exists, and DynamoDB can. Thus the mate
 - The evaluator checks the types of the index keys with the functions of `extenddb-core`, before it writes.
 
 A table with no index has `captureChanges` off, so it does not pay for the export. The first index turns it on, with a
-higher `policyVersion` (section 4.3.3).
+higher `policyVersion`.
 
 The provider keeps the slots of each table in the bridge, as one control record in a FokosDB table of its own. The state
 of a slot is `free`, `filling`, `active`, or `clearing`:
@@ -351,9 +361,9 @@ lock around its slots and its TTL attribute. A write holds the read side until t
 takes the write side, stores the new state, and then starts the backfill. Thus each write that the backfill can miss
 already uses the new state.
 
-A write whose answer is lost can still run later. Thus each write carries a deadline, 30 seconds after the provider sends
-it, and `ddbWrite` and the transactions refuse a write after its deadline. A change of a slot also waits for the deadline
-of each write that got no answer.
+A write whose answer is lost can still run later. Thus each write carries a deadline, 30 seconds after the provider
+sends it, and `writeItem` and the transactions refuse a write after its deadline. A change of a slot also waits for the
+deadline of each write that got no answer.
 
 `DescribeTable` reports `CREATING` for an index in `filling`, and `DELETING` for an index in `clearing`.
 
@@ -361,14 +371,16 @@ of each write that got no answer.
 
 `delete_table` must delete the items in FokosDB, also when the server stops in the middle.
 
-1. Write a cleanup record with the `table_id` to the control table.
+1. Write a cleanup record to the control table, with the identity of the catalog, the `table_id`, the account, and the
+   name of the table.
 2. Delete the table from the catalog.
 3. After 2 minutes, call `destroy`, and then delete the record. A request with cached table data can write until then:
-   ExtendDB caches the table data for 60 seconds by default. The delay must be longer than the configured cache time
-   plus the write deadline of section 4.2.7.
+   ExtendDB caches the table data for 60 seconds by default. The delay is the option `delete_delay_seconds`. It must be
+   longer than the configured cache time and the 30 seconds for which the provider waits for an answer.
 
 A background task reads the records at the start and each minute. It destroys a table only when the catalog does not
-have its `table_id`. Thus a failure between step 1 and step 2 deletes no data.
+have its `table_id`. Thus a failure between step 1 and step 2 deletes no data. It reads only the records of its own
+catalog, so servers with different catalogs can use one bridge.
 
 #### 4.2.9 Performance
 
@@ -380,20 +392,19 @@ have its `table_id`. Thus a failure between step 1 and step 2 deletes no data.
 
 #### 4.2.10 Testing
 
-- The `tests/python` suite of ExtendDB runs against the provider and against the stock SQLite backend. A file lists each
-  test that can fail and its reason, and a new failure stops the build.
+- The `tests/python` suite of ExtendDB runs against the provider, with the version that the crates pin. A test can fail
+  only when its message has a refusal of the provider, or when `conformance/expected-failures.txt` names it.
 - A property test compares the byte order of the key encoding with the order of the values.
 - A property test writes and reads items of at most 400 KB, with each type and with control characters.
 - A concurrency test runs `ADD` updates and transactions on the same items, and checks the sum.
 - A test stops the provider during a backfill and during a table delete, starts it again, and checks the result.
 
-### 4.3 Open questions
+### 4.3 Decisions and dependencies
 
 #### 4.3.1 Where the code lives
 
-- **A repository of its own.** The Rust workspace and its toolchain stay out of this repository. The bridge uses the
-  published `fokosdb` package. This is the recommendation.
-- **This repository, as an example.** One change can touch FokosDB and the bridge, but the CI must also build Rust.
+Decided: in this repository for now, as the package `packages/extenddb`. It moves to a repository of its own later. The
+root commands `pnpm build` and `pnpm test` do not include it, so work on FokosDB needs no Rust toolchain.
 
 #### 4.3.2 The start key of a GSI Query
 
@@ -401,19 +412,13 @@ A DynamoDB client can continue a GSI Query from any `ExclusiveStartKey`. `scanIt
 `exclusiveStartKey`, but `queryItems` has only an opaque cursor. Many items can have the same GSI keys, so a bound of
 the sort key is not sufficient.
 
-- **Add `exclusiveStartKey` to `queryItems` of a GSI in FokosDB.** The cursor already holds the same position. This is
-  the recommendation.
-- **Put the base keys in the GSI sort key.** FokosDB needs no change, but each GSI key gets longer, and the key limits
-  of the table must grow.
+Decided: FokosDB adds `exclusiveStartKey` to `queryItems` of a GSI. That is separate work, and milestone 3 needs it.
 
-#### 4.3.3 When a table turns on `captureChanges`
+#### 4.3.3 GSIs on a table that exists
 
-- **When it gets its first index.** The experiment shows that this works, because the backfill writes each item that
-  needs an entry, and because each request after the change has the new `policyVersion`. The GSI specification of
-  FokosDB permits capture only on a new table (its section 4.3.4), so FokosDB must first support and test this case.
-  This is the recommendation.
-- **When it is created.** FokosDB supports this today. Each write of each table then also goes to the materialization,
-  also when the table has no index.
+FokosDB will support a change of the GSIs of a table that has items. That is separate work, and milestone 3 waits for
+it. Then review section 4.2.7 again: the generic slots, the backfill, and the late start of `captureChanges` are
+probably not necessary.
 
 ## 5. Alternative options
 
@@ -435,7 +440,7 @@ DynamoDB.
 **What is lost when the machine of the server is lost?** The catalog file: the table definitions and the users. The
 items stay in FokosDB, but the names of their tables are in the catalog. The operator must back up the file.
 
-**Does the first milestone need a change in FokosDB?** No. Only the GSIs need one (sections 4.3.2 and 4.3.3).
+**Does the first milestone need a change in FokosDB?** No. Only the GSIs need changes (sections 4.3.2 and 4.3.3).
 
 ## 7. References
 

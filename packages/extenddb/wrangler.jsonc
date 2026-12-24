@@ -1,0 +1,20 @@
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	"name": "fokosdb-extenddb-bridge",
+	"main": "bridge/src/index.ts",
+	"compatibility_date": "2026-05-23",
+	"rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"] }],
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgePartitionDO", "BridgeTransactionCoordinatorDO", "BridgeAdminDO"] }],
+	"durable_objects": {
+		"bindings": [
+			{ "name": "PARTITION_DO", "class_name": "BridgePartitionDO" },
+			{ "name": "TRANSACTION_COORDINATOR_DO", "class_name": "BridgeTransactionCoordinatorDO" },
+			{ "name": "ADMIN_DO", "class_name": "BridgeAdminDO" },
+		],
+	},
+	"exports": {
+		"FokosDBTopologyCache": { "type": "worker", "cache": { "enabled": true } },
+	},
+	"secrets": { "required": ["BRIDGE_SECRET"] },
+	"observability": { "enabled": true },
+}

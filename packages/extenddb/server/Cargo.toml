@@ -1,0 +1,35 @@
+[package]
+name = "extenddb-fokosdb"
+description = "The ExtendDB server with FokosDB as its item storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Plain HTTP on loopback and an open authorization, for development and tests.
+dev-mode = ["extenddb-app/dev-mode"]
+# The catalog is in memory by default, so a start needs no configuration file.
+memory = ["extenddb-storage-sqlite/memory"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bigdecimal = "0.4"
+extenddb-app = { workspace = true, features = ["search-inequality-filters"] }
+extenddb-core.workspace = true
+extenddb-storage.workspace = true
+extenddb-storage-sqlite.workspace = true
+fokosdb-extenddb-wire = { path = "../wire" }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt"] }
+toml = "0.8"
+tracing = "0.1"
+
+[dev-dependencies]
+proptest = "1"

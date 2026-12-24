@@ -1,0 +1,26 @@
+{
+	"name": "fokosdb-extenddb",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build:evaluator": "bash scripts/build-evaluator.sh",
+		"check": "tsc --noEmit",
+		"dev": "pnpm build:evaluator && wrangler dev",
+		"deploy": "pnpm build:evaluator && wrangler deploy",
+		"test": "pnpm test:rust && pnpm test:bridge",
+		"test:bridge": "pnpm build:evaluator && vitest run",
+		"test:rust": "cargo test",
+		"cf-typegen": "wrangler types"
+	},
+	"dependencies": {
+		"fokosdb": "workspace:*"
+	},
+	"devDependencies": {
+		"@cloudflare/vitest-plugin": "^1.9.2",
+		"@types/node": "^25.6.0",
+		"typescript": "^5.9.3",
+		"vitest": "^4.1.7",
+		"wrangler": "^4.168.0"
+	}
+}

@@ -1,0 +1,32 @@
+[workspace]
+members = ["wire", "evaluator", "server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94.0"
+license = "Apache-2.0"
+publish = false
+
+# ExtendDB changes its storage traits in minor releases, so each crate is pinned to one version.
+[workspace.dependencies]
+extenddb-app = { version = "=1.3.0", default-features = false }
+extenddb-core = "=1.3.0"
+extenddb-storage = "=1.3.0"
+extenddb-storage-sqlite = "=1.3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "unbounded_depth"] }
+
+# The evaluator runs in a Worker, so its size counts.
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The tests compress many large items.
+[profile.dev.package.miniz_oxide]
+opt-level = 3

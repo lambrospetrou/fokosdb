@@ -35,6 +35,8 @@ This is a pnpm workspace. Run the scripts of the root `package.json` from the re
 
 **The client must never import a Durable Object class or a server runtime module as a value.** Keep each such import `import type`. `pnpm build` enforces this rule and a size budget on the client bundle.
 
+`packages/extenddb` is a DynamoDB-compatible server on FokosDB: a Rust workspace and a bridge Worker. It needs a Rust toolchain, so the root `build` and `test` scripts do not include it. Read its README.md before you change it.
+
 ## Architecture
 
 - **`FokosDBPartitionDO`** — one DO for each partition. It holds items in SQLite, serves single-item operations, is a participant in 2PC, and splits when it grows past its size cap.

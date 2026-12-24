@@ -84,6 +84,28 @@ importers:
         specifier: ^5.9.3
         version: 5.9.3
 
+  packages/extenddb:
+    dependencies:
+      fokosdb:
+        specifier: workspace:*
+        version: link:../fokosdb
+    devDependencies:
+      '@cloudflare/vitest-plugin':
+        specifier: ^1.9.2
+        version: 1.9.2(@types/node@25.9.5)(vitest@4.1.11(@types/node@25.9.5)(vite@8.2.2(@types/node@25.9.5)(esbuild@0.28.2)(jiti@2.7.0)))
+      '@types/node':
+        specifier: ^25.6.0
+        version: 25.9.5
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.7
+        version: 4.1.11(@types/node@25.9.5)(vite@8.2.2(@types/node@25.9.5)(esbuild@0.28.2)(jiti@2.7.0))
+      wrangler:
+        specifier: ^4.168.0
+        version: 4.168.0(@types/node@25.9.5)(vitest@4.1.11(@types/node@25.9.5)(vite@8.2.2(@types/node@25.9.5)(esbuild@0.28.2)(jiti@2.7.0)))
+
   packages/fokosdb:
     dependencies:
       durable-utils:
@@ -1280,6 +1302,7 @@ packages:
   dts-resolver@2.1.3:
     resolution: {integrity: sha512-bihc7jPC90VrosXNzK0LTE2cuLP6jr0Ro8jk+kMugHReJVLIpHz/xadeq3MhuwyO4TD4OA3L1Q8pBBFRc08Tsw==}
     engines: {node: '>=20.19.0'}
+    deprecated: 'Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration'
     peerDependencies:
       oxc-resolver: '>=11.0.0'
     peerDependenciesMeta:
