@@ -1,6 +1,6 @@
 # Property-based suites
 
-The suites in this directory use [fast-check](https://fast-check.dev/). Each suite says at its top what it covers. `harness.ts` holds the model, the commands and the shared tables, and `query-harness.ts` holds the model of `queryItems`. `history-checker.ts` checks the record of concurrent operations. It is a pure module, and its tests use no database.
+The suites in this directory use [fast-check](https://fast-check.dev/). Each suite says at its top what it covers. `harness.ts` holds the model, the commands and the shared tables, and `query-harness.ts` holds the model of `queryItems`. `history-checker.ts` checks the record of concurrent operations. It is a pure module, and its tests use no database. `history-harness.ts` makes that record from the calls of concurrent clients.
 
 Run every command on this page from `packages/fokosdb`.
 
@@ -48,7 +48,15 @@ A `seed`, a `path` or a `replayPath` that a suite gives in its code wins over th
 
 The seed sets the input of a run. It does not set the timing of the Durable Objects, and it does not set the state that earlier runs left in the table. Thus a replay can pass for a failure that is real.
 
-- **A race.** Many failures need two events at the same time, for example a partition that splits while a transaction prepares on it. The replay sends the same commands, but the split can start at a different time.
+- **A race.** Many failures need two events at the same time, for example a partition that splits while a transaction prepares on it. The replay sends the same commands, but the split can start at a different time. A failure of `history.test.ts` thus also prints its history as JSON. See below.
 - **A shared table.** The split suites share one seeded table across all the runs of a property, and every run writes to it. The first command runs the counterexample alone and skips the earlier runs, so the table is in a different state. The second command runs every input of the seed again, in the same order, up to the failure. It is slower, but it gets nearer to the state of the failed run.
+
+The history check gives the same result for a history each time. To run it again, put the JSON in a file `history.json`, and run this command:
+
+```sh
+node -e "import('./test/property-based/history-checker.ts').then((m) => console.log(m.checkHistory(JSON.parse(require('fs').readFileSync('history.json', 'utf8')))))"
+```
+
+`history.test.ts` does not shrink, so its `path` selects the first input of the replay, and the inputs after it also run.
 
 When the first command passes, use the second command. If it also passes, run it more than one time, or run the full suite with a higher `FOKOS_PROPERTY_RUNS`. A failure that a replay never shows again is usually a race: read the report and its cause, and find the two events that must overlap.

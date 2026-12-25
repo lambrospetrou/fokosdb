@@ -3,7 +3,7 @@
 **State:** Under-review
 **Date:** 2026-12-24
 **Author:** Lambros Petrou
-**Status:** M1 is built. M2 to M6 are not built. A prototype outside the repository gave the measurements of Appendix A.
+**Status:** M1 and M2 are built. M3 to M6 are not built. A prototype outside the repository gave the measurements of Appendix A.
 
 ## Table of contents
 
@@ -82,7 +82,7 @@ Each milestone merges alone.
 | # | Delivers | Depends on |
 | --- | --- | --- |
 | M1 (DONE) | The search of the history checker, as a pure module, with unit tests over written histories. | — |
-| M2 | `history.test.ts` with no faults, and the seeded defects `joined-read` and `dirty-read`. | M1 |
+| M2 (DONE) | `history.test.ts` with no faults, and the seeded defects `joined-read` and `dirty-read`. | M1 |
 | M3 | Faults in `history.test.ts`: lost requests and lost answers. | M2 |
 | M4 | The end-state check in the suites that write transactions, and the seeded defect `lost-cancel`. | — |
 | M5 | `differential.test.ts`, and the seeded defect `ttl-loss`. | — |
@@ -239,7 +239,7 @@ of a split, the range trees, and the GSI partitions have the same defect, with n
 
 | Defect | What the partition does | Found by |
 | --- | --- | --- |
-| `joined-read` | `apiGetItem` holds its answer until a second caller reads the same key, for at most 5 s. It gives both callers that answer. | History, each key |
+| `joined-read` | `apiGetItem` holds its answer until a second caller reads the same key. It gives both callers that answer. | History, each key |
 | `dirty-read` | `txReadForTransaction` clears `hasPendingWrite`. | History, all keys |
 | `ttl-loss` | `fokosRpc` clears the TTL of each item in a `migrationPull` page. | Differential |
 | `lost-cancel` | `txCancel` does its work, and then always answers an error. The transaction stays `CANCELLING`. | End state of the protocol |
@@ -258,7 +258,8 @@ for the full deadline.
 arrays, so `FOKOS_PROPERTY_SEED` and `FOKOS_PROPERTY_PATH` are sufficient, and `replay-setup.ts` does not change.
 
 A seed does not set the timing. Thus a failure of the history check also prints the history as JSON. The pure checker
-gives the same result for that JSON each time.
+gives the same result for that JSON each time. The property does not shrink, because a smaller input has a different
+timing.
 
 #### 4.2.7 The budget
 

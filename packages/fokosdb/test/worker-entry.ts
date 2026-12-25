@@ -68,6 +68,8 @@ export class ShortRefreshGsiMaterializationDO extends GsiMaterializationDO {
 // Partition tests that must hold, count, answer, or fail one call use this class. The module lists its test controls.
 export { ControlledPartitionDO } from "./controlled-partition-do.js";
 export { ControlledTransactionCoordinatorDO } from "./controlled-transaction-coordinator-do.js";
+// Partitions with a defect, which prove that the checks of the property-based suites can fail.
+export { SeededDefectPartitionDO } from "./seeded-defect-partition-do.js";
 
 // A partition with a local fake of the snapshot API, which workerd does not implement locally.
 export { SnapshotPartitionDO } from "./snapshot/snapshot-partition-do.js";

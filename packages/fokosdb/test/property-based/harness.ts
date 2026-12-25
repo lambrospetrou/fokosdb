@@ -204,7 +204,7 @@ export const arbPoolKey: fc.Arbitrary<ItemKey> = fc.constantFrom(...POOL_KEYS);
  * The name of the root partition that owns `key`. On a table that does not split, that partition
  * is the participant of every transaction on the key.
  */
-function rootPartitionOf(db: FokosDB, key: ItemKey): string {
+export function rootPartitionOf(db: FokosDB, key: ItemKey): string {
 	return partitionRouter(db).rootContext(KeyCodec.encode(key.hashKey)).doName;
 }
 
@@ -509,7 +509,7 @@ function existsCondition(expectExists: boolean): ConditionExpression {
 }
 
 /** Translates one operation of the model into the request that the public API takes. */
-function toTransactWriteItem(op: TxOp): TransactWriteItem {
+export function toTransactWriteItem(op: TxOp): TransactWriteItem {
 	const condition = op.expectExists === undefined ? undefined : existsCondition(op.expectExists);
 	if (op.operation === "put") {
 		return { operation: "put", ...op.key, data: op.data, condition };
@@ -536,7 +536,7 @@ const premiseCode = (r: TransactWriteOperationResult): string | undefined =>
 	r.outcome === "rejected" && PREMISE_CODES.has(r.reason.code) ? r.reason.code : undefined;
 
 /** The code of a rejected or a failed result: a premise that did not hold, or the error of its partition. */
-const cancelCode = (r: TransactWriteOperationResult): string | undefined =>
+export const cancelCode = (r: TransactWriteOperationResult): string | undefined =>
 	r.outcome === "rejected" ? r.reason.code : r.outcome === "failed" ? r.code : undefined;
 
 /**
