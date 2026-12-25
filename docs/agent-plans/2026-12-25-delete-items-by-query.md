@@ -94,7 +94,8 @@ This works, but it has a cost:
 - **R5.** A page that returns a cursor must have made progress. Thus a loop over the pages always ends or throws.
 - **R6.** A repeated page must be safe for the stored state, except for the case of section 4.2.7.
 - **R7.** A partition above its size cap must accept the operation.
-- **R8.** One page must not hold a partition for longer than its limit of candidates allows.
+- **R8.** One page must not hold a partition for longer than its limits allow. A page evaluates at most
+  100,000 candidates and deletes at most 100 MiB.
 - **R9.** A request with an option that the method does not know must fail before any I/O.
 - **R10.** The behavior of `queryItems` and `scanItems`, and the format of their cursors, must not change.
 
@@ -166,7 +167,7 @@ export type DeleteItemsByQueryOptions = {
 	queries: QueryItemsOptions["queries"];
 	/** The page deletes only the candidates that the filter accepts. Without it, the page deletes each candidate. */
 	filter?: ConditionExpression;
-	/** The candidates of one page, not the deletes. Default: 1,000. Clamped to 10,000. */
+	/** The candidates of one page, not the deletes. Default and maximum: 100,000. A larger value is clamped. */
 	limit?: number;
 	/** The `cursor` of the previous page, sent back unchanged with the same `queries`. */
 	cursor?: string;
@@ -179,8 +180,8 @@ export type DeleteItemsByQueryResult = {
 	scannedCount: number;
 	/** Absent when the job is complete. */
 	cursor?: string;
-	/** One entry for each visit that answered, in visit order. */
-	meta: FokosMeta<AnsweredPartitionMeta & { deletedCount: number }>;
+	/** The `meta` of each method: one entry for each visit that answered, in visit order. */
+	meta: FokosMeta<AnsweredPartitionMeta>;
 };
 
 export interface QueryItemDeleter {
@@ -190,6 +191,21 @@ export interface QueryItemDeleter {
 
 The name says what the call deletes. `deleteItems` would be one letter away from `deleteItem`, and it reads as a method
 that takes a list of keys, which `batchWriteItems` already is.
+
+**The result has counts, the cursor, and `meta`, and nothing more.** The cursor is necessary to continue. `meta` has the
+billed rows and the size of each partition, as in each other method. `scannedCount` shows a filter that refuses most of
+the candidates, because the caller pays for each of them.
+
+**Limits.** A page has the budgets of `queryItems`, in `packages/fokosdb/src/shared/query/page-budget.ts`:
+
+| Budget | Value |
+| --- | --- |
+| Candidates | `MAX_EVALUATED_ITEMS_PER_PAGE` (100,000). This is also the default, because a page returns no items |
+| Bytes of the candidates | `MAX_EVALUATED_BYTES_PER_PAGE` (100 MiB). A page thus never deletes more than 100 MiB |
+| Visits | `MAX_PARTITION_VISITS_PER_PAGE` (100) |
+
+The budgets are for the page, over all its queries and partitions. A caller whose partitions also serve other traffic
+can give a lower `limit`, so that each visit is shorter.
 
 **Validation.** The checks of `queries`, `filter`, `limit`, and `cursor` are the checks of `queryItems`, with the same
 error codes. One check is new (R9). An unknown field in the options, or in an entry of `queries`, fails with the new
@@ -250,7 +266,7 @@ export type DeleteItemsByQueryRpcResponse = {
 	evaluatedBytes: number;
 	lastEvaluatedCursor: ScanCursor | null;
 	nextCursor: ScanCursor | null;
-	partitions: Array<WirePartitionMeta & OperationMetrics & { deletedCount: number }>;
+	partitions: Array<WirePartitionMeta & OperationMetrics>;
 };
 ```
 
@@ -266,20 +282,22 @@ Its declaration in `operations()` of `FokosDBPartitionDO`:
 
 #### 4.2.4 The local handler
 
-`deleteItemsByQueryLocal` is synchronous. It runs these steps in one `transactionSync` (R3):
+`deleteItemsByQueryLocal` is synchronous. It runs in one `transactionSync` (R3). It repeats these steps for each chunk of
+at most 1,000 candidates, until the interval ends, a budget ends, or a locked match stops it:
 
-1. **Scan.** It reads the candidates with `PartitionStore.scanQueryPage` and `select: "count"`. The statement gives the
-   sort key, `item_bytes`, and the result of the filter, and no item data. The evaluated budgets apply as in
-   `queryItems`.
+1. **Scan.** It reads the candidates of the chunk with `PartitionStore.scanQueryPage` and `select: "count"`. The
+   statement gives the sort key, `item_bytes`, and the result of the filter, and no item data.
 2. **Check the lock.** For each match, it reads `pendingLockFor`. It skips this read when `hasAnyPendingTx` is false. A
    locked match stops the scan (section 4.2.5). A candidate that does not match needs no check.
 3. **Collect.** It adds the key of each other match to a list.
-4. **Delete.** After the scan ends, it deletes the keys of the list.
+4. **Delete.** After the scan of the chunk ends, it deletes the keys of the list. The next chunk starts after the last
+   candidate.
 
-The scan ends before the first delete, because a write must not change an index that an open cursor reads. No other
-request runs between the two steps, so each key still matches at its delete (R1).
+The scan of a chunk ends before its first delete, because a write must not change an index that an open cursor reads. No
+other request runs between the steps, so each key still matches at its delete (R1).
 
-The list holds at most 10,000 sort keys. With the default limit of 512 bytes for a sort key, that is about 5 MB.
+The chunk limits the memory. With the default limit of 512 bytes for a sort key, a chunk holds about 0.5 MB of keys. One
+list for 100,000 candidates would hold about 50 MB, and the isolate has 128 MB.
 
 **The shared delete.** `PartitionStore.deleteExpiredItems` has the loop that this operation needs. The loop moves to a
 private method that both callers use. For each key, it does these steps:
@@ -288,7 +306,7 @@ private method that both callers use. For each key, it does these steps:
 2. It records the delete in the outbox with `#captureDelete`, at the revision `v + 1`.
 3. It collects the facts of the row.
 
-After the last key, it calls `itemStats.subtractRows` and `#raiseDeletionMetadata` one time each. The callers differ in
+After the last key of the list, it calls `itemStats.subtractRows` and `#raiseDeletionMetadata` one time each. The callers differ in
 one value only, the transaction order timestamp of the delete:
 
 | Caller | Timestamp of each row |
@@ -378,8 +396,11 @@ more pages than that limit must continue in another invocation, with the stored 
 - **Round trips.** One for each page from the Worker, and one more for each forward in a range tree. The solution of
   section 1.1 needs two for each page.
 - **The time of a visit.** A visit holds the partition while it scans and deletes. It grows linearly with the
-  candidates and the matches. `TODO: measure` the time of 1,000 and of 10,000 deletes, with items of 100 bytes and of
-  10 KB, with and without change capture. The result can lower the maximum of `limit`.
+  candidates and the matches. `TODO: measure` the time of 1,000 and of 100,000 deletes, with items of 100 bytes and of
+  1 KB, with and without change capture.
+- **The CPU limit.** A request to a Durable Object has 30 seconds of CPU by default. A visit that goes past it deletes
+  nothing, and the same page then fails again. The caller must then continue with a lower `limit`. The measurement must
+  show that the largest visit stays far below this limit.
 - **Billed rows.** Cloudflare bills a delete as rows written. From the schema, each delete writes the item row, its
   entry in `idx_items_item_id`, and its entry in `idx_items_ttl` when the item has a TTL. A table with GSIs or push
   targets also writes an outbox row. `TODO: measure` the rows of each case.
@@ -445,6 +466,7 @@ Its spec must decide these points:
   the new owner.
 - **Partition.**
   - The filter, both directions, each limit, and an item with no sort key.
+  - A visit of more than one chunk, with a lock, a limit, and a throw in a later chunk.
   - A locked first match throws. A locked later match stops the page. A locked item that does not match does not stop
     it.
   - A handler that throws deletes nothing.
@@ -460,13 +482,6 @@ Its spec must decide these points:
 - **Properties.** With the model of `test/property-based/query-harness.ts`: after `deleteAllByQuery`, the table holds
   exactly the items that did not match. One suite runs on a settled range tree. One suite runs while a split or a
   promotion is active. One suite runs with concurrent transactions, and no committed write of a transaction is lost.
-
-### 4.3 Open questions
-
-#### 4.3.1 Is 10,000 the correct maximum of `limit`?
-
-The cleanup of a promotion deletes 10,000 rows in one step (`cleanupPromotedKeyRows`), but with one statement and no
-filter. The measurements of section 4.2.9 give the answer.
 
 ## 5. Alternative options
 
