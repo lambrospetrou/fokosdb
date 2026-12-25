@@ -84,6 +84,7 @@ export type TxOp =
 	| "txCommit"
 	| "txCancel"
 	| "apiBatchGetItems"
+	| "apiGraphGetStep"
 	| "apiBatchWriteItems"
 	| "apiPutItem"
 	| "apiDeleteItem"
@@ -130,6 +131,7 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		txCommit: [],
 		txCancel: [],
 		apiBatchGetItems: [],
+		apiGraphGetStep: [],
 		apiBatchWriteItems: [],
 		apiPutItem: [],
 		apiDeleteItem: [],
@@ -222,6 +224,10 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 
 	override apiBatchGetItems(ctx: FokosDBRouteContext, req: TxRequest<"apiBatchGetItems">) {
 		return this.#tx("apiBatchGetItems", ctx, req, () => super.apiBatchGetItems(ctx, req));
+	}
+
+	override apiGraphGetStep(ctx: FokosDBRouteContext, req: TxRequest<"apiGraphGetStep">) {
+		return this.#tx("apiGraphGetStep", ctx, req, () => super.apiGraphGetStep(ctx, req));
 	}
 
 	override apiBatchWriteItems(ctx: FokosDBRouteContext, req: TxRequest<"apiBatchWriteItems">) {

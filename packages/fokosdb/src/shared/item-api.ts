@@ -340,13 +340,22 @@ export function decodeFoundItem(
 }
 
 /** The GSI keys and the base keys of a GSI entry, from its physical sort key. */
-function gsiKeys(physicalSk: KeyBytes): { sortKey?: SortKey; baseHashKey: HashKey; baseSortKey?: SortKey } {
+export function gsiKeys(physicalSk: KeyBytes): { sortKey?: SortKey; baseHashKey: HashKey; baseSortKey?: SortKey } {
 	const { gsiSK, baseHK, baseSK } = decodeGsiSortKey(KeyCodec.decode(physicalSk) as Uint8Array);
 	return {
 		...(gsiSK.length === 0 ? {} : { sortKey: KeyCodec.decode(gsiSK) }),
 		baseHashKey: KeyCodec.decode(baseHK),
 		...(baseSK.length === 0 ? {} : { baseSortKey: KeyCodec.decode(baseSK) }),
 	};
+}
+
+export function validateQueryLimit(limit: number | undefined): void {
+	if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+		throw new FokosValidationError(VALIDATION_CODES.query_limit_invalid, {
+			message: "limit must be a positive integer when provided",
+			attributes: { limit },
+		});
+	}
 }
 
 /**
@@ -356,12 +365,7 @@ function gsiKeys(physicalSk: KeyBytes): { sortKey?: SortKey; baseHashKey: HashKe
 export function parseOptionsAndPrepareBudget(
 	opts: Pick<QueryItemsOptions, "limit" | "maxResponseBytes" | "select" | "filter" | "projection">,
 ) {
-	if (opts.limit !== undefined && (!Number.isSafeInteger(opts.limit) || opts.limit <= 0)) {
-		throw new FokosValidationError(VALIDATION_CODES.query_limit_invalid, {
-			message: "limit must be a positive integer when provided",
-			attributes: { limit: opts.limit },
-		});
-	}
+	validateQueryLimit(opts.limit);
 	if (opts.maxResponseBytes !== undefined && (!Number.isSafeInteger(opts.maxResponseBytes) || opts.maxResponseBytes <= 0)) {
 		throw new FokosValidationError(VALIDATION_CODES.query_max_response_bytes_invalid, {
 			message: "maxResponseBytes must be a positive integer when provided",

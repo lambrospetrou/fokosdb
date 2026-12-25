@@ -107,6 +107,35 @@ export type {
 } from "../shared/batch-api-types.js";
 export type { BatchUnprocessedCode } from "../protocol/fokosdb/items.js";
 
+// ─── Graph reads ──────────────────────────────────────────────────────────────
+
+export type {
+	ElementValue,
+	FromValue,
+	GraphForEachOk,
+	GraphForEachOp,
+	GraphGetItemsOptions,
+	GraphGetItemsResult,
+	GraphGetOk,
+	GraphGetOp,
+	GraphGetResult,
+	GraphNotRun,
+	GraphOk,
+	GraphOmittedOk,
+	GraphOp,
+	GraphOpCommon,
+	GraphQueryOk,
+	GraphQueryOp,
+	GraphQueryResult,
+	GraphResultOf,
+	GraphSkipped,
+	GraphSortKeyCondition,
+	GraphTransactGetOk,
+	GraphTransactGetOp,
+	GraphUnprocessed,
+	ItemGraphReader,
+} from "../shared/graph/types.js";
+
 // ─── Custom partition operations ──────────────────────────────────────────────
 
 export type { CallPartitionOptions, CallPartitionResult, FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
