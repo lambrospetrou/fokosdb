@@ -200,6 +200,9 @@ each of these requests would delete more than the caller wants:
 - `condition` in place of `filter`;
 - a misspelled `sortKeyCondition`.
 
+A known field whose value is `undefined` is absent, as in the other methods. Thus `filter: undefined` is no filter, and
+the page deletes each candidate. The documentation of `filter` must say this.
+
 **Order.** `scanIndexForward` has its `queryItems` meaning. A caller can use it with `limit` to delete the oldest items
 first.
 
@@ -460,22 +463,16 @@ Its spec must decide these points:
 
 ### 4.3 Open questions
 
-#### 4.3.1 Is `filter: undefined` an error?
-
-A caller that computes the filter can give `undefined` by mistake, and the page then deletes each candidate.
-
-- **Refuse a `filter` field whose value is `undefined`.** The mistake fails before any I/O. The rule is different from
-  the other methods, where `undefined` means absent.
-- **Accept it as no filter.** The rule stays the same in each method.
-
-The answer changes only the validation of section 4.2.1.
-
-#### 4.3.2 Is 10,000 the correct maximum of `limit`?
+#### 4.3.1 Is 10,000 the correct maximum of `limit`?
 
 The cleanup of a promotion deletes 10,000 rows in one step (`cleanupPromotedKeyRows`), but with one statement and no
 filter. The measurements of section 4.2.9 give the answer.
 
 ## 5. Alternative options
+
+**Refuse `filter: undefined`.** A caller that computes the filter can give `undefined` by mistake, and the refusal would
+stop that delete before any I/O. But `undefined` means absent in each other method, and one method with a different rule
+is a surprise.
 
 **A helper over `queryItems` and `batchWriteItems`, with no new RPC.** It needs no protocol change, and it is correct
 when it repeats the filter as the condition of each delete. It keeps the costs of section 1.1. It stays the solution
