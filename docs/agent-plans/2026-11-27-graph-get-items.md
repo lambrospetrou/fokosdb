@@ -11,15 +11,22 @@ References:
 - `docs/agent-plans/2026-10-17-batch-get-and-write-items.md`
 - `docs/agent-plans/2026-11-01-routing-hash.md`
 - `docs/agent-plans/2026-11-28-routing-by-footprint-and-execution.md`, sections 4.2.2, 4.2.4, and 4.2.5
-- `src/client/db.ts`: `#readTransaction`, `#readSnapshotFastPath`, `withMetaSoFar`
+- `docs/agent-plans/2026-12-09-wire-protocol-version.md`, sections 4.2.6, 4.2.7, and 4.2.15
+- `docs/agent-plans/2026-12-10-custom-partition-operations.md`
+- `src/client/db.ts`: `#readTransaction`, `#readSnapshotFastPath`, `#retryPolicy`, `withMetaSoFar`
 - `src/server/do-partition.ts`: `apiBatchGetItems`, `txReadSnapshot`, `txReadForTransaction`
-- `src/sharding/runtime.ts`: `FokosShardingRuntime.ownerCheck`
+- `src/server/custom-operations.ts`: `#assertOwnsInterval`
+- `src/sharding/runtime-types.ts`: `FokosLocalCall.owns`, `FokosLocalCall.ownedSliceEnd`
 - `src/sharding/client.ts`: `FokosShardingClient.plan`, `FokosShardingClient.fanOut`, `itemSpan`
 - `src/sharding/storage-position.ts`: `sortKeysOf`
-- `src/shared/query/sort-key-interval.ts`: `sortKeyStorageInterval`
+- `src/shared/query/sort-key-interval.ts`: `normalizeSkInterval`, `sortKeyStorageInterval`
+- `src/shared/gsi/query.ts`: `gsiSkInterval`
+- `src/shared/gsi/sort-key.ts`: the stored sort key of a GSI entry
 - `src/shared/transaction-limits.ts`: `MAX_PAYLOAD_BYTES_PER_BATCH`
-- `src/shared/batch-api-types.ts`: `BatchGetItemResult`, `BatchUnprocessedCode`
-- `src/shared/types.ts`: `QueryItemsPage`
+- `src/shared/batch-api-types.ts`: `BatchGetItemResult`
+- `src/protocol/fokosdb/items.ts`: `BatchUnprocessedCode`
+- `src/protocol/fokosdb/operations.ts`: `PartitionWireOps`
+- `src/shared/types.ts`: `QueryItemsPage`, `GsiReadItem`
 - `docs/agent-plans/2026-11-26-read-result-shape.md`
 
 ## Table of Contents
@@ -54,6 +61,7 @@ References:
     - [4.2.16 Performance](#4216-performance)
     - [4.2.17 Invariants](#4217-invariants)
     - [4.2.18 Testing](#4218-testing)
+    - [4.2.19 The wire format](#4219-the-wire-format)
 - [5. Alternative Options](#5-alternative-options)
 - [6. Frequently Asked Questions](#6-frequently-asked-questions)
 - [Appendix A. Future designs](#appendix-a-future-designs)
@@ -86,8 +94,10 @@ it can before the graph makes another hop.
    `FokosShardingClient.plan` already groups spans by the partition that it knows.
 3. **A local handler is synchronous.** All the reads of one handler call see one committed state of the partition.
    No other request runs between them.
-4. **A partition knows exactly which keys it owns.** `FokosShardingRuntime.ownerCheck` answers synchronously. It
-   reads the topology and the route overrides, and no cache.
+4. **A handler knows exactly which keys its call can serve.** `call.owns(key)` answers synchronously. It reads the
+   topology and the route overrides, and no cache. The scope of the call is the owned interval of the partition. In a
+   read-through, the scope is the slice of the partition that imports. `call.ownedSliceEnd(pos)` gives the end of the
+   slice of the scope that holds `pos`.
 5. **A partition serves only its own subtree.** A key outside it fails with `partition_misrouted`.
 6. **The Worker can be far from the partitions.** A round trip from the Worker to a Durable Object (`L_w`) can be
    tens of milliseconds or more. A round trip between two Durable Objects near the data (`L_d`) is smaller.
@@ -97,6 +107,14 @@ it can before the graph makes another hop.
    Worker has no expression evaluator.
 8. **A read-only `fan_out` operation can read through to its source during an import.** `apiBatchGetItems` uses
    `whileMigrating: "read_source"`.
+9. **A GSI key does not identify one GSI entry.** Many base items can have the same GSI keys. The stored sort key of a
+   GSI entry holds the GSI sort key, the base hash key, and the base sort key. The client reads a GSI with `queryItems`
+   and `scanItems` only.
+10. **The read methods retry.** `getItem`, `queryItems`, and `transactGetItems` send a call again after
+    `partition_migrating`, `protocol_version_unsupported`, and a transient fault of the runtime (`#retryPolicy(true)`).
+11. **A custom operation can run dependent reads in one partition.** `db.callPartition` runs a synchronous handler of
+    the application on the partition that owns the route key. A key outside the scope of the call fails with
+    `custom_operation_key_not_owned`.
 
 ### 1.3 Glossary
 
@@ -111,8 +129,9 @@ it can before the graph makes another hop.
 | step | One `apiGraphGetStep` RPC to one partition. |
 | wave | In milestone 1, the set of steps that the Worker sends together and waits for together. |
 | ready set | The reads whose derived values are all known. |
-| frontier | The dependent reads with resolved keys that a partition returns because it does not own them. |
-| local continuation | A partition runs a dependent read that it owns in the same handler call (milestone 2). |
+| frontier | The dependent reads with resolved keys that a partition returns because the scope of its call does not hold them. |
+| scope of the call | The keys that one handler call can serve (fact 4 of section 1.2). |
+| local continuation | A partition runs a dependent read in the scope of its call in the same handler call (milestone 2). |
 | `L_w`, `L_d` | A round trip from the Worker to a Durable Object, and between two Durable Objects. |
 
 ## 2. Goals and Requirements
@@ -124,10 +143,10 @@ it can before the graph makes another hop.
 2. An operation can use derived values from the item of another operation for its keys and its sort-key operands.
 3. A `forEach` runs one `get` or one `query` for each element of an array, or for each item of an earlier result.
 4. An operation can be skipped by a condition, and a `forEach` element can be skipped by its own condition.
-5. An operation can read a GSI.
+5. A `query` can read a GSI.
 6. The partition that reads an item computes every derived value from it in SQL.
 7. Milestone 1 sends at most one step to each partition in each wave.
-8. From milestone 2, a partition runs each dependent read that it owns in the same handler call.
+8. From milestone 2, a partition runs each dependent read in the scope of its call in the same handler call.
 9. From milestone 3, a failed read fails only its own branch, and the caller can resume the graph.
 
 ### 2.2 Requirements
@@ -136,8 +155,9 @@ it can before the graph makes another hop.
 - Each item read must be strongly consistent at the time of its read, as `getItem` is.
 - The Worker must not evaluate an expression.
 - A partition must continue only the reads of its own shard group.
-- A partition must run only the reads that it owns.
+- A partition must run only the reads in the scope of its call. For a query, the scope must hold the whole interval.
 - A query must be complete in its step. The graph returns no cursor.
+- A transient fault of a step must not fail the graph before the retries of the client run out.
 - In milestones 1 and 2, the first failed read must fail the whole graph. The error must name the operation.
 - A read that does not fit in the step answer must be `unprocessed`. It must not be dropped.
 - Milestone 3 must not break the callers of milestones 1 and 2.
@@ -146,9 +166,11 @@ it can before the graph makes another hop.
 
 ### 2.3 Out of scope
 
-- **Writes.** A later write variant can run the graph, and then send `transactWriteItems` with conditions on the `v`
-  of each item that it read.
+- **Writes.** A later write variant can run the graph, and then send `transactWriteItems` with conditions on the
+  `version` of each item that it read.
 - **Snapshot consistency across the whole graph.** It costs too much. Section 5 gives the reasons.
+- **A `get` on a GSI.** A GSI key does not identify one entry (fact 9 of section 1.2). A `query` with `limit: 1` reads
+  the first entry of a GSI key.
 - **Pagination across a graph.** A query is complete in its step (section 4.2.7).
 - **A callback synchronization point**, **a partition as a hub**, **values from two operations**, **values in a query
   filter**, **nested `forEach`**, **a snapshot of keys from an array**, and **batching optimizations.** Appendix A
@@ -157,21 +179,23 @@ it can before the graph makes another hop.
 
 ## 3. Milestones
 
-1. **The API and `apiGraphGetStep`, in waves (section 4.2.11).** The runtime change first: `fan_out` plans
-   `interval` spans inside one routingHash. Then the public types, the validation, and the acyclic check. The graph
-   module in `shared/`. The planner and the executor in the Worker. `apiGraphGetStep` runs mixed gets, `forEach`
-   elements, and queries in one RPC for each partition. The Worker runs each `transactGet` on the path of
-   `transactGetItems`. The partition compiles the derived values, `{ ref: "element" }`, `skipIf`, and `skipElementIf`
-   to SQL. The result has `stats`. A read that does not fit in the step answer is `unprocessed` (section 4.2.15). A
-   failure fails the whole graph (section 4.2.13). This milestone delivers the full API with one `L_w` for each level.
-2. **Local continuation (section 4.2.12).** The downstream graph in the step, `ownerCheck`, and the fixpoint. Eager
-   scheduling in the Worker. `stats.localReads`. The `localContinuation` option and its property test. This milestone
-   removes the `L_w` of each level inside one partition.
+1. **The API and `apiGraphGetStep`, in waves (section 4.2.11).** The runtime change first: `fan_out` plans `interval`
+   spans inside one routingHash. Then the public types, the validation, and the acyclic check. The graph module in
+   `shared/`. The planner and the executor in the Worker. `apiGraphGetStep` runs mixed gets, `forEach` elements, and
+   queries in one RPC for each partition. The Worker runs each `transactGet` on the path of `transactGetItems`. The
+   Worker retries a step as `getItem` retries. The partition compiles the derived values, `{ ref: "element" }`,
+   `skipIf`, and `skipElementIf` to SQL. The result has `stats`. A read that does not fit in the step answer is
+   `unprocessed` (section 4.2.15). A failure fails the whole graph (section 4.2.13). The budget of the client bundle
+   goes up (section 4.2.10). This milestone delivers the full API with one `L_w` for each level.
+2. **Local continuation (section 4.2.12).** The downstream graph in the step, the scope check for keys and intervals,
+   and the fixpoint. Eager scheduling in the Worker. `stats.localReads`. The `localContinuation` option and its property
+   test. This milestone removes the `L_w` of each level inside one partition.
 3. **Failure handling and resume (section 4.2.14).** `onFailure: "collect"`, the outcomes and their propagation,
-   `complete` and `failures`, `retry` and `given`, and `FokosStd.graphGetItemsWithRetry`. This milestone keeps the
+   `complete` and `failures`, `retry` and `given`, and `FokosDBStd.graphGetItemsWithRetry`. This milestone keeps the
    results of the branches that did not fail.
 4. **Limits (section 4.2.15).** Uniform limits for all steps, from the accumulated item count and the accumulated
-   size of the graph.
+   size of the graph. Limits on the items that a query scans and on the elements of a `forEach`, with a rule to
+   continue a graph that stopped at a limit.
 
 ## 4. Proposed Solution
 
@@ -210,8 +234,8 @@ The graph is data, so it travels over RPC. The Worker plans it:
  results, stats
 ```
 
-From milestone 2, the partition does more. When it owns the key of a dependent read, it runs that read in the same
-handler call, and repeats until no owned read is ready. It returns only the frontier. In the diagram, partition B
+From milestone 2, the partition does more. When the scope of its call holds a dependent read, it runs that read in the
+same handler call, and repeats until no such read is ready. It returns only the frontier. In the diagram, partition B
 queries the comments in wave 2, in the same handler call as the post, so the graph needs one `L_w` less.
 
 The partition computes each derived value. Thus the Worker never evaluates an expression, and an item used only to
@@ -303,7 +327,7 @@ type FromValue =
 
 /**
  * A value inside `forEach.do`: an expression over the current element (`{ ref: "element", path? }`) and the
- * item of `forEach.from` (`data`, `hashKey`, `sortKey`, `v`, `ttlAt`).
+ * item of `forEach.from` (`data`, `hashKey`, `sortKey`, `version`, `ttlAt`).
  */
 type ElementValue = { expr: ExpressionValue };
 
@@ -318,7 +342,6 @@ type GetOp<V> = {
 	op: "get";
 	hashKey: HashKey | V;
 	sortKey?: SortKey | V;
-	index?: string; // a GSI. Without it, the base table.
 	projection?: readonly ProjectionExpression[];
 	onNotFound?: "skip" | "fail"; // the default is "skip": the dependents are skipped with "from_not_found"
 };
@@ -328,10 +351,10 @@ type QueryOp<V> = {
 	hashKey: HashKey | V;
 	sortKeyCondition?: GraphSortKeyCondition<V>;
 	scanIndexForward?: boolean;
-	index?: string;
+	index?: string; // a GSI. Without it, the base table.
 	filter?: ConditionExpression;
 	projection?: readonly ProjectionExpression[];
-	limit?: number; // the most items that the caller wants
+	limit?: number; // the most items in the result: the items that match `filter` (section 4.2.7)
 };
 
 type TransactGetOp = {
@@ -370,7 +393,8 @@ type GraphOk = { outcome: "ok"; count: number };
 // `item` and `items` have the shapes of the other read methods: `ReadResultItem` is the full `ReadItem`, or
 // `{ kind: "projected", data }` with a projection. An absent `item` means "not found".
 type GraphGetOk<T> = GraphOk & { partitionIndex: number; item?: ReadResultItem<T> }; // count is 0 or 1
-type GraphQueryOk<T> = GraphOk & { items: ReadResultItem<T>[]; scannedCount: number }; // as QueryItemsPage, no cursor
+type GraphQueryOk<T> = GraphOk & { items: ReadResultItem<T>[]; scannedCount: number }; // as QueryItemsPage, no cursor.
+// With `index`, a complete item is a `GsiReadItem`, which also has `baseHashKey` and `baseSortKey`.
 type GraphTransactGetOk<T> = GraphOk & { items: TransactGetItemResult<T>[] };
 type GraphForEachOk<R> = GraphOk & { elements: R[] }; // R is the result of `do`. count is the sum of their counts.
 
@@ -390,7 +414,7 @@ type GraphUnprocessed = GraphNotRunFields & {
 	error_id?: string;
 };
 /** Milestone 3 (section 4.2.14). */
-type GraphRejected = GraphNotRunFields & { outcome: "rejected"; code: FokosErrorCode; error_id: string };
+type GraphRejected = GraphNotRunFields & { outcome: "rejected"; code: string; error_id: string };
 type GraphNotRun = GraphSkipped | GraphUnprocessed | GraphRejected;
 
 type GraphGetResult<T> = GraphGetOk<T> | GraphNotRun;
@@ -407,7 +431,7 @@ type GraphGetItemsResult<Ops> = {
 	results: { [K in keyof Ops]: ResultOf<Ops[K]> };
 	stats: {
 		waves: number; // milestone 1. From milestone 2, the longest chain of steps.
-		stepRpcs: number;
+		stepRpcs: number; // a retry of a step is one more RPC
 		itemsRead: number;
 		bytesRead: number;
 		localReads?: number; // milestone 2: the reads that a partition ran without a return to the Worker
@@ -465,17 +489,19 @@ the values of `do` one time for each element.
   their order. Then `{ ref: "element", path }` reads the data of the current item.
 
 **The values of `do`** are `{ expr }` trees. They can use one new reference, `{ ref: "element", path? }`: the current
-element, or one JSON path of it. The other references (`data`, `hashKey`, `sortKey`, `v`, `ttlAt`) refer to the item
-of `from`. When the elements are the keys themselves, the value is `{ expr: { ref: "element" } }`.
+element, or one JSON path of it. The other references (`data`, `hashKey`, `sortKey`, `version`, `ttlAt`) refer to
+the item of `from`. When the elements are the keys themselves, the value is `{ expr: { ref: "element" } }`.
 
 **The order of evaluation for each element:**
 
 1. When `skipElementIf` is present, the partition evaluates it. When it is true, the element is `skipped` with the
    reason `skip_if`, and the values do not run.
 2. The partition computes the values. When a key is NULL, the element is `skipped` with the reason `null_key`. An
-   absent path gives NULL in SQLite, so an element without `$.id` gives `null_key`.
-3. When a key is not text or bytes, or is above the key size limit, the read fails with `invalid_key`. The error
-   names the element.
+   absent path gives NULL, so an element without `$.id` gives `null_key`. A path of an element that is not an object
+   or an array is also absent. Thus `element("$.id")` over the element `"cloudflare"` gives `null_key`.
+3. When a key is not text or bytes, the read fails with `read_graph_key_type_invalid`. When the key breaks another key
+   rule, it fails with the code of that rule, for example `hash_key_empty` or `hash_key_too_large`. The error names
+   the element.
 4. Otherwise, `do` runs.
 
 **The other rules:**
@@ -484,12 +510,14 @@ of `from`. When the elements are the keys themselves, the value is `{ expr: { re
   can match the results to its array. The reason on each skip shows a wrong path: every element shows `null_key`.
 - Each get of a `forEach` is strongly consistent on its own, as in `batchGetItems`. From milestone 2, when the
   elements are in one partition, that partition reads them in one handler call. Then they are one snapshot.
-- When `path` is absent, the operation is `skipped` with `missing_path`. With `onMissing: "fail"`, it fails.
+- When `path` is absent, or the data of the item is not JSON, the operation is `skipped` with `missing_path`. With
+  `onMissing: "fail"`, it fails.
 - When the value at `path` is not an array, the operation fails with `for_each_not_array`.
 - `do` must not be a `forEach`. A `forEach` can have another `forEach` as its `from`.
 
-The partition computes a `forEach` with one statement over `json_each` of the array. The statement runs in the same
-handler call as the read of the item of `from`:
+The read of the item of `from` also gives `json_type(i.data, ?path)`. The partition uses it to find an absent path
+and a value that is not an array, because `json_each` does not fail for them. For an array, the partition computes the
+`forEach` with one statement over `json_each`. The statement runs in the same handler call as the read of the item:
 
 ```sql
 SELECT e.key AS position, <skipElementIf> AS skip, <hashKey value> AS hk, <sortKey value> AS sk
@@ -498,8 +526,21 @@ WHERE i.routing_hash = ? AND i.hk = ? AND i.sk = ?
 ORDER BY e.key
 ```
 
-The compiler gives `{ ref: "element", path }` as `json_extract(e.value, ?path)`, and `{ ref: "element" }` as
-`e.value`. The validation accepts `{ ref: "element" }` only in `forEach.do` and in `skipElementIf`. Anywhere else, it
+The compiler gives each reference a value and a type:
+
+| Reference | Value | Type |
+| --- | --- | --- |
+| `{ ref: "element" }` | `e.value` | from `e.type` |
+| `{ ref: "element", path }` | `CASE WHEN e.type IN ('object', 'array') THEN json_extract(e.value, ?path) END` | from `json_type(e.value, ?path)`, with the same guard |
+
+- **The guard is necessary.** For a text element, `e.value` is the plain text. `json_extract` over `cloudflare` fails
+  with `malformed JSON`, and the whole statement fails. A text element that holds JSON text must also stay a text.
+- **The type is necessary.** `json_each` and `json_extract` give a JSON boolean as `1` or `0`. A comparison with
+  `{ val: true }` reads the type, as it does for a `data` path.
+- When `from` is a `query` or a `forEach`, there is no `json_each`. The compiler gives `{ ref: "element", path }` as a
+  `data` path of the current item.
+
+The validation accepts `{ ref: "element" }` only in `forEach.do` and in `skipElementIf`. Anywhere else, it
 fails before any I/O.
 
 #### 4.2.4 `includeInResult`
@@ -524,7 +565,7 @@ the partition. An item that only gives keys costs only those keys on the network
   `onMissing: "fail"`, the operation fails with `read_graph_missing_path`.
 - With `onNotFound: "fail"` on a `get`, an absent item fails the graph with `read_graph_item_not_found`.
 - `skipped` is a decision of the graph, not a failure. The graph continues.
-- `index` names a GSI (section 4.2.9). A `transactGet` reads only the base table.
+- `index` names a GSI (section 4.2.9). Only a `query` has it. A `get` and a `transactGet` read only the base table.
 
 The client checks these rules before any I/O:
 
@@ -546,12 +587,19 @@ The client checks these rules before any I/O:
   reuse an item from an earlier step.
 - **`transactGet`** gives one snapshot over the items of that one operation, as `transactGetItems` does. It gives no
   isolation with the other operations of the graph.
-- **Retries.** The method does not retry. The graph is read-only, so the caller can always send it again.
+- **Retries.** The Worker retries a step (section 4.2.13). An attempt that failed gave no result to the graph, so each
+  result comes from one attempt. The method does not retry the whole graph. The graph is read-only, so the caller can
+  always send it again.
 
 #### 4.2.7 Queries
 
 A graph has no cursors. A query reads until `limit` or the end of its sort-key range. Then the query is complete, and
 its dependents run.
+
+`limit` counts the items in the result, after the `filter`. This is not the `limit` of `queryItems`, which counts the
+items that the query scans and then gives a cursor. A graph has no cursor, so a `limit` on the scanned items could
+hide matches. With a `filter` that few items match, a query can scan its whole range in one handler call. No other
+request runs on the partition during that call. Milestones 1 to 3 set no limit on the scan (section 4.2.15).
 
 - The partition reads a query in the same synchronous handler call as the other reads of the step. Every operation
   of a step is local and synchronous in its partition.
@@ -608,9 +656,10 @@ await db.graphGetItems({
 
 #### 4.2.9 GSIs
 
-An operation with `index: "byAuthor"` reads the GSI `byAuthor`. A GSI is a shard group of its own, and the
-`FokosDBPartitionDO` class serves its partitions. Thus a GSI partition runs `apiGraphGetStep`. From milestone 2, it
-continues the graph as a base partition does.
+A `query` with `index: "byAuthor"` reads the GSI `byAuthor`. A `get` cannot read a GSI, because many entries can have
+the same GSI keys (fact 9 of section 1.2). A GSI is a shard group of its own, and the `FokosDBPartitionDO` class serves
+its partitions. The Worker plans the reads of each shard group with the sharding client of that group. Thus a GSI
+partition runs `apiGraphGetStep`. From milestone 2, it continues the graph as a base partition does.
 
 ```ts
 await db.graphGetItems({
@@ -628,12 +677,14 @@ await db.graphGetItems({
 });
 ```
 
+- **The sort-key operands apply to the GSI sort key.** `gsiSkInterval` gives the interval over the stored sort keys, in
+  place of `normalizeSkInterval`. In an expression over a GSI item, `{ ref: "sortKey" }` is the GSI sort key.
 - **Base keys are attributes.** The graph has no special reference to `baseHashKey` and `baseSortKey`. When a caller
   needs the base item, the projection of the GSI must keep the key of the base item as an attribute.
 - **A partition continues only the reads of its own shard group.** A GSI partition owns no key of the base table. A
   base partition owns no key of a GSI. Such a read always goes to the frontier.
 - **A GSI is eventually consistent.** A GSI item can name a base item that a later write deleted. Then the base read
-  gives `not_found`. The base item can also have changed, so that it no longer matches the query. The graph does not
+  gives no item. The base item can also have changed, so that it no longer matches the query. The graph does not
   check the query of the GSI again on the base item. A caller that needs this check adds a `skipIf` on the base read.
 
 #### 4.2.10 The graph module
@@ -642,7 +693,12 @@ The graph logic is one pure, synchronous module in `shared/`. It does the valida
 set, and the binding of derived values. It does no I/O.
 
 - The Worker uses the module with `FokosShardingClient.plan` and `fanOut`.
-- From milestone 2, the partition uses the module with `ownerCheck`.
+- From milestone 2, the partition uses the module with `call.owns` and `call.ownedSliceEnd`.
+
+**The client bundle.** The module is part of the client bundle. On 2026-12-25 the bundle is 143.6 kB, and its budget is
+144 kB (`CLIENT_MAX_BYTES` in `packages/fokosdb/tsdown.config.ts`). `pnpm build` fails above the budget. Thus
+milestone 1 raises the budget by the measured size of its client code. The check that the bundle holds no server code
+does not change.
 
 #### 4.2.11 Milestone 1: `apiGraphGetStep` and waves
 
@@ -690,14 +746,16 @@ The Worker runs the graph in waves:
 1. The Worker finds the ready set. The first wave holds each operation with literal values, also when the operation
    is on a later level.
 2. The Worker sends the ready reads with `FokosShardingClient.fanOut`: one span for each read, and one step for each
-   entry of `plan(spans)`. Each partition gets one step with all its ready reads of the wave: gets, `forEach`
-   elements, and queries. Each ready `transactGet` runs on its own path in parallel (section 4.2.8).
+   entry of `plan(spans)`. It gives `fanOut` the retry policy of a read (section 4.2.13). Each partition gets one step
+   with all its ready reads of the wave: gets, `forEach` elements, and queries. Each ready `transactGet` runs on its own
+   path in parallel (section 4.2.8).
 3. Each step carries the derived values and the `skipIf` conditions of the direct dependents of its reads. The
    partition computes them in SQL and returns them with its results. The partition does not run a dependent, also
-   when it owns the key.
+   when the scope of its call holds the key.
 4. The Worker waits for all the steps of the wave. It binds the returned values, and goes to 1.
 
-A wave sends at most one step to each partition. A dependent that the same partition owns waits for the next wave.
+A wave sends at most one step to each partition. A retry sends the same step again. A dependent that the same partition
+owns waits for the next wave.
 
 The step answer holds the results and the derived values, up to the byte limit of section 4.2.15. Each part of a
 step stays inside the limit, but the parts together can go above it when a router joins them. The join marks each
@@ -709,17 +767,27 @@ The step request also carries the downstream part of the graph, and the derived 
 returned for it. The partition does these steps in one synchronous handler call:
 
 1. The partition runs each read. In the same statement, it computes the derived values of the dependents.
-2. For each derived key of its own shard group, the partition calls `ownerCheck`. A key of another shard group is
-   never local. The partition runs each dependent read that it owns. It repeats until no owned read is ready (a
-   fixpoint), or until the step answer is full (section 4.2.15).
+2. For each dependent read of its own shard group, the partition checks the scope of the call. A read of another shard
+   group is never local. The partition runs each dependent read that the scope holds. It repeats until no such read is
+   ready (a fixpoint), or until the step answer is full (section 4.2.15).
 3. The partition answers with the results and the frontier.
 
-The handler is synchronous, so the rule of `ownerCheck` holds: no checker is kept across an `await`.
+**The scope check:**
 
-**During an import,** the handler needs no check of its own. With `whileMigrating: "read_source"`, the runtime runs
-the step on the source, and the handler never runs on the partition that imports. On a source that split,
-`ownerCheck` returns false for every key, so every dependent read goes to the frontier. On a promotion source,
-`ownerCheck` is exact, so the source continues only the keys that it still owns.
+- **A get or a `forEach` element** is local when `call.owns(key)` is true.
+- **A query** is local only when the scope holds its whole interval. A check of one key is not sufficient, because a
+  range partition can hold only a part of the sort keys of a promoted hash key. The partition checks that `call.owns`
+  is true for the start of the interval, and that the interval ends at or before `call.ownedSliceEnd(start)`. This is
+  the check of `#assertOwnsInterval` in `server/custom-operations.ts`. The two features must share one function.
+- **A query that the scope holds only in part** goes whole to the frontier. The partition does not read its part of
+  the query. The next step plans the query over each range partition of the interval (section 4.2.7).
+
+The handler is synchronous, so no answer of the scope check is kept across an `await`.
+
+**During an import,** the runtime runs the step on the source (`whileMigrating: "read_source"`). The handler never runs
+on the partition that imports. The scope of the call is then the slice of the partition that imports. The source holds
+every row of that slice, so it continues each dependent read inside the slice. A read outside the slice goes to the
+frontier. A key of a promoted routingHash is outside the slice of a hash child, because its range tree owns it.
 
 **Scheduling in the Worker.** The Worker does not use waves. When a step answer arrives, the Worker sends its
 frontier at once, grouped by partition. It coalesces for one microtask, so that answers that arrive together share
@@ -733,15 +801,19 @@ property test of section 4.2.18 uses it.
 The first read that fails makes the whole graph fail. The method throws, and returns no partial result.
 
 - **The error is the error of the read.** It keeps the class and the code that the partition or the client raised.
-  Examples: `partition_migrating`, `read_conflict`, `read_graph_item_not_found`, a projection error. The caller
-  handles the same codes as for the other methods.
+  Examples: `read_conflict`, `read_graph_item_not_found`, a projection error, and `partition_migrating` after the
+  retries. The caller handles the same codes as for the other methods.
 - **The error names the operation.** It gets the attribute `graphGet: { op, index? }`. `op` is the name of the
   operation. `index` is the position of the element in a `forEach`.
 - **The error carries `meta`** with the partitions that answered so far, as the errors of `transactGetItems` do
   (`withMetaSoFar`).
 - **One error.** When more than one read fails, the Worker throws the first failure that it sees. Then it sends no
   new step, and it ignores the answers of the steps in flight.
-- **No retry of a step.** The Worker sends each step one time. A transport error fails the graph.
+- **The Worker retries a step** with the retry policy of `getItem` (`#retryPolicy(true)`). It sends the step again
+  after `partition_migrating` and `protocol_version_unsupported`, until `partitionMigratingRetryDeadlineMs`. It also
+  sends the step again after a transient fault of the runtime, up to `retry.maxAttempts`. Every other error fails the
+  graph at once. A `transactGet` has the retries of `transactGetItems`, which do not cover `read_conflict` and
+  `pending_write`.
 - **`failurePolicy: "fail_fast"`** is a policy that the runtime already has. The step answer has no failure parts.
 - **A retry is the whole graph again.** It is always safe, because the graph is read-only. The caller decides from
   the code if a retry can succeed.
@@ -784,7 +856,7 @@ The rules:
   result in `given` can be older than the items that the retry reads (section 4.2.6). The operations in `given` join
   the ready set at the start.
 - **`retry`** is the same `ops`, with `given` set to each result that completed. A retry reads only what is missing.
-- **`FokosStd.graphGetItemsWithRetry`** sends `retry` again with backoff. It stops when the graph is complete, when
+- **`FokosDBStd.graphGetItemsWithRetry`** sends `retry` again with backoff. It stops when the graph is complete, when
   only `rejected` failures stay, or when the attempts run out.
 - **`apiGraphGetStep` changes to `failurePolicy: "collect"`**, with failure parts, as `apiBatchGetItems` has.
 
@@ -798,8 +870,15 @@ Milestones 1 to 3 have one limit: the bytes of one step answer, `MAX_PAYLOAD_BYT
 - The caller sends the graph again, or a smaller graph, for the `unprocessed` reads. From milestone 3, `retry` and
   `given` do this.
 
-Milestone 4 adds uniform limits for all steps, from the accumulated item count and the accumulated size of the graph.
-TODO: the values.
+Milestones 1 to 3 have no limit on these two numbers:
+
+- **The items that a query scans.** A query with a `filter` can scan its whole range in one handler call (section
+  4.2.7). A page of `queryItems` stops at 100,000 scanned items or at 100 MiB of scanned items.
+- **The elements of a `forEach`.** A `batchGetItems` call has at most 1,000 keys.
+
+Milestone 4 adds these two limits, and uniform limits for all steps, from the accumulated item count and the
+accumulated size of the graph. A limit that stops a query or a `forEach` in the middle needs a rule to continue the
+graph from that point. The result types of today cannot express such a stop. TODO: the values, and the rule.
 
 #### 4.2.16 Performance
 
@@ -816,9 +895,10 @@ examples. TODO: measure both.
 - **The main gain of milestone 2:** a chain inside one hash key completes in one `L_w`, at any depth. Examples are the
   order and its lines, or the post and its comments. The data model gets this when it puts related items under one
   hash key.
-- **Other local reads:** hash keys that share a leaf continue locally, because `ownerCheck` is exact. A promoted hash
-  key continues locally while the sort keys stay in the interval of the range partition.
-- **RPC count:** each wave sends at most one step to each partition.
+- **Other local reads:** hash keys that share a leaf continue locally, because the scope check is exact. A promoted hash
+  key continues locally while the sort keys stay in the interval of the range partition. The option
+  `boundaryRestriction` of a table keeps related sort keys in one range partition more often.
+- **RPC count:** each wave sends at most one step to each partition, without the retries.
 - **Bytes:** a derived value replaces the item that it comes from on the network (section 4.2.4).
 - **Learned routes:** each step answer carries the routing metadata of today. The topology cache then improves the
   grouping of the next step.
@@ -828,8 +908,8 @@ examples. TODO: measure both.
 | Invariant | Mechanism |
 | --- | --- |
 | The Worker evaluates no expression. | The partition of `from` computes each derived value (section 4.2.2). |
-| A partition continues only the reads that it owns. | `ownerCheck`, for the keys of its own shard group only. |
-| A partition continues during an import only with keys that it owns. | `read_source` runs the step on the source, and `ownerCheck` decides there. |
+| A partition continues only the reads in the scope of its call. | `call.owns` for a key, and also `call.ownedSliceEnd` for a query, for its own shard group only. |
+| A step during an import reads only rows that the source holds. | `read_source` runs the step on the source, and the scope is the slice of the partition that imports. |
 | A wave sends at most one step to each partition. | The Worker groups the ready set of the wave with `FokosShardingClient.plan`. |
 | One step answer stays under the RPC limit. | A read that does not fit is `unprocessed` (section 4.2.15). |
 | A query in a result is complete. | A query that does not fit is `unprocessed` as a whole (section 4.2.7). |
@@ -841,13 +921,31 @@ examples. TODO: measure both.
   must be the same.
 - Each milestone writes its own tests with its implementation. The tests cover the graph during a split, a
   promotion, and an import.
+- The tests of `forEach` have arrays of objects, of text, of text that holds JSON, of numbers, of booleans, and of
+  null. They also have an absent path and a value that is not an array.
+- The tests of milestone 2 have a query of a promoted hash key whose interval crosses a range boundary. The results
+  must hold the items of both range partitions.
+- A test makes a step fail one time with a transient fault. The graph must succeed.
+
+#### 4.2.19 The wire format
+
+The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-wire-protocol-version.md` apply:
+
+- The request type and the answer type of the step are in `protocol/fokosdb/`. `{ ref: "element" }` is a new member of
+  the expression trees in `protocol/fokosdb/expressions.ts`. The public graph types stay in `shared/`.
+- `PartitionWireOps` gets the entry `apiGraphGetStep`.
+- **Before the first stable release,** each milestone can change the step with no new protocol level.
+- **After the first stable release,** each milestone that changes the step raises the level, and the reader comes
+  first. For milestone 1, a release adds `apiGraphGetStep` to the partition, and the next release adds
+  `graphGetItems` to the client. Milestone 2 adds the downstream graph to the request. Milestone 3 adds the failure
+  parts to the answer. Each needs the same two releases.
 
 ## 5. Alternative Options
 
 - **Snapshot consistency across the whole graph** (`consistency: "snapshot"`). It costs too much, so the graph does
   not offer it. Each part of the graph that one partition completes in one handler call is already one snapshot. The
   design uses the method of `#readTransaction`: two reads, then a compare.
-  1. Phase 1 is the graph itself. Each step reports `hasPendingWrite`, `v`, and `maxDeletedV`, as
+  1. Phase 1 is the graph itself. Each step reports `hasPendingWrite`, `version`, and `maxDeletedV`, as
      `txReadForTransaction` does. A pending write aborts the graph with `pending_write`.
   2. Phase 2 is one parallel round to each partition that phase 1 touched. It reads each item again with a key-only
      projection, and runs each query again with a key-only projection.
@@ -879,6 +977,17 @@ A read-only operation has no locks, no idempotency token, and no unknown outcome
 It can use `read_source` during a migration, and the `read` admission tag. It can run on any node, in any order, any
 number of times. This lets a partition continue the graph without a correctness argument for each hop. The split
 follows `transactGetItems` and `transactWriteItems`.
+
+### Does a custom operation replace local continuation?
+
+No. A custom operation (`db.callPartition`) also runs a chain of reads in one partition, but the application must design
+it. The application writes the handler, deploys it in the partition, and selects the route key. The handler fails with
+`custom_operation_key_not_owned` when a key is in another partition, for example after a promotion.
+
+Local continuation needs no design by the caller. The caller gives the graph, and each partition finds the reads that it
+can run from the graph and from the keys in the scope of its call. The same graph stays correct after a split or a
+promotion: a read that is not local any more goes to the frontier. A graph that is only partly local also gets the gain
+for its local part.
 
 ### Why does the partition compute the derived values, and not the Worker?
 
