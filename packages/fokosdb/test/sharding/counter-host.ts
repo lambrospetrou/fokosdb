@@ -8,9 +8,12 @@ import {
 	type FokosShardingActions,
 	type FokosShardingHooks,
 	type FokosShardingRpc,
+	type FokosSpan,
+	type FokosStorageInterval,
 	type FokosStoragePosition,
 	fokosTopologyEntrypointFetch,
 } from "../../src/sharding/index-server.js";
+import { defaultRoutingHashSeedResolver, routingHashOf } from "../../src/sharding/hash-primitives.js";
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import type { FokosRouteContext } from "../../src/protocol/sharding/route-context.js";
 import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
@@ -65,6 +68,15 @@ export type CounterOps = {
 		req: { items: Array<{ hashKey: KeyBytes; amount: number }> };
 		res: { applied: CounterRow[]; failed: CounterFailure[] };
 	};
+	/**
+	 * A walk that writes: deletes the counters of an interval, and answers their keys. With
+	 * `afterSplit`, the walk waits before its first visit until this partition completed a split, so the
+	 * cutover comes between the plan and the visit.
+	 */
+	clear: {
+		req: { interval: FokosStorageInterval; afterSplit?: boolean };
+		res: { cleared: string[] };
+	};
 };
 
 /** One failed part of `incrementMany`: its target, its keys, and the partition that raised the error. */
@@ -83,6 +95,14 @@ type CounterRow = { key: string; val: number };
 
 /** A hash-only host uses no sort key. */
 const NO_SORT_KEY = KeyCodec.asKeyBytes(new Uint8Array());
+
+/** The interval of the one span of a walk. The tests cut each interval at a routingHash, never inside one. */
+function intervalOf(span: FokosSpan): FokosStorageInterval {
+	if (span.kind !== "interval") {
+		throw new Error("counter host: the span of a walk is an interval");
+	}
+	return span.interval;
+}
 
 /** Two rows in each migration page, so that a small split takes more than one page. */
 const PAGE_ROWS = 2;
@@ -167,6 +187,10 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 		return await this.fokos.dispatch("incrementMany", ctx, req);
 	}
 
+	async clear(ctx: FokosRouteContext<CounterPolicy>, req: CounterOps["clear"]["req"]): Promise<FokosEnvelope<CounterOps["clear"]["res"]>> {
+		return await this.fokos.dispatch("clear", ctx, req);
+	}
+
 	// ── The runtime RPCs ──────────────────────────────────────────────────────
 	// The runtime calls `fokosRpc` on the other partitions of this class.
 
@@ -230,6 +254,16 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 
 	private writeMeta(key: string, val: number): void {
 		this.ctx.storage.sql.exec("INSERT OR REPLACE INTO counter_meta (key, val) VALUES (?, ?)", key, val);
+	}
+
+	/** True when this partition is a router and all its children have their rows. */
+	private completedSplit(): boolean {
+		const { role, activeRepartition } = this.fokos.lifecycle();
+		return role === "router" && !activeRepartition;
+	}
+
+	private routingHashOf(key: string): Uint8Array {
+		return routingHashOf(KeyCodec.encode(key), this.fokos.routeContext().topology.shardGroup, defaultRoutingHashSeedResolver);
 	}
 
 	private keyCount(): number {
@@ -318,6 +352,41 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 						return { key: keys[i], val };
 					});
 					return { applied, failed: [] };
+				},
+			},
+			clear: {
+				footprint: (req) => [{ kind: "interval", interval: req.interval }],
+				execution: {
+					kind: "walk",
+					order: () => "asc",
+					split: (req, spans) => ({ ...req, interval: intervalOf(spans[0]) }),
+					walk: async ({ request, visits, local, forward }) => {
+						while (request.afterSplit && !this.completedSplit()) {
+							await scheduler.wait(10);
+						}
+						const cleared: string[] = [];
+						for (const visit of visits) {
+							const part = { interval: intervalOf(visit.spans[0]) };
+							cleared.push(...(visit.target === "local" ? await local(part) : await forward(visit, part)).cleared);
+						}
+						return { cleared };
+					},
+				},
+				whileMigrating: "throw",
+				local: (req) => {
+					const { start, end } = req.interval;
+					const keys = sql
+						.exec<CounterRow>("SELECT key, val FROM counters ORDER BY key")
+						.toArray()
+						.map((row) => row.key)
+						.filter((key) => {
+							const at = this.routingHashOf(key).toHex();
+							return at >= start.routingHash.toHex() && (end === null || at < end.routingHash.toHex());
+						});
+					for (const key of keys) {
+						sql.exec("DELETE FROM counters WHERE key = ?", key);
+					}
+					return { cleared: keys };
 				},
 			},
 		};

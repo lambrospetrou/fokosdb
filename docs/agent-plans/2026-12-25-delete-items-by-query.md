@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-12-25
 **Author:** Lambros Petrou
-**Status:** Nothing is built.
+**Status:** M1 is built.
 
 ## Table of contents
 
@@ -224,7 +224,7 @@ first.
 
 #### 4.2.2 The sharding runtime
 
-Three changes in `packages/fokosdb/src/sharding/runtime.ts`:
+Four changes in `packages/fokosdb/src/sharding/runtime.ts`:
 
 1. **`walk` accepts an operation that writes.** `needsReadOnly` is then false for each execution kind, so the field and
    its check go away. The rule that `whileMigrating: "read_source"` needs `readOnly` stays. The comments of
@@ -234,6 +234,10 @@ Three changes in `packages/fokosdb/src/sharding/runtime.ts`:
 3. **`visitsOf` and `forwardVisit` refuse a walk that is not `readOnly`,** with `sharding_operation_invalid`. The local
    function of `forwardVisit` has no epoch check, so after a cutover it could write a row that another partition owns.
    Neither method has a caller today.
+4. **`#walkPlans` applies the signals of the completed local visits also when the walk throws.** A visit commits before
+   the next one starts. Without this change, the error of a later visit drops the split check or the job that the
+   earlier write asked for. The signals also apply before the walk waits for a remote visit, so a restart during that
+   visit does not drop them.
 
 The four conditions of section 4.2.12 of `docs/agent-plans/2026-11-28-routing-by-footprint-and-execution.md` hold:
 
@@ -336,6 +340,9 @@ then decides:
 A walk or a client that keeps an error logs it with `console.warn`, with its `code` and its `error_id`. The error is
 not lost: the next page starts at the same place, and throws it when the cause is still there. This is different from a
 `fan_out`, where a failed part must fail the operation, because a `fan_out` has no cursor to report the part.
+
+When the walk keeps an error, the partition that raised it must not stay the raiser in the routing of the answer.
+`RouteCollector.build` puts the raiser first and always keeps it, and an answer has no raiser.
 
 `walkRangeVisits` and the new walk share the selection and the clip of the visits.
 
@@ -461,9 +468,9 @@ Its spec must decide these points:
 
 #### 4.2.13 Testing
 
-- **Runtime.** On the counter host: a walk that writes is accepted. `visitsOf` and `forwardVisit` refuse it. A
-  `read_source` operation that writes is still refused. A cutover between the plan and a local visit sends the write to
-  the new owner.
+- **Runtime.** On the counter host: a walk that writes is accepted. Its signals apply when a later visit fails.
+  `visitsOf` and `forwardVisit` refuse it. A `read_source` operation that writes is still refused. A cutover between
+  the plan and a local visit sends the write to the new owner.
 - **Partition.**
   - The filter, both directions, each limit, and an item with no sort key.
   - A visit of more than one chunk, with a lock, a limit, and a throw in a later chunk.

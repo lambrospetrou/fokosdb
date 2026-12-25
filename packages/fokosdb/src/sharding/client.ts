@@ -569,8 +569,9 @@ export class FokosShardingClient<TPolicy, Ops extends FokosOperationSpec> {
 				try {
 					return await call(target);
 				} catch (e) {
-					// Each miss is refused before any handler runs. A fallback that names the same partition
-					// again (the cut set is full) or that goes past the bound ends the fallback.
+					// The partition that raised the miss ran no handler. A walk that writes can have served other
+					// visits before it, and each of them is safe to repeat. A fallback that names the same
+					// partition again (the cut set is full) or that goes past the bound ends the fallback.
 					const fallback = this.#fallbacks.get(target);
 					const next = fallback?.next(e);
 					if (!fallback || !next) {

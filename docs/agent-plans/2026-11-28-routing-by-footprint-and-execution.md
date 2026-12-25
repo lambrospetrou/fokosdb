@@ -938,6 +938,8 @@ These tests are part of the design, and they are not built:
 
 #### 4.2.12 A walk that writes
 
+`docs/agent-plans/2026-12-25-delete-items-by-query.md` (section 4.2.2) builds it.
+
 A walk that writes is not built. `needsReadOnly` of `walk` in `EXECUTION_RULES` refuses it, and a later change lifts
 the rule with no change of the API. A walk that writes must:
 

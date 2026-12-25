@@ -215,7 +215,7 @@ export type FokosOperationGates<Req, Res> = {
 	 * "read_source": while this partition imports, run the same operation on the source partition.
 	 */
 	whileMigrating: FokosOperationWhileMigrating;
-	/** The operation never writes partitioned data. Required for `whileMigrating: "read_source"` and for a `walk`. */
+	/** The operation never writes partitioned data. Required for `whileMigrating: "read_source"`. */
 	readOnly?: boolean;
 	/** Opaque to the runtime. Passed to `hooks.admit`. */
 	admissionTag?: string;
@@ -310,7 +310,12 @@ export type FokosExecution<Req, Res, S extends FokosSpan = FokosSpan> =
 	  })
 	/**
 	 * The host visits the owners of one interval span in storage order, and owns the budget, the early
-	 * exit, and the folding of the answers. Read-only.
+	 * exit, and the folding of the answers.
+	 *
+	 * A walk can write. One visit then commits before the next one starts, so a walk that throws can leave
+	 * the writes of its earlier visits. The runtime or the caller can also run a visit again, so the local
+	 * effect of each visit must be safe to repeat. The runtime admits all the local visits of a plan before
+	 * the first one runs, and not again before a later one.
 	 */
 	| {
 			kind: "walk";
@@ -571,7 +576,7 @@ export interface FokosShardingHooks<TPolicy> {
 	admit?(input: {
 		op: string;
 		admissionTag?: string;
-		/** The spans of the part of the request that runs here. A walk gives its whole interval span. */
+		/** The spans of the part of the request that runs here. A walk gives each interval that it serves here. */
 		spans: readonly FokosSpan[];
 		/** Read on demand: it costs several storage reads, and a hook that ignores it pays nothing. */
 		lifecycle: FokosLifecycle;

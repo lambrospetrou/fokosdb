@@ -7,7 +7,7 @@ import { routingHashOf } from "../../src/sharding/hash-primitives.js";
 import { counterKey, makeCounterTable, stub } from "./counter-table.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
-import { itemSpan } from "../../src/sharding/storage-position.js";
+import { itemSpan, nextRoutingHash } from "../../src/sharding/storage-position.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 
 describe.concurrent("Sharding runtime — counter host", () => {
@@ -235,6 +235,66 @@ describe.concurrent("Sharding runtime — counter host", () => {
 		// One forward to the grandchild, which refused without routing, and one to the child.
 		expect(routed.routing.forwardCount).toBe(2);
 		expect(routed.routing.servedBy.map((n) => n.hashDepth)).toEqual([1]);
+		await table.settle();
+	});
+});
+
+describe.concurrent("Sharding runtime — a walk that writes", () => {
+	const KEYS = ["k-0", "k-1", "k-2", "k-3", "k-4"];
+
+	it("writes on every owner of the interval, one time for each row", async () => {
+		const table = makeCounterTable();
+		for (const key of KEYS) {
+			await table.increment(key);
+		}
+		await table.settle((n) => n[0].stats.role === "router");
+
+		const first = await table.clear();
+		expect(first.value.cleared.sort()).toEqual(KEYS);
+		expect(first.routing.forwardCount).toBe(4);
+		await table.settle();
+		// Each visit is safe to repeat.
+		expect((await table.clear()).value.cleared).toEqual([]);
+	});
+
+	it("sends the write to the new owners when a cutover comes between the plan and the local visit", async () => {
+		const table = makeCounterTable();
+		for (const key of KEYS.slice(0, 4)) {
+			await table.increment(key);
+		}
+		// The plan of this walk has one local visit. The next write splits the root before the walk runs it.
+		const clearing = table.clear({ afterSplit: true });
+		await table.increment(KEYS[4]);
+
+		const result = await clearing;
+		expect(result.value.cleared.sort()).toEqual(KEYS);
+		expect(result.routing.servedBy.filter((n) => n.role === "executed").every((n) => n.hashDepth === 1)).toBe(true);
+		// A stale visit deletes only old copies on the root, and the children keep the rows. `settle` finds them.
+		await table.settle((n) => n[0].stats.role === "router");
+	});
+
+	it("falls back after a hint to a partition without an identity", async () => {
+		const table = makeCounterTable();
+		for (const key of KEYS) {
+			await table.increment(key);
+		}
+		await table.settle((n) => n[0].stats.role === "router");
+		const routingHash = routingHashOf(KeyCodec.encode("k-1"), table.root.topology.shardGroup, testRoutingHashSeedResolver);
+		await runInDurableObject(stub(table.root.doName), (_instance, state) => {
+			const arena = HashTopology.create(1, 4, 0);
+			arena.updateFromHint(routingHash, 2);
+			new FokosShardingStore(state.storage).putHashArena(arena.toSnapshot());
+		});
+		await stub(table.root.doName)
+			.debugAbort()
+			.catch(() => {});
+
+		const end = nextRoutingHash(routingHash);
+		const result = await table.clear({ interval: { start: { routingHash }, end: end && { routingHash: end } } });
+
+		expect(result.value.cleared).toEqual(["k-1"]);
+		// One forward to the grandchild, which refused, and one to the child.
+		expect(result.routing.forwardCount).toBe(2);
 		await table.settle();
 	});
 });
