@@ -58,16 +58,24 @@ export function normalizeSkInterval(sort: SortKeyCondition | undefined, encode: 
 	}
 }
 
+/** True when no sort key can be inside `interval`. */
+export function isEmptySkInterval(interval: SkInterval): boolean {
+	const { start, end } = halfOpen(interval);
+	return start !== undefined && end !== undefined && KeyCodec.compare(start, end) >= 0;
+}
+
 /**
  * The storage interval of the sort keys of `hashKey` inside `interval`. An inclusive bound becomes a
  * half-open bound with `KeyCodec.after`: no key is between `k` and `after(k)`.
  */
 export function sortKeyStorageInterval(routingHash: RoutingHash, hashKey: KeyBytes, interval: SkInterval): FokosStorageInterval {
-	const { lower, upper } = interval;
-	return hashKeyInterval(
-		routingHash,
-		hashKey,
-		lower === undefined ? undefined : lower.inclusive ? lower.value : KeyCodec.after(lower.value),
-		upper === undefined ? undefined : upper.inclusive ? KeyCodec.after(upper.value) : upper.value,
-	);
+	const { start, end } = halfOpen(interval);
+	return hashKeyInterval(routingHash, hashKey, start, end);
+}
+
+function halfOpen({ lower, upper }: SkInterval): { start?: KeyBytes; end?: KeyBytes } {
+	return {
+		start: lower === undefined ? undefined : lower.inclusive ? lower.value : KeyCodec.after(lower.value),
+		end: upper === undefined ? undefined : upper.inclusive ? KeyCodec.after(upper.value) : upper.value,
+	};
 }

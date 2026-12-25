@@ -169,6 +169,37 @@ describe("operation rules", () => {
 		});
 	});
 
+	it("plans a fan_out interval inside one routingHash, and refuses one across routingHashes", async () => {
+		const { execution: _walk, ...scan } = validOps.scan;
+		const fanOut = {
+			...validOps,
+			scan: {
+				...scan,
+				execution: {
+					kind: "fan_out",
+					failurePolicy: "fail_fast",
+					split: (req: unknown) => req,
+					merge: (parts: { result: unknown }[]) => parts[0].result,
+				},
+			},
+		} as FokosOperations<Ops>;
+		await withRuntime(fanOut, async (runtime, root) => {
+			const at = (last: number) => {
+				const routingHash = new Uint8Array(8).fill(0x11);
+				routingHash[7] = last;
+				return routingHash;
+			};
+			const { value } = await runtime.dispatch("scan", root, { routingHash: at(0x11), end: at(0x12) });
+			expect(value.spans).toEqual([{ kind: "interval", interval: { start: { routingHash: at(0x11) }, end: { routingHash: at(0x12) } } }]);
+			await expect(runtime.dispatch("scan", root, { routingHash: at(0x11), end: at(0x13) })).rejects.toThrow(
+				fokosErrorWith("sharding_operation_invalid", { operation: "scan" }),
+			);
+			await expect(runtime.dispatch("scan", root, { routingHash: at(0x11), end: null })).rejects.toThrow(
+				fokosErrorWith("sharding_operation_invalid", { operation: "scan" }),
+			);
+		});
+	});
+
 	it("walks the last routingHash to the end of the table as an interval of one routingHash", async () => {
 		await withRuntime(validOps, async (runtime, root) => {
 			// The end of the table is the end of the last routingHash, so a descending walk is valid there.

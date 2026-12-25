@@ -145,6 +145,8 @@ import type { ConditionEvaluationResult } from "../shared/expression/runtime.js"
 import { SHARDING_INTERNAL_CODES, SHARDING_ROUTING_CODES } from "../sharding/errors.js";
 import { classifyBatchFailure } from "../shared/batch-failure.js";
 import { mergeBatchParts, withOffset } from "../shared/batch-merge.js";
+import type { GraphStepRequest } from "../protocol/fokosdb/graph.js";
+import { graphStepSpans, mergeGraphStep, runGraphStep, splitGraphStep } from "./graph-step.js";
 import { fitBatchResponse } from "../shared/batch-response.js";
 import type { GsiWriteEntriesRequest, GsiWriteEntriesResponse } from "../protocol/fokosdb/materialization.js";
 import { FOKOS_PROTOCOL_LEVEL } from "../protocol/sharding/level.js";
@@ -386,6 +388,10 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 	async apiBatchGetItems(ctx: FokosDBRouteContext, req: BatchGetItemsRpcRequest) {
 		return await this.#api("apiBatchGetItems", ctx, req);
+	}
+
+	async apiGraphGetStep(ctx: FokosDBRouteContext, req: GraphStepRequest) {
+		return await this.#api("apiGraphGetStep", ctx, req);
 	}
 	async apiBatchWriteItems(ctx: FokosDBRouteContext, req: BatchWriteItemsRpcRequest) {
 		return await this.#api("apiBatchWriteItems", ctx, req);
@@ -912,6 +918,19 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				readOnly: true,
 				admissionTag: "read",
 				local: (req) => this.batchGetLocal(req),
+			},
+			// A get is an item span, and a query is the interval of its sort keys. An owner gets all its reads
+			// in one sub-request. The first read that fails stops the step.
+			apiGraphGetStep: {
+				footprint: (req) => graphStepSpans(req, (hashKey) => this.fokos.routingHashForKey(hashKey)),
+				execution: { kind: "fan_out", failurePolicy: "fail_fast", split: splitGraphStep, merge: mergeGraphStep },
+				whileMigrating: "read_source",
+				readOnly: true,
+				admissionTag: "read",
+				local: (req) => {
+					const { reads, ...counts } = runGraphStep(req, this.#store, (hashKey) => this.fokos.routingHashForKey(hashKey));
+					return { reads, partitions: this.answered(counts) };
+				},
 			},
 			// The handler checks the size of the partition itself, so a partition above its cap still
 			// applies the deletes of a batch: the admission tag is one that `admit` allows.

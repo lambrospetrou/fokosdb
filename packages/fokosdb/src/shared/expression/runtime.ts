@@ -3,11 +3,14 @@ import { materializedPlanBindings } from "./bindings.js";
 import { ExpressionError } from "./errors.js";
 import { decodeProjectedRow } from "./projection.js";
 import type { ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
+import type { SqlMetrics } from "../../protocol/fokosdb/items.js";
 import { tryOne } from "../sql-cursor.js";
 import {
 	composeConditionStatement,
+	composeElementsStatement,
 	composeProjectionStatement,
 	type CompiledConditionPlan,
+	type CompiledElementsPlan,
 	type CompiledProjectionPlan,
 	type CompiledUpdatePlan,
 } from "./plan.js";
@@ -51,7 +54,7 @@ export type UpdateProbeResult = {
  */
 const SQLITE_EVALUATION_FAILURE = /: SQLITE_(ERROR|TOOBIG)$/;
 
-function asEvaluationFailure(error: unknown): never {
+export function asEvaluationFailure(error: unknown): never {
 	if (error instanceof ExpressionError) {
 		throw error;
 	}
@@ -124,6 +127,37 @@ export function readProjectedItem(
 			rowsRead: cursor.rowsRead,
 			rowsWritten: cursor.rowsWritten,
 		};
+	} catch (error) {
+		asEvaluationFailure(error);
+	}
+}
+
+/**
+ * Reads the elements of one array of one item, in the order of the array, and gives each row to
+ * `consumer` until it returns false. The parameters are the parameters of a projected point read.
+ */
+export function readItemElements(
+	storage: DurableObjectStorage,
+	plan: CompiledElementsPlan,
+	hashKey: KeyBytes,
+	sortKey: KeyBytes,
+	routingHash: RoutingHash,
+	consumer: (row: ProjectedWireRow) => boolean,
+): SqlMetrics {
+	try {
+		const cursor = storage.sql.exec<Record<string, SqlStorageValue>>(
+			composeElementsStatement(plan),
+			...materializedPlanBindings(plan, "pool"),
+			hashKey,
+			sortKey,
+			routingHash,
+		);
+		for (const row of cursor) {
+			if (!consumer(decodeProjectedRow(row, plan.valueSql.length))) {
+				break;
+			}
+		}
+		return { rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten };
 	} catch (error) {
 		asEvaluationFailure(error);
 	}

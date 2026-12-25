@@ -473,6 +473,8 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	transact_execution_mode_invalid: "k7nq3d",
 	query_queries_empty: "k44ag9",
 	query_limit_invalid: "k4g8z5",
+	/** The operations of a `graphGetItems` request are not a valid graph. */
+	read_graph_invalid: "hn4km5",
 	query_max_response_bytes_invalid: "xytewt",
 	query_select_invalid: "k6wmvn",
 	query_projection_with_count: "xyz9jz",
@@ -517,6 +519,14 @@ export const UNPROCESSABLE_CODES = defineCodes("FokosUnprocessableError", "calle
 	update_ttl_invalid: "r4tm8w",
 	/** SQLite could not evaluate an expression on the data of the item. `attributes.expressionCode` is `runtime_capability`. */
 	expression_evaluation_failed: "sqh2wu",
+	/** A `path` of a value or of a `forEach` of `graphGetItems` is absent, with `onMissing: "fail"`. */
+	read_graph_missing_path: "sr39h6",
+	/** A `get` of `graphGetItems` with `onNotFound: "fail"` found no item. */
+	read_graph_item_not_found: "5x5mjp",
+	/** The value at the `path` of a `forEach` of `graphGetItems` is not an array. */
+	for_each_not_array: "rhz8h5",
+	/** A key or a sort-key operand of `graphGetItems` from an item is not text or bytes. */
+	read_graph_key_type_invalid: "pcfxry",
 	/** A key of the local API of a custom operation is outside the scope of the call. */
 	custom_operation_key_not_owned: "rvvpdg",
 	/** A custom operation threw an error that is not a FokosError. `attributes` has `operation` and `message`. */

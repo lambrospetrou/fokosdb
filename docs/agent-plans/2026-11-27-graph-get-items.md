@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-11-27
 **Author:** Lambros Petrou
-**Status:** Nothing is built.
+**Status:** Milestone 1 is built.
 **Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 References:
@@ -498,7 +498,9 @@ the item of `from`. When the elements are the keys themselves, the value is `{ e
    reason `skip_if`, and the values do not run.
 2. The partition computes the values. When a key is NULL, the element is `skipped` with the reason `null_key`. An
    absent path gives NULL, so an element without `$.id` gives `null_key`. A path of an element that is not an object
-   or an array is also absent. Thus `element("$.id")` over the element `"cloudflare"` gives `null_key`.
+   or an array is also absent. Thus `element("$.id")` over the element `"cloudflare"` gives `null_key`. This applies to
+   a path alone. `sqlite.concat` reads an absent argument as empty text, so
+   `concat(lit("post#"), element("$.id"))` gives the key `"post#"`. Use `skipElementIf` to skip such an element.
 3. When a key is not text or bytes, the read fails with `read_graph_key_type_invalid`. When the key breaks another key
    rule, it fails with the code of that rule, for example `hash_key_empty` or `hash_key_too_large`. The error names
    the element.
@@ -612,8 +614,9 @@ request runs on the partition during that call. Milestones 1 to 3 set no limit o
   of one query in the order of the query, and cuts them at `limit`. The range partitions read in parallel, so a query
   across `n` range partitions reads at most `n × limit` items to return `limit`.
 - When the items of a query do not fit in the step answer, the query is `unprocessed` with `response_too_large`
-  (section 4.2.15). When one part of a query is `unprocessed`, the `merge` marks the whole query `unprocessed`. A
-  query never returns a part of its items.
+  (section 4.2.15). When one part of a query is `unprocessed`, the `merge` marks the whole query `unprocessed`, but
+  not when the parts before it already hold `limit` items. A split of the hash key adds such a part, and it must not
+  stop a query that gave a result before. A query never returns a part of its items.
 
 #### 4.2.8 `transactGet`
 
@@ -862,7 +865,9 @@ The rules:
 
 #### 4.2.15 Limits
 
-Milestones 1 to 3 have one limit: the bytes of one step answer, `MAX_PAYLOAD_BYTES_PER_BATCH` (24 MiB).
+Milestones 1 to 3 have one limit of their own: the bytes of one step answer, `MAX_PAYLOAD_BYTES_PER_BATCH` (24 MiB).
+The limits of the expression engine also apply to each read. Its result columns and the distinct values that its
+dependents take from it are at most 48 together (`EXPRESSION_LIMITS.projectionEntries`).
 
 - A partition adds each read to its answer while the answer stays inside the limit.
 - A read that does not fit is `unprocessed` with `response_too_large`. Its dependents are `unprocessed` with

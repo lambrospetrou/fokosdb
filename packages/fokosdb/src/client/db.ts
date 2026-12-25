@@ -54,6 +54,8 @@ import type {
 	BatchWriteItemsResult,
 } from "../shared/batch-api-types.js";
 import { isRpcTooLarge } from "../shared/batch-failure.js";
+import type { GraphGetItemsOptions, GraphGetItemsResult, GraphOp } from "../shared/graph/types.js";
+import { executeGraph } from "./graph-get-items.js";
 import type { CallPartitionOptions, CallPartitionResult, FokosCustomOperationSpec } from "../shared/custom-operation-types.js";
 import {
 	appendPageItems,
@@ -817,6 +819,25 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	 */
 	async batchWriteItems(opts: BatchWriteItemsOptions): Promise<BatchWriteItemsResult> {
 		return await withFokosErrors(async () => await this.#batchWriteItems(opts));
+	}
+
+	/**
+	 * Reads a graph of operations, where a key of one operation can come from the item of another. It
+	 * answers each operation by its name. Each item is strongly consistent, except an item of a GSI query,
+	 * and the graph is not one snapshot. A read again of one partition call follows the retries of
+	 * `getItem`. The first operation that fails throws, and `attributes.graphGet` of the error names it.
+	 */
+	async graphGetItems<Ops extends Record<string, GraphOp>>(opts: GraphGetItemsOptions<Ops>): Promise<GraphGetItemsResult<Ops>> {
+		return (await withFokosErrors(
+			async () =>
+				await executeGraph(opts, {
+					limits: this.#limits,
+					partitions: (index) => (index === undefined ? this.#partitions : this.#gsiClient(index)),
+					retryPolicy: () => this.#retryPolicy(true),
+					transactGetItems: async (items) => await this.#transactGetItems({ items }),
+					errorWithMeta: withMetaSoFar,
+				}),
+		)) as GraphGetItemsResult<Ops>;
 	}
 
 	/**

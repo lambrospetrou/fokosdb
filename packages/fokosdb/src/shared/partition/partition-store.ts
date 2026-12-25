@@ -26,14 +26,27 @@ import type {
 	ProjectedWireRow,
 	ProjectionExpression,
 	QueryExpressions,
+	StepArray,
+	StepColumn,
 	UpdateExpression,
 } from "../../protocol/fokosdb/expressions.js";
-import { conditionPlanOf, projectionPlanOf, queryPlanOf, updatePlanOf } from "../expression/request-plans.js";
+import {
+	conditionPlanOf,
+	projectionPlanOf,
+	queryPlanOf,
+	stepArrayPlanOf,
+	stepGetPlanOf,
+	stepQueryPlanOf,
+	updatePlanOf,
+	type StepQueryExpressions,
+} from "../expression/request-plans.js";
 import { materializedPlanBindings } from "../expression/bindings.js";
 import { decodeProjectedRow } from "../expression/projection.js";
 import {
+	asEvaluationFailure,
 	evaluateConditionPlan,
 	probeUpdatePlan,
+	readItemElements,
 	readProjectedItem,
 	type ConditionEvaluationResult,
 	type ProjectedReadResult,
@@ -1098,6 +1111,22 @@ export class PartitionStore implements ItemSource {
 		return withExpressionErrors(() => readProjectedItem(this.#storage, projectionPlanOf(projection), hk, sk, routingHash));
 	}
 
+	/** The computed columns of one item, for a get of a graph step. */
+	getItemColumns(columns: readonly StepColumn[], routingHash: RoutingHash, hk: KeyBytes, sk: KeyBytes): ProjectedReadResult {
+		return withExpressionErrors(() => readProjectedItem(this.#storage, stepGetPlanOf(columns), hk, sk, routingHash));
+	}
+
+	/** Gives the computed columns of each element of one array of one item to `consumer`, until it returns false. */
+	scanItemArray(
+		array: StepArray,
+		routingHash: RoutingHash,
+		hk: KeyBytes,
+		sk: KeyBytes,
+		consumer: (row: ProjectedWireRow) => boolean,
+	): SqlMetrics {
+		return withExpressionErrors(() => readItemElements(this.#storage, stepArrayPlanOf(array), hk, sk, routingHash, consumer));
+	}
+
 	probeUpdate(update: UpdateExpression, routingHash: RoutingHash, hk: KeyBytes, sk: KeyBytes): UpdateProbeResult {
 		return withExpressionErrors(() => probeUpdatePlan(this.#storage, updatePlanOf(update), hk, sk, routingHash));
 	}
@@ -1735,6 +1764,19 @@ export class PartitionStore implements ItemSource {
 		const { sql, params } = queryScanStatement({ ...opts, plan });
 		const hk = opts.hk;
 		return this.#feedCandidates(sql, params, opts.select, plan, () => hk, consumer);
+	}
+
+	/** The scan of a query of a graph step. It gives each candidate to `consumer` as `scanQueryPage` does, with its columns. */
+	scanQueryColumns(opts: RangeScanBounds & { limit: number; plan: StepQueryExpressions }, consumer: QueryCandidateConsumer): SqlMetrics {
+		return withExpressionErrors(() => {
+			const plan = stepQueryPlanOf(opts.plan, this.#gsiSortKey());
+			const { sql, params } = queryScanStatement({ ...opts, select: "projection", plan });
+			try {
+				return this.#feedCandidates(sql, params, "projection", plan, () => opts.hk, consumer);
+			} catch (error) {
+				asEvaluationFailure(error);
+			}
+		});
 	}
 
 	/**

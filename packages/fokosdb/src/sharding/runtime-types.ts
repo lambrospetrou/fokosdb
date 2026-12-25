@@ -134,7 +134,8 @@ export type FokosSpan<D = unknown> =
 		| { kind: "position"; position: FokosStoragePosition }
 		/**
 		 * A half-open storage interval. `hashKeyInterval` builds the interval of one hash key. A `walk` plans
-		 * an interval across routingHashes in ascending order only.
+		 * an interval across routingHashes in ascending order only. A `fan_out` plans an interval inside one
+		 * routingHash only.
 		 */
 		| { kind: "interval"; interval: FokosStorageInterval }
 	) & {
@@ -258,6 +259,8 @@ export type FokosPartFailure<Req> = { target: FokosPartitionRef | "local"; reque
 type FokosFanOutBase<Req, S extends FokosSpan> = {
 	/**
 	 * Each owner gets one sub-request with all its spans, and one owner can apply before another fails.
+	 * An interval span can have more than one owner. Each owner then gets the parts of the interval that
+	 * it serves: one or more disjoint spans with the same footprint index.
 	 * The runtime or the caller can then retry a sub-request, so the local effect of each span must be
 	 * safe to repeat. A request whose footprint has no spans names no owner: the partition that gets it
 	 * runs the handler.

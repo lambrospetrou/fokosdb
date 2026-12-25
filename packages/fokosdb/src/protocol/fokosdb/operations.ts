@@ -4,6 +4,7 @@
  * its answer are part of the wire format.
  */
 import type { FokosProtocolField } from "../sharding/level.js";
+import type { GraphStepRequest, GraphStepResponse } from "./graph.js";
 import type { FokosInspectRequest, FokosInspectResponse } from "./inspect.js";
 import type {
 	BatchGetItemsRpcRequest,
@@ -67,6 +68,8 @@ export type PartitionWireOps = {
 	apiScanItems: { req: ScanItemsRpcRequest; res: ScanItemsRpcResponse };
 	apiBatchGetItems: { req: BatchGetItemsRpcRequest; res: BatchGetItemsRpcResponse };
 	apiBatchWriteItems: { req: BatchWriteItemsRpcRequest; res: BatchWriteItemsRpcResponse };
+	/** Runs the reads of one step of `graphGetItems`. */
+	apiGraphGetStep: { req: GraphStepRequest; res: GraphStepResponse };
 	/** Runs the custom operation `name`. The registry holds it as `custom.<name>`. */
 	apiCustom: { req: CustomOperationRpcRequest; res: CustomOperationRpcResponse };
 	gsiWriteEntries: { req: GsiWriteEntriesRequest; res: GsiWriteEntriesResponse };

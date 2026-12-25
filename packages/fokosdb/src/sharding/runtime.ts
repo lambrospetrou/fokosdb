@@ -258,17 +258,21 @@ type IntervalSpan = {
 	footprintIndex: number;
 };
 
-/** The point spans of a request that resolved to one remote target. They share one resolution. */
-type RemoteVisit = { resolution: RemoteResolution; spans: PointSpan[] };
-/** The point spans of a request by target, as `#planPoints` builds them. `remote` is keyed by partition ID. */
-type PointPlan = {
-	local: PointSpan[];
+/** The spans of a request that resolved to one remote target. They share one resolution. */
+type RemoteVisit = { resolution: RemoteResolution; spans: NormalizedSpan[] };
+/**
+ * The spans of a request by target, as `#planSpans` builds them. `remote` is keyed by partition ID. An
+ * interval span over a range tree is one part for each segment of the tree, so one target can hold more
+ * than one part of the same span. The parts are disjoint and have the footprint index of the span.
+ */
+type SpanPlan = {
+	local: NormalizedSpan[];
 	remote: Map<string, RemoteVisit>;
 	/** The ownership epoch when the plan was made. A local run checks it (`#assertEpoch`). */
 	epoch: number;
 };
 /** The spans of one routingHash that have a Bloom hit, each with its own resolution. */
-type BloomRoutingHash = { routingHash: RoutingHash; spans: Array<{ span: PointSpan; resolution: RemoteResolution }> };
+type BloomRoutingHash = { routingHash: RoutingHash; spans: Array<{ span: NormalizedSpan; resolution: RemoteResolution }> };
 /** Where the spans of a `one_owner` request go. `many` is a set that is local and remote, or on two remote targets. */
 type OneOwnerResolution = { kind: "local"; epoch: number } | { kind: "remote"; resolution: RemoteResolution } | { kind: "many" };
 type FanOutParts = Array<FokosPart<unknown, unknown> | FokosPartFailure<unknown>>;
@@ -325,7 +329,7 @@ const EXECUTION_RULES: {
 	};
 } = {
 	one_owner: { readSource: true, needsReadOnly: false, spanKinds: ["item", "position", "hash_key"] },
-	fan_out: { readSource: true, needsReadOnly: false, spanKinds: ["item", "position", "hash_key"] },
+	fan_out: { readSource: true, needsReadOnly: false, spanKinds: ["item", "position", "hash_key", "interval"] },
 	walk: { readSource: true, needsReadOnly: true, spanKinds: ["interval"] },
 	local: { readSource: false, needsReadOnly: false, spanKinds: [] },
 };
@@ -550,7 +554,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				// A `fan_out` router builds new sub-requests with `split` and a new answer with `merge`, so it
 				// converts the request up to its own level first, and the merged answer down at the end.
 				return await runAtLevel(routedDescriptor(compiled).levelSteps ?? [], collector.level, req, (r) =>
-					this.#runFanOut(op, compiled, pointSpans(spans), r, collector, scope),
+					this.#runFanOut(op, compiled, spans, r, collector, scope),
 				);
 			case "walk":
 				return scope.kind === "owned"
@@ -577,7 +581,14 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			if (!allowed.includes(span.kind)) {
 				throw invalidSpan(op, compiled.kind, span.kind);
 			}
-			spans.push(this.#normalizeSpan(op, span, footprintIndex));
+			const normalized = this.#normalizeSpan(op, span, footprintIndex);
+			if (compiled.kind === "fan_out" && normalized.kind === "interval" && normalized.interval === null) {
+				throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
+					message: "a fan_out plans an interval inside one routingHash only",
+					attributes: { operation: op },
+				});
+			}
+			spans.push(normalized);
 		}
 		if (compiled.kind === "walk") {
 			if (spans.length !== 1) {
@@ -812,34 +823,28 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		return await this.#forwardOneOwner(op, compiled, spans, req, owner.resolution, collector, scope, retries + 1);
 	}
 
-	// ═══ the point planner, the forward, and the miss ladder ════════════════
+	// ═══ the span planner, the forward, and the miss ladder ═════════════════
 
-	/** The plan of the point spans of a request, in the scope of the execution. */
-	#plan(op: string, spans: readonly PointSpan[], opts: ResolveOptions, scope: ExecutionScope): PointPlan {
-		return scope.kind === "owned" ? this.#planPoints(op, spans, opts) : this.#planInCallerSlice(op, spans, scope.slice);
+	/** The plan of the spans of a request, in the scope of the execution. */
+	#plan(op: string, spans: readonly NormalizedSpan[], opts: ResolveOptions, scope: ExecutionScope): SpanPlan {
+		return scope.kind === "owned" ? this.#planSpans(op, spans, opts) : this.#planInCallerSlice(op, spans, scope.slice);
 	}
 
 	/**
-	 * Resolves each point span, and groups the remote spans by their target. When a span has a Bloom
-	 * hit, the speculation guard runs before the spans are grouped.
+	 * Resolves each span, and groups the remote spans by their target. When a span has a Bloom hit, the
+	 * speculation guard runs before the spans are grouped. In the hash tree, an interval span has one
+	 * owner, the owner of its start, because it is inside one routingHash. In a range tree, the frontier
+	 * planner gives its parts.
 	 */
-	#planPoints(op: string, spans: readonly PointSpan[], opts: ResolveOptions): PointPlan {
-		const plan: PointPlan = { local: [], remote: new Map(), epoch: this.#ownershipEpoch };
+	#planSpans(op: string, spans: readonly NormalizedSpan[], opts: ResolveOptions): SpanPlan {
+		const plan: SpanPlan = { local: [], remote: new Map(), epoch: this.#ownershipEpoch };
 		// The spans with a Bloom hit wait for the guard, by routingHash. The filter answers for a whole
 		// routingHash, so the spans of one routingHash always go to one place.
 		let bloomHits: Map<string, BloomRoutingHash> | undefined;
-		const view = this.#routerView();
-		for (const span of spans) {
-			const resolution = this.#resolvePosition(span.position, opts, view);
-			if (resolution.kind === "out_of_range") {
-				throw misrouted(op, span.kind === "position" ? "position outside this partition" : "key outside this partition");
-			}
-			if (span.kind === "hash_key") {
-				this.#assertHashKeyRoute(op, resolution);
-			}
+		const add = (span: NormalizedSpan, resolution: OwnedResolution) => {
 			if (!isBloomHit(resolution)) {
 				addToPlan(plan, span, resolution);
-				continue;
+				return;
 			}
 			bloomHits ??= new Map();
 			const id = span.position.routingHash.toHex();
@@ -849,11 +854,37 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 				bloomHits.set(id, hit);
 			}
 			hit.spans.push({ span, resolution });
+		};
+		const view = this.#routerView();
+		const inRangeTree = this.identity().kind === "range";
+		for (const span of spans) {
+			const resolution = this.#resolvePosition(span.position, opts, view);
+			if (resolution.kind === "out_of_range") {
+				throw misrouted(op, span.kind === "position" ? "position outside this partition" : "key outside this partition");
+			}
+			if (span.kind === "hash_key") {
+				this.#assertHashKeyRoute(op, resolution);
+			}
+			if (span.kind === "interval" && (inRangeTree || (resolution.kind === "remote" && resolution.via !== "hash"))) {
+				for (const { part, resolution: partResolution } of this.#planIntervalParts(op, span, opts.bloom)) {
+					add(part, partResolution);
+				}
+				continue;
+			}
+			add(span, resolution);
 		}
 		if (bloomHits) {
 			this.#guardBloomHits(bloomHits, plan, view.router);
 		}
 		return plan;
+	}
+
+	/** The parts of an interval span over a range tree, each with the resolution of its target. */
+	#planIntervalParts(op: string, span: IntervalSpan, bloom: boolean): Array<{ part: IntervalSpan; resolution: OwnedResolution }> {
+		return this.#planInterval(op, span, "asc", bloom).map(({ part, visit, hint }) => ({
+			part,
+			resolution: visit.target === "local" ? LOCAL : { ...hint, kind: "remote", target: visit.target, speculative: visit.speculative },
+		}));
 	}
 
 	/**
@@ -862,15 +893,24 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * partition are stale copies or already collected. A range or promoted-routingHash caller slice is
 	 * itself inside a range tree, so only a hash-child caller can reach one. Every other span runs here.
 	 */
-	#planInCallerSlice(op: string, spans: readonly PointSpan[], slice: FokosSlice): PointPlan {
+	#planInCallerSlice(op: string, spans: readonly NormalizedSpan[], slice: FokosSlice): SpanPlan {
 		const topology = this.identity().topology;
-		const plan: PointPlan = { local: [], remote: new Map(), epoch: this.#ownershipEpoch };
+		const plan: SpanPlan = { local: [], remote: new Map(), epoch: this.#ownershipEpoch };
 		for (const span of spans) {
 			const { routingHash } = span.position;
 			if (!sliceIncludesPosition(slice, routingHash, span.position, topology)) {
 				throw misrouted(op, "key outside the caller slice");
 			}
+			if (span.kind === "interval" && slice.kind === "range" && endCmp(span.interval!.end, slice.end) > 0) {
+				throw misrouted(op, "interval outside the caller slice");
+			}
 			const promoted = slice.kind === "hash_child" && this.#store.hasTerminalRouteOverride(routingHash);
+			if (promoted && span.kind === "interval") {
+				for (const { part, resolution } of this.#planIntervalParts(op, span, false)) {
+					addToPlan(plan, part, resolution);
+				}
+				continue;
+			}
 			const resolution = promoted ? this.#rangeOwner(routingHash, span.position, "override", false, true) : LOCAL;
 			if (span.kind === "hash_key") {
 				this.#assertHashKeyRoute(op, resolution);
@@ -881,7 +921,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	}
 
 	/**
-	 * The speculation guard of a point plan. It keeps a Bloom hit only when the hit cannot split the
+	 * The speculation guard of a span plan. It keeps a Bloom hit only when the hit cannot split the
 	 * spans of one owner over two sub-requests.
 	 *
 	 * Why. The owner of a key must receive all its keys of this request in one sub-request: `txCommit`
@@ -919,7 +959,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * - When the commit has only `alice` keys, no other routingHash shares `local`. The Bloom hit stays,
 	 *   and a true positive saves the forwards to the range owner.
 	 */
-	#guardBloomHits(bloomHits: Map<string, BloomRoutingHash>, plan: PointPlan, router: boolean): void {
+	#guardBloomHits(bloomHits: Map<string, BloomRoutingHash>, plan: SpanPlan, router: boolean): void {
 		const owners: Array<{ hit: BloomRoutingHash; owner: OwnedResolution; id: string }> = [];
 		const routingHashesAt = new Map<string, number>();
 		for (const hit of bloomHits.values()) {
@@ -939,7 +979,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	}
 
 	/**
-	 * One forward of the point spans of one visit. On a cache miss it forgets the hint and the node of
+	 * One forward of the spans of one visit. On a cache miss it forgets the hint and the node of
 	 * the target, and gives the executor the options to plan the spans of the visit again. The executor
 	 * decides what the new plan means. Every error that starts a fallback comes before any handler ran
 	 * on the target.
@@ -947,7 +987,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	async #forwardVisit(
 		op: string,
 		compiled: CompiledOperation,
-		visit: { resolution: RemoteResolution; spans: readonly PointSpan[] },
+		visit: { resolution: RemoteResolution; spans: readonly NormalizedSpan[] },
 		req: unknown,
 		collector: RouteCollector,
 		retries: number,
@@ -1016,7 +1056,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	async #runFanOut(
 		op: string,
 		compiled: CompiledOperation,
-		spans: readonly PointSpan[],
+		spans: readonly NormalizedSpan[],
 		req: unknown,
 		collector: RouteCollector,
 		scope: ExecutionScope,
@@ -1092,7 +1132,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		op: string,
 		compiled: CompiledOperation,
 		req: unknown,
-		plan: PointPlan,
+		plan: SpanPlan,
 		remote: RemoteVisit[],
 		collector: RouteCollector,
 		retries: number,
@@ -3659,7 +3699,7 @@ function isBloomHit(resolution: Resolution): resolution is RemoteResolution {
 	return resolution.kind === "remote" && resolution.via === "bloom";
 }
 
-function addToPlan(plan: PointPlan, span: PointSpan, resolution: OwnedResolution): void {
+function addToPlan(plan: SpanPlan, span: NormalizedSpan, resolution: OwnedResolution): void {
 	if (resolution.kind === "local") {
 		plan.local.push(span);
 		return;

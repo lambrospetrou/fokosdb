@@ -59,6 +59,8 @@ type AnalysisContext = {
 	literalBytes: number;
 	requiredColumns: Set<ExpressionRequiredColumn>;
 	expressionContext: ExpressionContext;
+	/** True when `{ ref: "element" }` is a value of the expression. */
+	element: boolean;
 };
 
 export function analyzeExpressionValue(expression: unknown, expressionContext: ExpressionContext = "condition"): ExpressionValueAnalysis {
@@ -93,12 +95,7 @@ export function validateUpdateExpression(expression: unknown): UpdateExpressionA
  * type is bytes fails, with the rule of an update value.
  */
 export function validateProjectionExpression(expression: unknown, options: { jsonDocument?: boolean } = {}): ProjectionExpressionAnalysis {
-	if (!Array.isArray(expression) || expression.length === 0) {
-		throw new ExpressionError("invalid_ast", "projection must contain at least one entry");
-	}
-	if (expression.length > EXPRESSION_LIMITS.projectionEntries) {
-		throw new ExpressionError("complexity_limit", "projection entry limit exceeded");
-	}
+	assertEntries(expression);
 	const context = createContext("projection");
 	const names = new Set<string>();
 	for (const entry of expression) {
@@ -115,6 +112,50 @@ export function validateProjectionExpression(expression: unknown, options: { jso
 		names.add(name);
 	}
 	return { names: [...names], requiredColumns: requiredColumnsFrom(context) };
+}
+
+/**
+ * Validates the columns of a graph step read. One analysis context serves the whole list, as for a
+ * projection. With `element`, a column can read the current element of an array.
+ */
+export function validateStepColumns(columns: unknown, options: { element?: boolean } = {}): ProjectionExpressionAnalysis {
+	assertEntries(columns);
+	const context = createContext("projection");
+	context.element = options.element === true;
+	for (const column of columns) {
+		assertNode(column, "invalid column");
+		if (Object.hasOwn(column, "when")) {
+			assertFields(column, "when");
+			analyzeColumnCondition(column.when, context);
+		} else if (Object.hasOwn(column, "storedData")) {
+			assertFields(column, "storedData");
+			context.requiredColumns.add("data_kind");
+			context.requiredColumns.add("data");
+		} else {
+			assertFields(column, "expr", undefined, "unless");
+			analyzeValue(column.expr, 1, context);
+			if (column.unless !== undefined) {
+				analyzeColumnCondition(column.unless, context);
+			}
+		}
+	}
+	return { names: columns.map((_, index) => String(index)), requiredColumns: requiredColumnsFrom(context) };
+}
+
+/** The result of a condition stays in the statement, so the condition of a column has the rules of a filter. */
+function analyzeColumnCondition(condition: unknown, context: AnalysisContext): void {
+	context.expressionContext = "filter";
+	analyzeCondition(condition, 1, context);
+	context.expressionContext = "projection";
+}
+
+function assertEntries(expression: unknown): asserts expression is readonly unknown[] {
+	if (!Array.isArray(expression) || expression.length === 0) {
+		throw new ExpressionError("invalid_ast", "projection must contain at least one entry");
+	}
+	if (expression.length > EXPRESSION_LIMITS.projectionEntries) {
+		throw new ExpressionError("complexity_limit", "projection entry limit exceeded");
+	}
 }
 
 function projectionEntryName(entry: Record<string, unknown>): string {
@@ -141,7 +182,7 @@ function projectionEntryName(entry: Record<string, unknown>): string {
 }
 
 function createContext(expressionContext: ExpressionContext = "condition"): AnalysisContext {
-	return { operatorsAndFunctions: 0, literalBytes: 0, requiredColumns: new Set(), expressionContext };
+	return { operatorsAndFunctions: 0, literalBytes: 0, requiredColumns: new Set(), expressionContext, element: false };
 }
 
 function requiredColumnsFrom(context: AnalysisContext): readonly ExpressionRequiredColumn[] {
@@ -510,6 +551,16 @@ function analyzeReferenceNode(expression: Record<string, unknown>, context: Anal
 				return dataValue;
 			}
 			validateReadJsonPath(expression.path);
+			return dataPathValue;
+		case "element":
+			if (!context.element) {
+				throw new ExpressionError("invalid_ast", "an element reference is valid only in a forEach");
+			}
+			context.requiredColumns.add("data_kind");
+			context.requiredColumns.add("data");
+			if (hasPath) {
+				validateReadJsonPath(expression.path);
+			}
 			return dataPathValue;
 		default:
 			throw new ExpressionError("invalid_ast", "unknown expression reference");
