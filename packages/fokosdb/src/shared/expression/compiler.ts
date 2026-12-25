@@ -39,9 +39,10 @@ import {
 	getOperationDefinition,
 	matchesContext,
 } from "./operation-registry.js";
-import { parentJsonPath, validateWriteJsonPath } from "./path.js";
+import { parentJsonPath, validateReadJsonPath, validateWriteJsonPath } from "./path.js";
 import {
 	composeConditionStatement,
+	composeElementsStatement,
 	composeProjectionStatement,
 	composeQueryStatement,
 	composeUpdateProbeStatement,
@@ -59,6 +60,7 @@ import {
 	UPDATE_PLAN_VERSION,
 	UPDATE_STORED_TTL_SQL,
 	type CompiledConditionPlan,
+	type CompiledElementsPlan,
 	type CompiledProjectionPlan,
 	type CompiledQueryPlan,
 	type CompiledUpdatePlan,
@@ -67,8 +69,10 @@ import {
 } from "./plan.js";
 import {
 	EXPRESSION_REQUIRED_COLUMNS,
+	type ProjectionExpressionAnalysis,
 	validateConditionExpression,
 	validateProjectionExpression,
+	validateStepColumns,
 	validateUpdateExpression,
 } from "./semantic.js";
 import { joinBalanced } from "./sql-join.js";
@@ -78,6 +82,8 @@ import type {
 	ExpressionReference,
 	ExpressionValue,
 	ProjectionExpression,
+	StepArray,
+	StepColumn,
 	UpdateAction,
 	UpdateExpression,
 	UpdateTarget,
@@ -147,6 +153,12 @@ const UPDATE_PRE_IMAGE: PreImage = {
 	isJson: `(i.hk IS NULL OR i.data_kind = ${JSON_KIND})`,
 	dataPresent: "1",
 };
+
+/**
+ * True when a path can address the current row `e` of `json_each`. The value of a text element is the
+ * plain text, and a JSON function over it fails, or reads JSON text as a document.
+ */
+const ELEMENT_HAS_PATHS = "e.type IN ('object', 'array')";
 
 const EQUALITY_TYPE_NAMES: readonly string[] = ["null", "boolean", "number", "text", "bytes"];
 const ORDERED_TYPE_NAMES: readonly string[] = ["number", "text", "bytes"];
@@ -313,13 +325,21 @@ export function compileUpdateExpression(update: UpdateExpression): CompiledUpdat
 }
 
 export function compileProjectionExpression(projection: readonly ProjectionExpression[]): CompiledProjectionPlan {
-	const analysis = validateProjectionExpression(projection);
+	return compileProjectedRead(projection, validateProjectionExpression(projection));
+}
+
+/** The plan of a graph step get. It runs as the plan of a projected point read. */
+export function compileStepColumns(columns: readonly StepColumn[]): CompiledProjectionPlan {
+	return compileProjectedRead(columns, validateStepColumns(columns));
+}
+
+function compileProjectedRead(
+	projection: readonly (ProjectionExpression | StepColumn)[],
+	analysis: ProjectionExpressionAnalysis,
+): CompiledProjectionPlan {
 	const context = createContext("projection", STORED_PRE_IMAGE, "pool");
 	const fragments = compactPlanParameters(
-		[
-			...projection.map((entry) => renderProjectionValue(entry.expr, context)),
-			...projection.map((entry) => renderProjectionType(entry.expr, context)),
-		],
+		[...projection.map((entry) => renderColumnValue(entry, context)), ...projection.map((entry) => renderColumnType(entry, context))],
 		context,
 	);
 	const valueSql = fragments.slice(0, projection.length);
@@ -347,27 +367,63 @@ export function compileProjectionExpression(projection: readonly ProjectionExpre
 	};
 }
 
+/** The plan of the elements of one array of one item: the value columns and the type columns of each element. */
+export function compileStepArray({ path, columns, unless }: StepArray): CompiledElementsPlan {
+	validateReadJsonPath(path);
+	validateStepColumns(columns, { element: true });
+	const context = createContext("projection", STORED_PRE_IMAGE, "pool");
+	const terms = [context.preImage.isJson, `json_type(i.data, ${bindPath(path, context)}) = 'array'`];
+	if (unless !== undefined) {
+		validateConditionExpression(unless, "filter");
+		terms.push(`NOT ${renderColumnCondition(unless, context)}`);
+	}
+	const [arraySql, ...fragments] = compactPlanParameters(
+		[
+			`CASE WHEN ${terms.join(" AND ")} THEN i.data END, ${bindPath(path, context)}`,
+			...columns.map((column) => renderColumnValue(column, context)),
+			...columns.map((column) => renderColumnType(column, context)),
+		],
+		context,
+	);
+	const plan: CompiledElementsPlan = {
+		bindingLayout: "pool",
+		arraySql,
+		valueSql: fragments.slice(0, columns.length),
+		typeSql: fragments.slice(columns.length),
+		bindings: context.bindings,
+	};
+	assertPoolWithinLimit(context);
+	if (!utf8WithinLimit(composeElementsStatement(plan), STATEMENT_LIMITS.compiledSqlBytes)) {
+		throw new ExpressionError("sql_limit", "compiled SQL exceeds the SQL limit");
+	}
+	return plan;
+}
+
 export function compileQueryExpression(
 	input: {
 		filter?: ConditionExpression;
 		projection?: readonly ProjectionExpression[];
+		/** The columns of a graph step query, in place of `projection`. */
+		columns?: readonly StepColumn[];
 	},
 	opts: { gsiSortKey?: boolean } = {},
 ): CompiledQueryPlan {
-	const { filter, projection } = input;
+	const { filter, columns } = input;
+	const projection: readonly (ProjectionExpression | StepColumn)[] | undefined = columns ?? input.projection;
 	if (filter === undefined && projection === undefined) {
 		throw new ExpressionError("invalid_ast", "a query plan needs a filter or a projection");
 	}
 	const filterAnalysis = filter === undefined ? undefined : validateConditionExpression(filter, "filter");
-	const projectionAnalysis = projection === undefined ? undefined : validateProjectionExpression(projection);
+	const projectionAnalysis =
+		projection === undefined ? undefined : columns === undefined ? validateProjectionExpression(projection) : validateStepColumns(columns);
 	// The filter and the projection share one compile context. A path or a literal that both halves
 	// use binds one time only.
 	const context = createContext("filter", STORED_PRE_IMAGE, "pool");
 	context.gsiSortKey = opts.gsiSortKey ?? false;
 	const rawFilterSql = filter === undefined ? null : compileCondition(filter, context);
 	context.expressionContext = "projection";
-	const rawValueSql = projection?.map((entry) => renderProjectionValue(entry.expr, context)) ?? [];
-	const rawTypeSql = projection?.map((entry) => renderProjectionType(entry.expr, context)) ?? [];
+	const rawValueSql = projection?.map((entry) => renderColumnValue(entry, context)) ?? [];
+	const rawTypeSql = projection?.map((entry) => renderColumnType(entry, context)) ?? [];
 	const fragments = compactPlanParameters([...(rawFilterSql === null ? [] : [rawFilterSql]), ...rawValueSql, ...rawTypeSql], context);
 	const filterSql = rawFilterSql === null ? null : fragments[0];
 	const projectionOffset = rawFilterSql === null ? 0 : 1;
@@ -422,6 +478,45 @@ function createContext(
 		renderers: undefined,
 		gsiSortKey: false,
 	};
+}
+
+/** The value fragment of one entry of a projection, or of one column of a graph step read. */
+function renderColumnValue(column: ProjectionExpression | StepColumn, context: CompileContext): string {
+	if ("when" in column) {
+		return renderColumnCondition(column.when, context);
+	}
+	if ("storedData" in column) {
+		context.completeData = true;
+		return `CASE WHEN i.data_kind = ${JSON_KIND} THEN json(i.data) ELSE i.data END`;
+	}
+	const value = renderProjectionValue(column.expr, context);
+	return "unless" in column && column.unless !== undefined
+		? `CASE WHEN ${renderColumnCondition(column.unless, context)} THEN NULL ELSE ${value} END`
+		: value;
+}
+
+/** The type fragment of the column that `renderColumnValue` renders. */
+function renderColumnType(column: ProjectionExpression | StepColumn, context: CompileContext): string {
+	if ("when" in column) {
+		return "'boolean'";
+	}
+	if ("storedData" in column) {
+		// A cell of the type `object` holds JSON text, so the type tells a json item from a text item, also
+		// when the JSON document is a scalar.
+		return `CASE i.data_kind WHEN ${JSON_KIND} THEN 'object' WHEN ${TEXT_KIND} THEN 'text' ELSE 'bytes' END`;
+	}
+	const type = renderProjectionType(column.expr, context);
+	return "unless" in column && column.unless !== undefined
+		? `CASE WHEN ${renderColumnCondition(column.unless, context)} THEN 'missing' ELSE ${type} END`
+		: type;
+}
+
+/** A condition of a column. It has the rules of a filter, and it is 1 or 0 and never NULL. */
+function renderColumnCondition(condition: ConditionExpression, context: CompileContext): string {
+	context.expressionContext = "filter";
+	const sql = compileCondition(condition, context);
+	context.expressionContext = "projection";
+	return sql;
 }
 
 /**
@@ -1066,6 +1161,10 @@ function referencePresent(reference: ExpressionReference, context: CompileContex
 			return context.gsiSortKey ? GSI_SORT_KEY_PRESENT : `(i.hk IS NOT NULL AND length(i.sk) > 0)`;
 		case "ttlAt":
 			return `(i.hk IS NOT NULL AND i.ttl_epoch_utc_seconds IS NOT NULL)`;
+		case "element":
+			return reference.path === undefined
+				? "1"
+				: `CASE WHEN ${ELEMENT_HAS_PATHS} THEN json_type(e.value, ${bindPath(reference.path, context)}) IS NOT NULL ELSE 0 END`;
 	}
 }
 
@@ -1089,6 +1188,10 @@ function referenceType(reference: ExpressionReference, context: CompileContext):
 			}
 			context.completeData = true;
 			return `CASE WHEN ${context.preImage.isJson} THEN ${jsonTypeSql(`json_type(${context.preImage.data})`)} WHEN i.data_kind = ${BYTES_KIND} THEN 'bytes' WHEN i.data_kind = ${TEXT_KIND} THEN 'text' ELSE 'missing' END`;
+		case "element":
+			return reference.path === undefined
+				? jsonTypeSql("e.type")
+				: `CASE WHEN ${ELEMENT_HAS_PATHS} THEN ${jsonTypeSql(`json_type(e.value, ${bindPath(reference.path, context)})`)} ELSE 'missing' END`;
 	}
 }
 
@@ -1104,6 +1207,10 @@ function referenceValue(reference: ExpressionReference, mode: ValueMode, context
 			return "i.v";
 		case "ttlAt":
 			return "i.ttl_epoch_utc_seconds";
+		case "element":
+			return reference.path === undefined
+				? "e.value"
+				: `CASE WHEN ${ELEMENT_HAS_PATHS} THEN json_extract(e.value, ${bindPath(reference.path, context)}) END`;
 		case "data": {
 			const data = context.preImage.data;
 			if (reference.path !== undefined) {

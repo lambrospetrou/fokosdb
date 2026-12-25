@@ -139,6 +139,18 @@ LIMIT 1`;
 }
 
 /**
+ * One row for each element of an array of one item, in the order of the array. An absent item, and a
+ * path with no array, give no row.
+ */
+export function composeElementsStatement(plan: Pick<CompiledElementsPlan, "arraySql" | "valueSql" | "typeSql">): string {
+	const columns = plan.valueSql.flatMap((valueSql, index) => [`${valueSql} AS p${index}`, `${plan.typeSql[index]} AS t${index}`]);
+	return `SELECT ${columns.join(", ")}
+FROM items AS i, json_each(${plan.arraySql}) AS e
+WHERE i.routing_hash = ?4 AND i.hk = ?2 AND i.sk = ?3
+ORDER BY e.key`;
+}
+
+/**
  * `storageOrder` true orders the rows by `(routing_hash, hk, sk)`, for a read across hash keys, and gives the
  * hash key of each row as `key_hk`. Else the rows are of one hash key and in `sk` order.
  */
@@ -334,6 +346,14 @@ export type CompiledProjectionPlan = {
 		/** List of distinct JSON paths accessed in item data. */
 		paths: readonly string[];
 	};
+};
+
+/**
+ * Compiled SQL plan for the elements of one array of one item. It binds as a projected point read
+ * does. `arraySql` is the argument list of `json_each`.
+ */
+export type CompiledElementsPlan = Pick<CompiledProjectionPlan, "bindingLayout" | "valueSql" | "typeSql" | "bindings"> & {
+	arraySql: string;
 };
 
 /**
