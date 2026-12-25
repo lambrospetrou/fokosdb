@@ -94,8 +94,8 @@ This works, but it has a cost:
 - **R5.** A page that returns a cursor must have made progress. Thus a loop over the pages always ends or throws.
 - **R6.** A repeated page must be safe for the stored state, except for the case of section 4.2.7.
 - **R7.** A partition above its size cap must accept the operation.
-- **R8.** One page must not hold a partition for longer than its limits allow. A page evaluates at most
-  100,000 candidates and deletes at most 100 MiB.
+- **R8.** One page must not hold a partition for longer than its limits allow. A page evaluates at most 100,000
+  candidates and deletes at most 100 MiB.
 - **R9.** A request with an option that the method does not know must fail before any I/O.
 - **R10.** The behavior of `queryItems` and `scanItems`, and the format of their cursors, must not change.
 
@@ -154,8 +154,8 @@ Most callers want the complete job, and use the helper:
 const { deletedCount } = await FokosDBStd.deleteAllByQuery(db, { queries, filter }, { onPage });
 ```
 
-To count the items before a delete, the caller sends the same `queries` and `filter` to `queryItems`
-with `select: "count"`.
+To count the items before a delete, the caller sends the same `queries` and `filter` to `queryItems` with `select:
+"count"`.
 
 ### 4.2 Technical details
 
@@ -192,9 +192,9 @@ export interface QueryItemDeleter {
 The name says what the call deletes. `deleteItems` would be one letter away from `deleteItem`, and it reads as a method
 that takes a list of keys, which `batchWriteItems` already is.
 
-**The result has counts, the cursor, and `meta`, and nothing more.** The cursor is necessary to continue. `meta` has the
-billed rows and the size of each partition, as in each other method. `scannedCount` shows a filter that refuses most of
-the candidates, because the caller pays for each of them.
+**The result has counts, the cursor, and `meta`, and nothing more.** The cursor is necessary to continue. `meta` has
+the billed rows and the size of each partition, as in each other method. `scannedCount` shows a filter that refuses
+most of the candidates, because the caller pays for each of them.
 
 **Limits.** A page has the budgets of `queryItems`, in `packages/fokosdb/src/shared/query/page-budget.ts`:
 
@@ -282,8 +282,8 @@ Its declaration in `operations()` of `FokosDBPartitionDO`:
 
 #### 4.2.4 The local handler
 
-`deleteItemsByQueryLocal` is synchronous. It runs in one `transactionSync` (R3). It repeats these steps for each chunk of
-at most 1,000 candidates, until the interval ends, a budget ends, or a locked match stops it:
+`deleteItemsByQueryLocal` is synchronous. It runs in one `transactionSync` (R3). It repeats these steps for each chunk
+of at most 1,000 candidates, until the interval ends, a budget ends, or a locked match stops it:
 
 1. **Scan.** It reads the candidates of the chunk with `PartitionStore.scanQueryPage` and `select: "count"`. The
    statement gives the sort key, `item_bytes`, and the result of the filter, and no item data.
@@ -293,11 +293,11 @@ at most 1,000 candidates, until the interval ends, a budget ends, or a locked ma
 4. **Delete.** After the scan of the chunk ends, it deletes the keys of the list. The next chunk starts after the last
    candidate.
 
-The scan of a chunk ends before its first delete, because a write must not change an index that an open cursor reads. No
-other request runs between the steps, so each key still matches at its delete (R1).
+The scan of a chunk ends before its first delete, because a write must not change an index that an open cursor reads.
+No other request runs between the steps, so each key still matches at its delete (R1).
 
-The chunk limits the memory. With the default limit of 512 bytes for a sort key, a chunk holds about 0.5 MB of keys. One
-list for 100,000 candidates would hold about 50 MB, and the isolate has 128 MB.
+The chunk limits the memory. With the default limit of 512 bytes for a sort key, a chunk holds about 0.5 MB of keys.
+One list for 100,000 candidates would hold about 50 MB, and the isolate has 128 MB.
 
 **The shared delete.** `PartitionStore.deleteExpiredItems` has the loop that this operation needs. The loop moves to a
 private method that both callers use. For each key, it does these steps:
@@ -306,8 +306,8 @@ private method that both callers use. For each key, it does these steps:
 2. It records the delete in the outbox with `#captureDelete`, at the revision `v + 1`.
 3. It collects the facts of the row.
 
-After the last key of the list, it calls `itemStats.subtractRows` and `#raiseDeletionMetadata` one time each. The callers differ in
-one value only, the transaction order timestamp of the delete:
+After the last key of the list, it calls `itemStats.subtractRows` and `#raiseDeletionMetadata` one time each. The
+callers differ in one value only, the transaction order timestamp of the delete:
 
 | Caller | Timestamp of each row |
 | --- | --- |
@@ -485,9 +485,9 @@ Its spec must decide these points:
 
 ## 5. Alternative options
 
-**Refuse `filter: undefined`.** A caller that computes the filter can give `undefined` by mistake, and the refusal would
-stop that delete before any I/O. But `undefined` means absent in each other method, and one method with a different rule
-is a surprise.
+**Refuse `filter: undefined`.** A caller that computes the filter can give `undefined` by mistake, and the refusal
+would stop that delete before any I/O. But `undefined` means absent in each other method, and one method with a
+different rule is a surprise.
 
 **A helper over `queryItems` and `batchWriteItems`, with no new RPC.** It needs no protocol change, and it is correct
 when it repeats the filter as the condition of each delete. It keeps the costs of section 1.1. It stays the solution
