@@ -35,10 +35,11 @@ import { FOKOS_PROTOCOL_LEVEL } from "../../src/protocol/sharding/level.js";
 import { callFokosRpc } from "../../src/sharding/client.js";
 import { isHashPartition, PartitionIdHelper } from "../../src/sharding/partition-id.js";
 import { refOf } from "../../src/sharding/route-context.js";
-import type { ItemRpcPartitions, LeafMetrics } from "../../src/protocol/fokosdb/items.js";
+import type { DeleteItemsByQueryRpcResponse, ItemRpcPartitions, LeafMetrics } from "../../src/protocol/fokosdb/items.js";
 import { PartitionStore } from "../../src/shared/partition/partition-store.js";
 import type { TransactionItem } from "../../src/protocol/fokosdb/transactions.js";
 import type { QueryItemsResult, SinglePartitionMeta } from "../../src/shared/types.js";
+import type { PartitionMeta } from "../../src/protocol/fokosdb/meta.js";
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import { answerMeta } from "../../src/shared/partition-meta.js";
 import { inspectAll } from "../inspect.js";
@@ -54,9 +55,11 @@ export const kb = (s?: string) => KeyCodec.encodeOptional(s);
  */
 export type Opened<R> = R extends { partitions: LeafMetrics[]; nextCursor: unknown }
 	? Omit<R, "partitions"> & { meta: QueryItemsResult["meta"] }
-	: R extends { partitions: ItemRpcPartitions }
-		? Omit<R, "partitions"> & { meta: SinglePartitionMeta }
-		: R;
+	: R extends DeleteItemsByQueryRpcResponse
+		? Omit<R, "partitions"> & { meta: { forwardCount: number; partitions: PartitionMeta[] } }
+		: R extends { partitions: ItemRpcPartitions }
+			? Omit<R, "partitions"> & { meta: SinglePartitionMeta }
+			: R;
 
 export function opened<R>(envelope: FokosEnvelope<R>): Opened<R> {
 	const { value, routing } = envelope;

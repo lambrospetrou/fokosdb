@@ -93,6 +93,7 @@ describe("the refusal of a request at a level outside the window", () => {
 			apiDeleteItem: (f) => stub.apiDeleteItem(at(f), req),
 			apiUpdateItem: (f) => stub.apiUpdateItem(at(f), req),
 			apiQueryItems: (f) => stub.apiQueryItems(at(f), req),
+			apiDeleteItemsByQuery: (f) => stub.apiDeleteItemsByQuery(at(f), req),
 			apiScanItems: (f) => stub.apiScanItems(at(f), req),
 			apiBatchGetItems: (f) => stub.apiBatchGetItems(at(f), req),
 			apiBatchWriteItems: (f) => stub.apiBatchWriteItems(at(f), req),

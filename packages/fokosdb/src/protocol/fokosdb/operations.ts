@@ -14,6 +14,8 @@ import type {
 	CustomOperationRpcResponse,
 	DeleteItemRpcRequest,
 	DeleteItemRpcResponse,
+	DeleteItemsByQueryRpcRequest,
+	DeleteItemsByQueryRpcResponse,
 	GetItemRpcRequest,
 	GetItemRpcResponse,
 	PutItemRpcRequest,
@@ -64,6 +66,7 @@ export type PartitionWireOps = {
 	apiDeleteItem: { req: DeleteItemRpcRequest; res: DeleteItemRpcResponse };
 	apiUpdateItem: { req: UpdateItemRpcRequest; res: UpdateItemRpcResponse };
 	apiQueryItems: { req: QueryItemsRpcRequest; res: QueryItemsRpcResponse };
+	apiDeleteItemsByQuery: { req: DeleteItemsByQueryRpcRequest; res: DeleteItemsByQueryRpcResponse };
 	apiScanItems: { req: ScanItemsRpcRequest; res: ScanItemsRpcResponse };
 	apiBatchGetItems: { req: BatchGetItemsRpcRequest; res: BatchGetItemsRpcResponse };
 	apiBatchWriteItems: { req: BatchWriteItemsRpcRequest; res: BatchWriteItemsRpcResponse };

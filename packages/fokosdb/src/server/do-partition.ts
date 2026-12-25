@@ -12,6 +12,8 @@ import type {
 	DataKind,
 	DeleteItemRpcRequest,
 	DeleteItemRpcResponse,
+	DeleteItemsByQueryRpcRequest,
+	DeleteItemsByQueryRpcResponse,
 	GetItemRpcItem,
 	GetItemRpcRequest,
 	GetItemRpcResponse,
@@ -161,16 +163,17 @@ type ConditionalWriteResult<W> =
 
 // ─── the operation spec ───────────────────────────────────────────────────────
 
-/** The one span of a query: the interval of its hash key. */
+/** The one span of a query, or of a delete by query: the interval of its hash key. */
 export type QueryItemsSpan = Extract<FokosSpan, { kind: "interval" }>;
 
 /**
  * The operations of the partition: the operations of the wire, and the operations that only a test
  * calls. The registry, `dispatch`, `forward`, and the RPC surface derive from it. `span` is a type for
- * the footprint of the query. It never goes on the wire.
+ * the footprint of the query and of the delete by query. It never goes on the wire.
  */
-export type PartitionOps = Omit<PartitionWireOps, "apiQueryItems"> & {
+export type PartitionOps = Omit<PartitionWireOps, "apiQueryItems" | "apiDeleteItemsByQuery"> & {
 	apiQueryItems: PartitionWireOps["apiQueryItems"] & { span: QueryItemsSpan };
+	apiDeleteItemsByQuery: PartitionWireOps["apiDeleteItemsByQuery"] & { span: QueryItemsSpan };
 };
 
 /**
@@ -380,6 +383,9 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 	async apiQueryItems(ctx: FokosDBRouteContext, req: QueryItemsRpcRequest) {
 		return await this.#api("apiQueryItems", ctx, req);
+	}
+	async apiDeleteItemsByQuery(ctx: FokosDBRouteContext, req: DeleteItemsByQueryRpcRequest) {
+		return await this.#api("apiDeleteItemsByQuery", ctx, req);
 	}
 	async apiScanItems(ctx: FokosDBRouteContext, req: ScanItemsRpcRequest) {
 		return await this.#api("apiScanItems", ctx, req);
@@ -858,13 +864,29 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				execution: {
 					kind: "walk",
 					order: (req) => req.direction,
-					split: (req, spans) => clipQueryToVisit(req, visitSortKeys(req.hashKey, spans)),
+					split: (req, spans) => clipToVisit("apiQueryItems", req, visitSortKeys(req.hashKey, spans)),
 					walk: ({ request, visits, local, forward }) => walkRangeVisits(request, visits, local, forward),
 				},
 				whileMigrating: "read_source",
 				readOnly: true,
 				admissionTag: "read",
 				local: (req) => this.queryItemsLocal(req),
+			},
+			// The footprint and the walk order of `apiQueryItems`. A visit that runs again finds only the items
+			// that still match, so each visit is safe to repeat.
+			apiDeleteItemsByQuery: {
+				footprint: (req) => [
+					{ kind: "interval", interval: sortKeyStorageInterval(this.fokos.routingHashForKey(req.hashKey), req.hashKey, req.interval) },
+				],
+				execution: {
+					kind: "walk",
+					order: (req) => req.direction,
+					split: (req, spans) => clipToVisit("apiDeleteItemsByQuery", req, visitSortKeys(req.hashKey, spans)),
+					walk: ({ request, visits, local, forward }) => walkDeleteVisits(request, visits, local, forward),
+				},
+				whileMigrating: "throw",
+				admissionTag: "delete",
+				local: (req) => this.deleteItemsByQueryLocal(req),
 			},
 			// A scan walks the storage interval `[start, end)` inside the partition tree. The runtime plans the
 			// local rows between promoted routingHashes, and the range tree of each promoted routingHash.
@@ -1780,6 +1802,87 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 	}
 
 	/**
+	 * Deletes the matched items of the interval, in one storage transaction. It stops at a budget, or at
+	 * a matched item that a transaction holds, with a cursor at that item. When the first item of the
+	 * interval is such an item, it throws, so a lock never gives a page with no progress. The byte budget
+	 * of a page must hold one item of the maximum size, because an item that does not fit stops the page.
+	 *
+	 * Each chunk reads its candidates first, and then deletes the matches. No other request runs in
+	 * between, so each item still matches and is still not locked when it is deleted.
+	 */
+	private deleteItemsByQueryLocal(req: DeleteItemsByQueryRpcRequest): DeleteItemsByQueryRpcResponse {
+		const { hashKey: hk, interval, direction } = req;
+		const routingHash = this.fokos.routingHashForKey(hk);
+		const txOrderTs = txOrderTimestampNow(this.#platform.now());
+		const plan = req.filter === null ? null : { filter: req.filter };
+		const out: DeleteItemsByQueryRpcResponse = {
+			deletedCount: 0,
+			scannedCount: 0,
+			evaluatedBytes: 0,
+			nextCursor: null,
+			partitions: [],
+		};
+		let lastEvaluated: ScanCursor | null = null;
+		let rowsRead = 0;
+		let rowsWritten = 0;
+		this.#store.transactionSync(() => {
+			const hasLocks = this.#store.hasAnyPendingTx();
+			for (let isDrained = false; !isDrained && out.nextCursor === null; ) {
+				// One row beyond the budget tells a stopped page from a drained interval.
+				const limit = Math.min(DELETE_CHUNK_ITEMS, Math.max(0, req.remainingEvaluatedItems - out.scannedCount) + 1);
+				const sks: KeyBytes[] = [];
+				let candidates = 0;
+				const scan = this.#store.scanQueryPage(
+					{
+						routingHash,
+						hk,
+						lower: interval.lower?.value ?? NO_SORT_KEY,
+						lowerInclusive: interval.lower?.inclusive ?? true,
+						upper: interval.upper?.value ?? null,
+						upperInclusive: interval.upper?.inclusive ?? false,
+						cursor: lastEvaluated ?? req.cursor,
+						direction,
+						limit,
+						select: "count",
+						plan,
+					},
+					(_hk, sk, itemBytes, matched) => {
+						candidates++;
+						if (out.scannedCount >= req.remainingEvaluatedItems || itemBytes > req.remainingEvaluatedBytes - out.evaluatedBytes) {
+							out.nextCursor = { hk, sk, inclusive: true };
+							return false;
+						}
+						if (matched && hasLocks) {
+							const lock = this.#store.pendingLockFor(routingHash, hk, sk);
+							if (lock) {
+								if (out.scannedCount === 0) {
+									throw itemLockedError(lock.transaction_id, hk, sk);
+								}
+								out.nextCursor = { hk, sk, inclusive: true };
+								return false;
+							}
+						}
+						out.scannedCount++;
+						out.evaluatedBytes += itemBytes;
+						lastEvaluated = { hk, sk };
+						if (matched) {
+							sks.push(sk);
+						}
+						return true;
+					},
+				);
+				isDrained = candidates < limit;
+				const deleted = this.#store.deleteItems({ routingHash, hk, sks, txOrderTs });
+				out.deletedCount += deleted.deletedRows;
+				rowsRead += scan.rowsRead + deleted.rowsRead;
+				rowsWritten += scan.rowsWritten + deleted.rowsWritten;
+			}
+		});
+		out.partitions = this.answered({ rowsRead, rowsWritten });
+		return out;
+	}
+
+	/**
 	 * Reads the rows of `[req.start, req.end)`, until a budget stops the read. The runtime gives a local
 	 * visit only a part of the interval that this partition owns, with no promoted routingHash in it.
 	 */
@@ -2031,25 +2134,47 @@ function visitSortKeys(hashKey: KeyBytes, spans: readonly QueryItemsSpan[]): { s
 	return sortKeys;
 }
 
+/** The fields of a query, or of a delete by query, that select its visits. */
+type RangeWalkRequest = Pick<QueryItemsRpcRequest, "hashKey" | "interval" | "direction" | "cursor">;
+
 /**
- * Restricts a query to one planned visit: the interval is clipped to the visit, and the cursor is kept
+ * Restricts a request to one planned visit: the interval is clipped to the visit, and the cursor is kept
  * when it falls inside the visit, or dropped when the visit lies entirely after it. A visit that lies
  * entirely before the cursor is a routing defect: the walk filters those out first, and a read-through
  * caller that names one asks for rows it has already consumed.
  */
-function clipQueryToVisit(req: QueryItemsRpcRequest, visit: { start: KeyBytes | null; end: KeyBytes | null }): QueryItemsRpcRequest {
+function clipToVisit<Req extends RangeWalkRequest>(
+	operation: string,
+	req: Req,
+	visit: { start: KeyBytes | null; end: KeyBytes | null },
+): Req {
 	const start = visit.start ?? NO_SORT_KEY;
 	let cursor: ScanCursor | null = null;
 	if (req.cursor) {
 		if (isChildFullyBeforeCursor(start, visit.end, req.cursor, req.direction)) {
 			throw new FokosInternalError(SHARDING_ROUTING_CODES.partition_misrouted, {
 				message: "query cursor lies beyond the visited interval",
-				attributes: { operation: "apiQueryItems" },
+				attributes: { operation },
 			});
 		}
 		cursor = cursorFallsInChild(start, visit.end, req.cursor) ? req.cursor : null;
 	}
 	return { ...req, interval: clipToChildRange(req.interval, visit.start, visit.end), cursor };
+}
+
+/**
+ * The visits that can contribute to a page: they intersect the interval of the request, and they are
+ * not entirely behind its resume cursor. Selecting them up front turns "could a later visit still
+ * contribute?" into a plain index test, which every early exit of a walk must answer before it emits a
+ * continuation cursor.
+ */
+function pageVisits({ hashKey, interval, cursor, direction }: RangeWalkRequest, visits: readonly FokosVisit<QueryItemsSpan>[]) {
+	return visits
+		.map((planned) => ({ planned, ...visitSortKeys(hashKey, planned.spans) }))
+		.filter((visit) => {
+			const start = visit.start ?? NO_SORT_KEY;
+			return rangeIntersects(start, visit.end, interval) && !(cursor && isChildFullyBeforeCursor(start, visit.end, cursor, direction));
+		});
 }
 
 /**
@@ -2127,7 +2252,6 @@ async function walkRangeVisits(
 	local: (req: QueryItemsRpcRequest) => QueryItemsRpcResponse | Promise<QueryItemsRpcResponse>,
 	forward: (visit: FokosVisit<QueryItemsSpan>, req: QueryItemsRpcRequest) => Promise<QueryItemsRpcResponse>,
 ): Promise<QueryItemsRpcResponse> {
-	const { interval, cursor, direction } = req;
 	const budget = new QueryPageBudget(req);
 	const out: QueryItemsRpcResponse = {
 		items: [],
@@ -2141,17 +2265,7 @@ async function walkRangeVisits(
 		partitions: [],
 	};
 
-	// The visits that can contribute to this page: they intersect the query interval, and they are not
-	// entirely behind the resume cursor. Selecting them up front turns "could a later visit still
-	// contribute?" into a plain index test, which both budget exits must answer before they emit a
-	// continuation cursor.
-	const candidates = visits
-		.map((planned) => ({ planned, ...visitSortKeys(req.hashKey, planned.spans) }))
-		.filter((visit) => {
-			const start = visit.start ?? NO_SORT_KEY;
-			return rangeIntersects(start, visit.end, interval) && !(cursor && isChildFullyBeforeCursor(start, visit.end, cursor, direction));
-		});
-
+	const candidates = pageVisits(req, visits);
 	for (let i = 0; i < candidates.length; i++) {
 		const visit = candidates[i];
 		// A cursor is honest only if a later visit still holds rows for this query. Without this, a
@@ -2160,7 +2274,7 @@ async function walkRangeVisits(
 		// items. `db.ts:queryItems` applies the same rule across sub-queries.
 		const hasLaterCandidate = i < candidates.length - 1;
 		const sub: QueryItemsRpcRequest = {
-			...clipQueryToVisit(req, visit),
+			...clipToVisit("apiQueryItems", req, visit),
 			remainingEvaluatedItems: budget.remainingEvaluatedItems,
 			remainingEvaluatedBytes: budget.remainingEvaluatedBytes,
 			remainingResponseBytes: budget.remainingResponseBytes,
@@ -2197,8 +2311,77 @@ async function walkRangeVisits(
 			console.warn(
 				`fokos/partition.walkRangeVisits: remainingPartitionVisits reached (${req.remainingPartitionVisits}), emitting boundary cursor`,
 			);
-			out.nextCursor = makeBoundaryCursor(req.hashKey, visit.start ?? NO_SORT_KEY, visit.end, direction);
+			out.nextCursor = makeBoundaryCursor(req.hashKey, visit.start ?? NO_SORT_KEY, visit.end, req.direction);
 			break;
+		}
+	}
+	return out;
+}
+
+/**
+ * The walk of a delete by query: each visit in cursor order, while the limits of the page last. Each
+ * visit commits its deletes before the next one starts, so the counts of the visits that answered must
+ * reach the caller. When the first visit throws, the walk throws the same error. When a later visit
+ * throws, the walk answers with the counts before it and a cursor at the start of that visit, so the
+ * next page starts there and throws the error when its cause is still there.
+ */
+async function walkDeleteVisits(
+	req: DeleteItemsByQueryRpcRequest,
+	visits: readonly FokosVisit<QueryItemsSpan>[],
+	local: (req: DeleteItemsByQueryRpcRequest) => DeleteItemsByQueryRpcResponse | Promise<DeleteItemsByQueryRpcResponse>,
+	forward: (visit: FokosVisit<QueryItemsSpan>, req: DeleteItemsByQueryRpcRequest) => Promise<DeleteItemsByQueryRpcResponse>,
+): Promise<DeleteItemsByQueryRpcResponse> {
+	const out: DeleteItemsByQueryRpcResponse = {
+		deletedCount: 0,
+		scannedCount: 0,
+		evaluatedBytes: 0,
+		nextCursor: null,
+		partitions: [],
+	};
+	const candidates = pageVisits(req, visits);
+	for (let i = 0; i < candidates.length; i++) {
+		const visit = candidates[i];
+		const sub: DeleteItemsByQueryRpcRequest = {
+			...clipToVisit("apiDeleteItemsByQuery", req, visit),
+			remainingEvaluatedItems: req.remainingEvaluatedItems - out.scannedCount,
+			remainingEvaluatedBytes: req.remainingEvaluatedBytes - out.evaluatedBytes,
+			remainingPartitionVisits: req.remainingPartitionVisits - out.partitions.length,
+		};
+		let part: DeleteItemsByQueryRpcResponse;
+		try {
+			part = visit.planned.target === "local" ? await local(sub) : await forward(visit.planned, sub);
+		} catch (e) {
+			if (i === 0) {
+				throw e;
+			}
+			const { code, error_id } = FokosError.wrap(e);
+			console.warn({
+				message: "fokos/partition: a later visit of a delete by query failed, so the page ends before it",
+				code,
+				error_id,
+				error: String(e),
+			});
+			const { start, end } = candidates[i - 1];
+			out.nextCursor = makeBoundaryCursor(req.hashKey, start ?? NO_SORT_KEY, end, req.direction);
+			return out;
+		}
+		out.deletedCount += part.deletedCount;
+		out.scannedCount += part.scannedCount;
+		out.evaluatedBytes += part.evaluatedBytes;
+		out.partitions.push(...part.partitions);
+		if (part.nextCursor !== null) {
+			out.nextCursor = part.nextCursor;
+			return out;
+		}
+		// The visit reached its end, so a page that a limit stops continues at the start of the next visit.
+		// After the last visit there is no cursor: it would cost a page that finds nothing.
+		const isLimitReached =
+			out.scannedCount >= req.remainingEvaluatedItems ||
+			out.evaluatedBytes >= req.remainingEvaluatedBytes ||
+			out.partitions.length >= req.remainingPartitionVisits;
+		if (isLimitReached && i < candidates.length - 1) {
+			out.nextCursor = makeBoundaryCursor(req.hashKey, visit.start ?? NO_SORT_KEY, visit.end, req.direction);
+			return out;
 		}
 	}
 	return out;
@@ -2272,6 +2455,9 @@ function itemLockedError(transactionId: string, hashKey: KeyBytes, sortKey: KeyB
 		attributes: { transactionId, ...decodeItemKeys(hashKey, sortKey) },
 	});
 }
+
+/** The most items that `deleteItemsByQueryLocal` reads before it deletes. It bounds the sort keys in memory. */
+const DELETE_CHUNK_ITEMS = 1_000;
 
 /** The counts of a statement that did not run. */
 const NO_ROWS = { rowsRead: 0, rowsWritten: 0 } as const;

@@ -314,6 +314,32 @@ export type QueryItemsRpcResponse = {
 	partitions: LeafMetrics[];
 };
 
+/** Deletes the items of one hash key in `interval` that match `filter`. The budgets count the evaluated items, as in a query. */
+export type DeleteItemsByQueryRpcRequest = {
+	hashKey: KeyBytes;
+	interval: SkInterval;
+	direction: "asc" | "desc";
+	remainingEvaluatedItems: number;
+	remainingEvaluatedBytes: number;
+	/** Leaf partitions this request may still visit before it stops with a boundary cursor. */
+	remainingPartitionVisits: number;
+	cursor: ScanCursor | null;
+	/** The filter as an expression tree, or null to delete each item of the interval. */
+	filter: ConditionExpression | null;
+};
+
+export type DeleteItemsByQueryRpcResponse = {
+	deletedCount: number;
+	/** Evaluated items in this response, deleted or not. */
+	scannedCount: number;
+	/** Stored bytes of the evaluated items, charged to the evaluated-byte budget. */
+	evaluatedBytes: number;
+	/** Where the next request continues, or null at the end of the interval. A limit, a lock, or an error of a later partition sets it. */
+	nextCursor: ScanCursor | null;
+	/** Leaf-only, as in a query: the partitions that ran the scan of a visit, in visit order. */
+	partitions: Array<WirePartitionMeta & OperationMetrics>;
+};
+
 /** A scan of the storage interval `[start, end)`, which crosses routingHashes. */
 export type ScanItemsRpcRequest = {
 	/** The first position of the scan, inclusive. The position after a key is `(routingHash, hk, KeyCodec.after(sk))`. */

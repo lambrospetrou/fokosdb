@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-12-25
 **Author:** Lambros Petrou
-**Status:** M1 is built.
+**Status:** M1 and M2 are built.
 
 ## Table of contents
 
@@ -268,7 +268,6 @@ export type DeleteItemsByQueryRpcResponse = {
 	deletedCount: number;
 	scannedCount: number;
 	evaluatedBytes: number;
-	lastEvaluatedCursor: ScanCursor | null;
 	nextCursor: ScanCursor | null;
 	partitions: Array<WirePartitionMeta & OperationMetrics>;
 };
@@ -336,6 +335,8 @@ then decides:
    returns the counts of the earlier visits, and `makeBoundaryCursor` gives the cursor.
 3. **The client.** When the call of the first query of the page throws, the method throws. When the call of a later
    query throws, the method returns the page, with a cursor at the start of that query.
+
+The byte limit of a page must hold one item of the maximum size. Otherwise a page can stop at an item that never fits.
 
 A walk or a client that keeps an error logs it with `console.warn`, with its `code` and its `error_id`. The error is
 not lost: the next page starts at the same place, and throws it when the cause is still there. This is different from a

@@ -90,6 +90,7 @@ export type TxOp =
 	| "apiUpdateItem"
 	| "apiGetItem"
 	| "apiQueryItems"
+	| "apiDeleteItemsByQuery"
 	| "apiScanItems"
 	| "gsiWriteEntries";
 export type TxRequest<Op extends TxOp> = Parameters<FokosDBPartitionDO[Op]>[1];
@@ -136,6 +137,7 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 		apiUpdateItem: [],
 		apiGetItem: [],
 		apiQueryItems: [],
+		apiDeleteItemsByQuery: [],
 		apiScanItems: [],
 		gsiWriteEntries: [],
 	};
@@ -242,6 +244,10 @@ export class ControlledPartitionDO extends FokosDBPartitionDO {
 
 	override apiGetItem(ctx: FokosDBRouteContext, req: TxRequest<"apiGetItem">) {
 		return this.#tx("apiGetItem", ctx, req, () => super.apiGetItem(ctx, req));
+	}
+
+	override apiDeleteItemsByQuery(ctx: FokosDBRouteContext, req: TxRequest<"apiDeleteItemsByQuery">) {
+		return this.#tx("apiDeleteItemsByQuery", ctx, req, () => super.apiDeleteItemsByQuery(ctx, req));
 	}
 
 	override apiQueryItems(ctx: FokosDBRouteContext, req: TxRequest<"apiQueryItems">) {

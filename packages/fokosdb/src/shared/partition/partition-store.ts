@@ -1481,43 +1481,76 @@ export class PartitionStore implements ItemSource {
 			// A scan that stopped before its limit with fewer than `limit` owned rows read all expired rows.
 			const resumeAfter = owned.length === limit || scanned === scanLimit ? last : null;
 
-			let deletedRows = 0;
-			let deletedBytes = 0;
-			let maxDeleteTxOrderTs = 0;
-			let maxDeletedV = 0;
-			// The facts of the deleted rows. Each bucket gets one write for the chunk.
-			const deletedFacts: Array<{ routingHash: RoutingHash; hk: KeyBytes; sk: KeyBytes; facts: ItemFacts }> = [];
-			for (const key of owned) {
-				const row = tryOne(
-					sql.exec<{ item_bytes: number; ttl_epoch_utc_seconds: number; v: number; last_read_ts: number }>(
-						`DELETE FROM items WHERE routing_hash = ? AND hk = ? AND sk = ?
-						 RETURNING item_bytes, ttl_epoch_utc_seconds, v, last_read_ts`,
-						key.routingHash,
-						key.hk,
-						key.sk,
-					),
-				);
-				if (!row) {
-					continue;
-				}
-				deletedRows++;
-				deletedBytes += row.item_bytes;
-				maxDeleteTxOrderTs = Math.max(maxDeleteTxOrderTs, row.ttl_epoch_utc_seconds * 1000 * TX_ORDER_TS_UNITS_PER_MS, row.last_read_ts);
-				// The expiry of a row at v has the delete revision v + 1, the same as a user delete.
-				maxDeletedV = Math.max(maxDeletedV, row.v + 1);
-				this.#captureDelete(key.routingHash, key.hk, key.sk, row.v + 1);
-				deletedFacts.push({ ...key, facts: this.#facts(key.hk, key.sk, row.item_bytes, row.ttl_epoch_utc_seconds) });
-			}
-			this.itemStats.subtractRows(deletedFacts);
-			// The logical delete of an expired row happened at its expiry. The sweep records the removed
-			// rows the same as a user delete, so a later create of the key starts above their delete
-			// revisions and their stamps.
-			if (deletedRows > 0) {
-				this.#raiseDeletionMetadata(maxDeleteTxOrderTs, maxDeletedV);
-			}
-
+			// The logical delete of an expired row happened at its expiry.
+			const { deletedRows, deletedBytes } = this.#deleteRows(owned, (ttlAt) => (ttlAt ?? 0) * 1000 * TX_ORDER_TS_UNITS_PER_MS);
 			return { deletedRows, deletedBytes, resumeAfter };
 		});
+	}
+
+	/**
+	 * Deletes the items of one hash key at the sort keys `sks`, and updates all deletion bookkeeping, as
+	 * `deleteItem` does for one item. The caller runs it in `transactionSync`, checks the locks first,
+	 * and does not read an open cursor over `items` after this call. The metrics cover the DELETE statements only.
+	 */
+	deleteItems(opts: { routingHash: RoutingHash; hk: KeyBytes; sks: readonly KeyBytes[]; txOrderTs: number }): SqlMetrics & {
+		deletedRows: number;
+	} {
+		const { routingHash, hk, sks, txOrderTs } = opts;
+		return this.#deleteRows(
+			sks.map((sk) => ({ routingHash, hk, sk })),
+			() => txOrderTs,
+		);
+	}
+
+	/**
+	 * Deletes the rows of `keys`, with one primary-key DELETE for each. It captures each delete, and then
+	 * writes the facts and the deletion metadata one time for the list. A key with no row changes nothing.
+	 *
+	 * `deletedAtOf` gives the transaction order timestamp of the delete of a row from its `ttlAt`. The
+	 * metadata records the maximum of that timestamp and the `last_read_ts` of the row, and the delete
+	 * revision `v + 1`. So a later create of the key starts above them.
+	 */
+	#deleteRows(
+		keys: readonly { routingHash: RoutingHash; hk: KeyBytes; sk: KeyBytes }[],
+		deletedAtOf: (ttlAt: number | null) => number,
+	): SqlMetrics & { deletedRows: number; deletedBytes: number } {
+		let deletedBytes = 0;
+		let maxDeleteTxOrderTs = 0;
+		let maxDeletedV = 0;
+		let rowsRead = 0;
+		let rowsWritten = 0;
+		// The facts of the deleted rows. Each bucket gets one write for the list.
+		const deletedFacts: Array<{ routingHash: RoutingHash; hk: KeyBytes; sk: KeyBytes; facts: ItemFacts }> = [];
+		for (const { routingHash, hk, sk } of keys) {
+			const cursor = this.#storage.sql.exec<{
+				item_bytes: number;
+				ttl_epoch_utc_seconds: number | null;
+				v: number;
+				last_read_ts: number;
+			}>(
+				`DELETE FROM items WHERE routing_hash = ? AND hk = ? AND sk = ?
+				 RETURNING item_bytes, ttl_epoch_utc_seconds, v, last_read_ts`,
+				routingHash,
+				hk,
+				sk,
+			);
+			const row = tryOne(cursor);
+			rowsRead += cursor.rowsRead;
+			rowsWritten += cursor.rowsWritten;
+			if (!row) {
+				continue;
+			}
+			deletedBytes += row.item_bytes;
+			maxDeleteTxOrderTs = Math.max(maxDeleteTxOrderTs, deletedAtOf(row.ttl_epoch_utc_seconds), row.last_read_ts);
+			maxDeletedV = Math.max(maxDeletedV, row.v + 1);
+			this.#captureDelete(routingHash, hk, sk, row.v + 1);
+			deletedFacts.push({ routingHash, hk, sk, facts: this.#facts(hk, sk, row.item_bytes, row.ttl_epoch_utc_seconds) });
+		}
+		if (deletedFacts.length > 0) {
+			this.itemStats.subtractRows(deletedFacts);
+			this.#raiseDeletionMetadata(maxDeleteTxOrderTs, maxDeletedV);
+		}
+		return { deletedRows: deletedFacts.length, deletedBytes, rowsRead, rowsWritten };
 	}
 
 	/**

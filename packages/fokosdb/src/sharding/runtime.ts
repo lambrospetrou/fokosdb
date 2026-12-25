@@ -1399,7 +1399,10 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		};
 		// The first plan is admitted already, before `beforeForward`.
 		try {
-			return await walk(req, plan, this.#ownershipEpoch, false);
+			const value = await walk(req, plan, this.#ownershipEpoch, false);
+			// The walk of the host can keep the error of a visit and answer with the visits before it.
+			collector.clearRaiser();
+			return value;
 		} finally {
 			await this.#applySignalsIn(scope, signals);
 		}
