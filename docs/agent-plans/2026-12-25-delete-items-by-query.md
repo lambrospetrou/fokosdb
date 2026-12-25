@@ -154,8 +154,8 @@ Most callers want the complete job, and use the helper:
 const { deletedCount } = await FokosDBStd.deleteAllByQuery(db, { queries, filter }, { onPage });
 ```
 
-To count the items before a delete, the caller sends the same `queries` and `filter` to `queryItems` with `select:
-"count"`.
+To count the items before a delete, the caller sends the same `queries` and `filter` to `queryItems`
+with `select: "count"`.
 
 ### 4.2 Technical details
 
