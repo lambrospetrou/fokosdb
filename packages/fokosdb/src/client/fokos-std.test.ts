@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { FokosDBStd } from "./fokos-std.js";
 import type { BatchGetItemKey, BatchGetItemResult, BatchWriteItem, BatchWriteItemResult, ItemBatcher } from "../shared/batch-api-types.js";
+import { CORE_INTERNAL_CODES, CONFLICT_CODES, FokosConflictError, FokosError, FokosInternalError } from "../shared/errors.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
+import type { DeleteItemsByQueryOptions, DeleteItemsByQueryResult } from "../shared/types.js";
 import type { FokosDBRetryOptions } from "./db.js";
 import { fokosErrorWith } from "../../test/errors-matchers.js";
 
@@ -195,5 +197,104 @@ describe("FokosDBStd.batchGetItemsWithRetry — pages and attempts", () => {
 		await FokosDBStd.batchGetItemsWithRetry(batcher, { items: keys });
 
 		expect(calls).toHaveLength(2);
+	});
+});
+
+describe("FokosDBStd.deleteAllByQuery", () => {
+	const LOCKED = new FokosConflictError(CONFLICT_CODES.item_locked_by_transaction, { message: "locked" });
+	const RUNTIME_FAULT = FokosError.wrap(Object.assign(new Error("lost"), { retryable: true }));
+	const OVERLOADED = FokosError.wrap(Object.assign(new Error("overloaded"), { overloaded: true }));
+	const DEFECT = new FokosInternalError(CORE_INTERNAL_CODES.foreign_error, { message: "defect" });
+	const OPTIONS: DeleteItemsByQueryOptions = { queries: [{ hashKey: "k" }], limit: 2 };
+	const page = (cursor?: string): DeleteItemsByQueryResult => ({
+		deletedCount: 1,
+		scannedCount: 2,
+		...(cursor === undefined ? {} : { cursor }),
+		meta: { forwardCount: 0, partitions: [] },
+	});
+
+	/** A client that gives `answers` in order. It records the options of each call, and the waits. */
+	function deleter(answers: Array<DeleteItemsByQueryResult | Error>, retry?: FokosDBRetryOptions) {
+		const calls: DeleteItemsByQueryOptions[] = [];
+		const waits: number[] = [];
+		const db = {
+			deleteItemsByQuery: (opts: DeleteItemsByQueryOptions) => {
+				const answer = answers[calls.length];
+				calls.push(opts);
+				return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+			},
+			platform: {
+				...systemPlatform,
+				random: () => 0.999_999,
+				wait: (ms: number) => {
+					waits.push(ms);
+					return Promise.resolve();
+				},
+			},
+			retry,
+		};
+		return { db, calls, waits, cursors: () => calls.map((opts) => opts.cursor) };
+	}
+
+	it("sends each cursor until a page has none, and sums the counts", async () => {
+		const { db, calls, waits } = deleter([page("c1"), page("c2"), page()]);
+		const total = await FokosDBStd.deleteAllByQuery(db, { ...OPTIONS, cursor: "c0" });
+		expect(total).toEqual({ deletedCount: 3, scannedCount: 6 });
+		expect(calls).toEqual(["c0", "c1", "c2"].map((cursor) => ({ ...OPTIONS, cursor })));
+		expect(waits).toEqual([]);
+	});
+
+	it("waits and sends the same page again after each error that can clear", async () => {
+		const { db, waits, cursors } = deleter([page("c1"), LOCKED, RUNTIME_FAULT, OVERLOADED, page()]);
+		const total = await FokosDBStd.deleteAllByQuery(db, OPTIONS, { retry: { baseDelayMs: 10, maxDelayMs: 1_000, maxAttempts: 4 } });
+		expect(total).toEqual({ deletedCount: 2, scannedCount: 4 });
+		expect(cursors()).toEqual([undefined, "c1", "c1", "c1", "c1"]);
+		expect(waits).toHaveLength(3);
+		expect(waits).toEqual([...waits].sort((a, b) => a - b));
+		expect(waits[2]).toBeGreaterThan(waits[0]);
+	});
+
+	it("counts the failed calls in sequence only, and then throws the last error", async () => {
+		const { db, calls, waits } = deleter([LOCKED, page("c1"), LOCKED, page("c2"), RUNTIME_FAULT, LOCKED, page()], {
+			...SHORT_RETRY,
+			maxAttempts: 2,
+		});
+		await expect(FokosDBStd.deleteAllByQuery(db, OPTIONS)).rejects.toBe(LOCKED);
+		expect(calls).toHaveLength(6);
+		expect(waits).toHaveLength(3);
+	});
+
+	it("throws any other error at once", async () => {
+		const { db, calls } = deleter([page("c1"), DEFECT, page()]);
+		await expect(FokosDBStd.deleteAllByQuery(db, OPTIONS)).rejects.toBe(DEFECT);
+		expect(calls).toHaveLength(2);
+	});
+
+	it("waits for onPage before the next call, and stops at its error", async () => {
+		const { db, calls } = deleter([page("c1"), page("c2"), page()]);
+		const seen: Array<[cursor: string | undefined, calls: number]> = [];
+		const stop = Object.assign(new Error("stop"), { retryable: true });
+		const job = FokosDBStd.deleteAllByQuery(db, OPTIONS, {
+			onPage: async ({ cursor }) => {
+				await Promise.resolve();
+				seen.push([cursor, calls.length]);
+				if (cursor === "c2") {
+					throw stop;
+				}
+			},
+		});
+		await expect(job).rejects.toBe(stop);
+		expect(seen).toEqual([
+			["c1", 1],
+			["c2", 2],
+		]);
+		expect(calls).toHaveLength(2);
+	});
+
+	it("gives the last page to onPage", async () => {
+		const { db } = deleter([page()]);
+		const pages: DeleteItemsByQueryResult[] = [];
+		await FokosDBStd.deleteAllByQuery(db, OPTIONS, { onPage: (p) => void pages.push(p) });
+		expect(pages).toEqual([page()]);
 	});
 });

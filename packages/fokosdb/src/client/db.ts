@@ -2,6 +2,8 @@ import { waitUntil } from "cloudflare:workers";
 import {
 	DeleteItemOptions,
 	DeleteItemResult,
+	DeleteItemsByQueryOptions,
+	DeleteItemsByQueryResult,
 	GetItemOptions,
 	GetItemProjectedOptions,
 	GetItemProjectedResult,
@@ -65,6 +67,7 @@ import {
 	decodeItemData,
 	decodeRejectionReason,
 	deleteItemRequest,
+	deleteItemsByQueryPage,
 	encodeItemData,
 	getItemAnswer,
 	getItemRequest,
@@ -192,7 +195,8 @@ export type FokosDBRetryOptions = {
 	 * not send again after a fault, because the fault can come after the write applied.
 	 *
 	 * It is also the maximum number of calls with an error of each `FokosDBStd` batch retry helper. A call
-	 * that only gets the next page of a batch read (`response_too_large`) does not count. Default: 5.
+	 * that only gets the next page of a batch read (`response_too_large`) does not count. For
+	 * `FokosDBStd.deleteAllByQuery`, it is the maximum number of failed calls in sequence. Default: 5.
 	 */
 	maxAttempts?: number;
 };
@@ -790,6 +794,26 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		return (await withFokosErrors(async () => await this.#queryItems(opts))) as QueryItemsResult<T> | QueryItemsProjectedResult<T>;
 	}
 
+	/**
+	 * Deletes the items that `queries` select and that `filter` accepts, one page for each call. A page
+	 * evaluates at most `limit` candidates and 100 MiB of items. Send the `cursor` of each page in the next
+	 * call until a page has none, or use `FokosDBStd.deleteAllByQuery`. The items of one partition visit are
+	 * deleted together, and a page is not atomic across partitions.
+	 *
+	 * A page also stops, with a cursor, at an item that a transaction holds, or at a partition that fails.
+	 * When it stops there before any progress, the method throws the error, and the caller can send the same
+	 * page again.
+	 *
+	 * The client does not send a page again after a fault of the runtime, because the partition can have
+	 * deleted items before the fault. A caller that sends the page again accepts two effects. The counts do
+	 * not include the items of the lost answer. And the first call can still arrive late, and delete a
+	 * matching item that the application created after it. A filter with an upper limit, for example on a
+	 * creation time, prevents the second effect.
+	 */
+	async deleteItemsByQuery(opts: DeleteItemsByQueryOptions): Promise<DeleteItemsByQueryResult> {
+		return await withFokosErrors(async () => await this.#deleteItemsByQuery(opts));
+	}
+
 	async scanItems<T = never>(opts: ScanItemsProjectedOptions): Promise<QueryItemsProjectedResult<T>>;
 	async scanItems<T = never>(opts: ScanItemsOptions & { projection?: undefined }): Promise<ScanItemsResult<T>>;
 	async scanItems<T = never>(opts: ScanItemsOptions): Promise<ScanItemsResult<T> | QueryItemsProjectedResult<T>>;
@@ -1367,6 +1391,66 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		const { items, count, scannedCount, cursor, rowsReturned } = step.value;
 		const meta: QueryItemsResult["meta"] = { forwardCount, partitions: pageMeta, rowsReturned };
 		return { items, count, scannedCount, cursor, meta } as QueryItemsResult | QueryItemsProjectedResult;
+	}
+
+	async #deleteItemsByQuery(opts: DeleteItemsByQueryOptions): Promise<DeleteItemsByQueryResult> {
+		const { queries, start, cursorAt, filter, budget } = deleteItemsByQueryPage(opts, this.#limits);
+		const meta: DeleteItemsByQueryResult["meta"] = { forwardCount: 0, partitions: [] };
+		const page: DeleteItemsByQueryResult = { deletedCount: 0, scannedCount: 0, meta };
+		let hasProgress = false;
+		for (let i = start.queryIdx; i < queries.length; i++) {
+			const { hashKey, interval, direction } = queries[i];
+			if (interval === null) {
+				continue;
+			}
+			if (budget.exhausted) {
+				return { ...page, cursor: cursorAt(i, null) };
+			}
+			let answer: FokosCallResult<PartitionOps["apiDeleteItemsByQuery"]["res"]>;
+			try {
+				answer = await this.#partitions.call(
+					"apiDeleteItemsByQuery",
+					{ kind: "interval", interval: sortKeyStorageInterval(this.#partitions.routingHashOf(hashKey), hashKey, interval) },
+					{
+						hashKey,
+						interval,
+						direction,
+						remainingEvaluatedItems: budget.remainingEvaluatedItems,
+						remainingEvaluatedBytes: budget.remainingEvaluatedBytes,
+						remainingPartitionVisits: budget.remainingPartitionVisits,
+						cursor: i === start.queryIdx ? start.inner : null,
+						filter,
+					},
+					// A fault can come after the deletes applied, so only a refusal sends the call again.
+					{ retry: this.#retryPolicy(false) },
+				);
+			} catch (e) {
+				if (!hasProgress) {
+					throw e;
+				}
+				// The next page starts at this query, and throws the error when its cause is still there.
+				const { code, error_id } = FokosError.wrap(e);
+				console.warn({
+					message: "fokos/client: a later query of a delete by query failed, so the page ends before it",
+					code,
+					error_id,
+					error: String(e),
+				});
+				return { ...page, cursor: cursorAt(i, null) };
+			}
+			const { value: res, routing } = answer;
+			hasProgress = true;
+			page.deletedCount += res.deletedCount;
+			page.scannedCount += res.scannedCount;
+			meta.forwardCount += routing.forwardCount;
+			meta.partitions.push(...answerMeta(res.partitions, routing).partitions);
+			// The answer has no items, so the page uses no response budget.
+			budget.consume({ ...res, responseBytes: 0, items: [] });
+			if (res.nextCursor !== null) {
+				return { ...page, cursor: cursorAt(i, res.nextCursor) };
+			}
+		}
+		return page;
 	}
 
 	/**

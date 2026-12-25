@@ -91,14 +91,21 @@ export function decodeCursor(s: string): DecodedCursor {
 	return { version: wire.v, direction: wire.d, fingerprint, queryIdx: wire.qi, inner };
 }
 
+/** The method that made a cursor. */
+export type CursorKind = "query" | "delete";
+
 /**
  * Fingerprint over the request's identity-determining fields ONLY — the ordered sub-query list
  * (each hashKey + its normalized interval bounds/inclusivity + direction, with empty intervals
  * marked). Deliberately excludes limit, maxResponseBytes, select, filter, projection, and cursor,
  * which may change between pages: the cursor holds a position, and a position is valid with each of them.
+ *
+ * The input of a "delete" has one more byte, so a cursor of one method is not valid in the other. The
+ * input of a "query" must never change, because callers hold its cursors.
  */
 export function computeCursorFingerprint(
 	queries: Array<{ hashKey: KeyBytes; interval: SkInterval | null; direction: "asc" | "desc" }>,
+	kind: CursorKind,
 ): bigint {
 	const sizeOfBound = (b: { value: KeyBytes } | undefined) => (b ? 1 + 4 + b.value.byteLength : 0);
 	const sizeOfInterval = (q: (typeof queries)[number]) => {
@@ -108,7 +115,7 @@ export function computeCursorFingerprint(
 		return 1 + sizeOfBound(q.interval.lower) + 1 + sizeOfBound(q.interval.upper) + 1;
 	};
 
-	let total = 4;
+	let total = kind === "delete" ? 5 : 4;
 	for (const q of queries) {
 		total += 4 + q.hashKey.byteLength + sizeOfInterval(q);
 	}
@@ -152,6 +159,9 @@ export function computeCursorFingerprint(
 			writeBytes(up.value);
 		}
 		writeU8(q.direction === "asc" ? 0 : 1);
+	}
+	if (kind === "delete") {
+		writeU8(1);
 	}
 	return hash64(buf);
 }

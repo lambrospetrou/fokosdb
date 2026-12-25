@@ -14,7 +14,8 @@ import type {
 } from "../shared/batch-api-types.js";
 import { PartitionMetaJoin } from "../shared/partition-meta.js";
 import { validateKeyContent } from "../shared/transaction-limits.js";
-import type { QueryItemsOptions } from "../shared/types.js";
+import type { DeleteItemsByQueryOptions, DeleteItemsByQueryResult, QueryItemDeleter, QueryItemsOptions } from "../shared/types.js";
+import { FokosError, FokosThrottledError } from "../shared/errors.js";
 import type { FokosMeta } from "../protocol/fokosdb/meta.js";
 import type { HashKey, SortKey } from "../protocol/fokosdb/items.js";
 import { resolveRetryOptions, type FokosDBRetryOptions } from "./db.js";
@@ -23,7 +24,7 @@ type QuerySpec = QueryItemsOptions["queries"][number];
 
 /**
  * Client-side helpers for `FokosDB`. The request builders send no RPC. The retry helpers send requests
- * only through the `ItemBatcher` they get.
+ * only through the client they get.
  */
 export class FokosDBStd {
 	private constructor() {}
@@ -98,6 +99,55 @@ export class FokosDBStd {
 			(earlier, later) => (earlier.outcome === "unknown" && later.outcome !== "ok" ? earlier : later),
 		);
 		return { results, unprocessedItems: unprocessed, meta };
+	}
+
+	/**
+	 * Calls `db.deleteItemsByQuery` until a page has no cursor, and returns the sums of the pages. It
+	 * starts at `opts.cursor` when it is present.
+	 *
+	 * When a call throws an error that can clear (`retryable`, or an overloaded Durable Object), the helper
+	 * waits a random time with exponential backoff, and sends the same page again. It does that also after
+	 * a fault that hides if the page applied. `deleteItemsByQuery` tells the effects of that. After `retry.maxAttempts`
+	 * failed calls in sequence, or on any other error, it throws the error. The pages before it stay
+	 * deleted. When `retry` is absent, it uses `db.retry`.
+	 *
+	 * `onPage` gets each page, and the helper waits for it before the next call. A caller that must
+	 * continue a job later stores `page.cursor` there. An error of `onPage` stops the helper, and goes to
+	 * the caller. Each page uses at least one subrequest of the Worker invocation, so a large job must
+	 * continue in another invocation, with the stored cursor.
+	 */
+	static async deleteAllByQuery(
+		db: QueryItemDeleter & Pick<ItemBatcher, "platform" | "retry">,
+		opts: DeleteItemsByQueryOptions,
+		helperOpts?: { retry?: FokosDBRetryOptions; onPage?: (page: DeleteItemsByQueryResult) => void | Promise<void> },
+	): Promise<{ deletedCount: number; scannedCount: number }> {
+		const { baseDelayMs, maxDelayMs, maxAttempts } = resolveRetryOptions(helperOpts?.retry ?? db.retry);
+		const platform = db.platform ?? systemPlatform;
+		const total = { deletedCount: 0, scannedCount: 0 };
+		let cursor = opts.cursor;
+		let failedCalls = 0;
+		for (;;) {
+			let page: DeleteItemsByQueryResult;
+			try {
+				page = await db.deleteItemsByQuery({ ...opts, cursor });
+			} catch (e) {
+				const err = FokosError.wrap(e);
+				if (!(err.retryable || FokosThrottledError.is(err)) || ++failedCalls >= maxAttempts) {
+					throw e;
+				}
+				// The first retry is retry 0 of the backoff.
+				await platform.wait(jitterBackoff(failedCalls - 1, baseDelayMs, maxDelayMs, platform));
+				continue;
+			}
+			failedCalls = 0;
+			total.deletedCount += page.deletedCount;
+			total.scannedCount += page.scannedCount;
+			cursor = page.cursor;
+			await helperOpts?.onPage?.(page);
+			if (cursor === undefined) {
+				return total;
+			}
+		}
 	}
 
 	/**

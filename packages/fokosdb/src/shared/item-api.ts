@@ -15,6 +15,7 @@ import {
 	type AnsweredPartitionMeta,
 	type DecodedItemData,
 	type DeleteItemOptions,
+	type DeleteItemsByQueryOptions,
 	type EncodedItemData,
 	type GetItemOptions,
 	type ItemKey,
@@ -23,6 +24,7 @@ import {
 	type QueryItemsOptions,
 	type QueryItemsResult,
 	type ReadItem,
+	type SortKeyCondition,
 	type UpdateItemOptions,
 } from "./types.js";
 import type { JsonComposite, JsonValue } from "../protocol/fokosdb/json.js";
@@ -92,7 +94,7 @@ import type { KeyBytes } from "../protocol/sharding/keys.js";
 import { routedError } from "../sharding/envelope.js";
 import type { FokosPublicRouting } from "../sharding/runtime-types.js";
 import { answerMeta, PartitionMetaJoin, routeNodeMeta } from "./partition-meta.js";
-import { CURSOR_VERSION, computeCursorFingerprint, decodeCursor, encodeCursor, type DecodedCursor } from "./query/cursor.js";
+import { CURSOR_VERSION, computeCursorFingerprint, decodeCursor, encodeCursor, type CursorKind } from "./query/cursor.js";
 import {
 	DEFAULT_EVALUATED_ITEMS_PER_PAGE,
 	DEFAULT_RESPONSE_BYTES_PER_PAGE,
@@ -703,6 +705,72 @@ export function batchWriteItemsResult(
 	return { results: out, unprocessedItems, meta };
 }
 
+function requireQueries(queries: QueryItemsOptions["queries"]): void {
+	if (queries.length === 0) {
+		throw new FokosValidationError(VALIDATION_CODES.query_queries_empty, { message: "queries must not be empty" });
+	}
+}
+
+/** One query of a page, with its keys encoded. `interval` is null when no key can match. */
+type PageQuery = { hashKey: KeyBytes; interval: SkInterval | null; direction: "asc" | "desc" };
+
+/**
+ * The queries of a page and the position where the page starts. `kind` is the method, and `toInterval`
+ * translates the sort-key condition of a query. `cursorAt` makes the cursor of the next page: a position
+ * inside the query `queryIdx`, or its start when `inner` is null.
+ */
+function pageQueries(
+	opts: Pick<QueryItemsOptions, "queries" | "cursor">,
+	limits: FokosDBLimits,
+	kind: CursorKind,
+	toInterval: (condition: SortKeyCondition | undefined) => SkInterval | null,
+) {
+	const queries = opts.queries.map((q): PageQuery => {
+		// A query hash key is a whole item key and gets the full rules, so a key that cannot be
+		// written cannot be queried either. Sort-key BOUNDS get only the content rules: they are not
+		// item keys, and `begins_with: ""` is a legitimate "everything" query.
+		validateItemKeys(q.hashKey);
+		return {
+			hashKey: encodeHashKey(q.hashKey, limits),
+			interval: toInterval(q.sortKeyCondition),
+			direction: (q.scanIndexForward ?? true) ? "asc" : "desc",
+		};
+	});
+	const fingerprint = computeCursorFingerprint(queries, kind);
+
+	let start: { queryIdx: number; inner: ScanCursor | null } = { queryIdx: 0, inner: null };
+	if (opts.cursor !== undefined) {
+		const { queryIdx, direction, fingerprint: cursorFingerprint, inner } = decodeCursor(opts.cursor);
+		if (queryIdx >= queries.length) {
+			throw new FokosValidationError(VALIDATION_CODES.cursor_query_index_out_of_range, {
+				message: "cursor queryIdx out of range",
+				attributes: { queryIdx, queries: queries.length },
+			});
+		}
+		if (direction !== queries[queryIdx].direction) {
+			throw new FokosValidationError(VALIDATION_CODES.cursor_direction_mismatch, {
+				message: "cursor direction mismatch — scanIndexForward differs from the page that issued this cursor",
+			});
+		}
+		if (cursorFingerprint !== fingerprint) {
+			throw new FokosValidationError(VALIDATION_CODES.cursor_fingerprint_mismatch, {
+				message: "cursor fingerprint mismatch — send the cursor to the same method with the same queries",
+			});
+		}
+		start = { queryIdx, inner: inner && { hk: inner.hashKey, sk: inner.sortKey, inclusive: inner.inclusive } };
+	}
+
+	const cursorAt = (queryIdx: number, inner: ScanCursor | null): string =>
+		encodeCursor({
+			version: CURSOR_VERSION,
+			direction: queries[queryIdx].direction,
+			fingerprint,
+			queryIdx,
+			inner: inner && { hashKey: inner.hk, sortKey: inner.sk, inclusive: inner.inclusive ?? false },
+		});
+	return { queries, start, cursorAt };
+}
+
 /**
  * One partition call of a `queryItems` page: the hash key and the sort-key interval of the query, and
  * the request.
@@ -741,48 +809,11 @@ export function* queryItemsSteps(
 	limits: FokosDBLimits,
 	gsi: boolean,
 ): Generator<QueryItemsStep, QueryItemsPage, QueryItemsRpcResponse> {
-	if (opts.queries.length === 0) {
-		throw new FokosValidationError(VALIDATION_CODES.query_queries_empty, { message: "queries must not be empty" });
-	}
+	requireQueries(opts.queries);
 	const { select, expressions, projectionNames, budget } = parseOptionsAndPrepareBudget(opts);
-
-	const normalizedQueries = opts.queries.map((q) => {
-		const direction = (q.scanIndexForward ?? true) ? ("asc" as const) : ("desc" as const);
-		// A query hash key is a whole item key and gets the full rules, so a key that cannot be
-		// written cannot be queried either. Sort-key BOUNDS get only the content rules: they are not
-		// item keys, and `begins_with: ""` is a legitimate "everything" query.
-		validateItemKeys(q.hashKey);
-		return {
-			hashKey: encodeHashKey(q.hashKey, limits),
-			interval: (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits)),
-			direction,
-		};
-	});
-	const fingerprint = computeCursorFingerprint(normalizedQueries);
-
-	let startQueryIdx = 0;
-	let startInner: DecodedCursor["inner"] = null;
-	if (opts.cursor !== undefined) {
-		const decoded = decodeCursor(opts.cursor);
-		if (decoded.queryIdx >= normalizedQueries.length) {
-			throw new FokosValidationError(VALIDATION_CODES.cursor_query_index_out_of_range, {
-				message: "cursor queryIdx out of range",
-				attributes: { queryIdx: decoded.queryIdx, queries: normalizedQueries.length },
-			});
-		}
-		if (decoded.direction !== normalizedQueries[decoded.queryIdx].direction) {
-			throw new FokosValidationError(VALIDATION_CODES.cursor_direction_mismatch, {
-				message: "cursor direction mismatch — scanIndexForward differs from the page that issued this cursor",
-			});
-		}
-		if (decoded.fingerprint !== fingerprint) {
-			throw new FokosValidationError(VALIDATION_CODES.cursor_fingerprint_mismatch, {
-				message: "cursor fingerprint mismatch — send the cursor with the same queries",
-			});
-		}
-		startQueryIdx = decoded.queryIdx;
-		startInner = decoded.inner;
-	}
+	const { queries, start, cursorAt } = pageQueries(opts, limits, "query", (condition) =>
+		(gsi ? gsiSkInterval : normalizeSkInterval)(condition, (k) => encodeSortBound(k, limits)),
+	);
 
 	const items: QueryItemsPage["items"] = [];
 	let count = 0;
@@ -790,16 +821,11 @@ export function* queryItemsSteps(
 	let rowsReturned = 0;
 	let cursor: string | undefined;
 
-	for (let qi = startQueryIdx; qi < normalizedQueries.length; qi++) {
-		const query = normalizedQueries[qi];
+	for (let qi = start.queryIdx; qi < queries.length; qi++) {
+		const query = queries[qi];
 		if (query.interval === null) {
 			continue;
 		}
-
-		const rpcCursor: ScanCursor | null =
-			qi === startQueryIdx && startInner !== null
-				? { hk: startInner.hashKey, sk: startInner.sortKey, inclusive: startInner.inclusive }
-				: null;
 
 		const rpcResult = yield {
 			hashKey: query.hashKey,
@@ -813,7 +839,7 @@ export function* queryItemsSteps(
 				remainingResponseBytes: budget.remainingResponseBytes,
 				remainingPartitionVisits: budget.remainingPartitionVisits,
 				allowOversizedFirstItem: budget.allowOversizedFirstItem,
-				cursor: rpcCursor,
+				cursor: qi === start.queryIdx ? start.inner : null,
 				select,
 				plan: expressions,
 			},
@@ -828,17 +854,7 @@ export function* queryItemsSteps(
 		budget.consume(rpcResult);
 
 		if (rpcResult.nextCursor !== null) {
-			cursor = encodeCursor({
-				version: CURSOR_VERSION,
-				direction: query.direction,
-				fingerprint,
-				queryIdx: qi,
-				inner: {
-					hashKey: rpcResult.nextCursor.hk,
-					sortKey: rpcResult.nextCursor.sk,
-					inclusive: rpcResult.nextCursor.inclusive ?? false,
-				},
-			});
+			cursor = cursorAt(qi, rpcResult.nextCursor);
 			break;
 		}
 
@@ -846,24 +862,97 @@ export function* queryItemsSteps(
 			if (budget.visitsExhausted) {
 				console.warn("fokos/queryItems: remainingPartitionVisits budget exhausted across sub-queries, paginating early");
 			}
-			let nextQueryIdx = -1;
-			for (let j = qi + 1; j < normalizedQueries.length; j++) {
-				if (normalizedQueries[j].interval !== null) {
-					nextQueryIdx = j;
-					break;
-				}
-			}
+			const nextQueryIdx = queries.findIndex((q, j) => j > qi && q.interval !== null);
 			if (nextQueryIdx !== -1) {
-				cursor = encodeCursor({
-					version: CURSOR_VERSION,
-					direction: normalizedQueries[nextQueryIdx].direction,
-					fingerprint,
-					queryIdx: nextQueryIdx,
-					inner: null,
-				});
+				cursor = cursorAt(nextQueryIdx, null);
 			}
 			break;
 		}
 	}
 	return { items, count, scannedCount, cursor, rowsReturned };
+}
+
+/** The fields that a request of `deleteItemsByQuery` can have. */
+const DELETE_FIELDS: Record<keyof DeleteItemsByQueryOptions, true> = { queries: true, filter: true, limit: true, cursor: true };
+const DELETE_QUERY_FIELDS: Record<keyof QueryItemsOptions["queries"][number], true> = {
+	hashKey: true,
+	sortKeyCondition: true,
+	scanIndexForward: true,
+};
+const DELETE_CONDITION_FIELDS: { [C in SortKeyCondition as C["op"]]: Record<keyof C, true> } = {
+	eq: { op: true, value: true },
+	lt: { op: true, value: true },
+	lte: { op: true, value: true },
+	gt: { op: true, value: true },
+	gte: { op: true, value: true },
+	between: { op: true, lower: true, upper: true },
+	begins_with: { op: true, prefix: true },
+	range: { op: true, lower: true, upper: true },
+};
+const DELETE_BOUND_FIELDS = { value: true, inclusive: true } as const;
+
+function refuseDeleteField(where: string, field: string): never {
+	throw new FokosValidationError(VALIDATION_CODES.delete_by_query_fields_invalid, {
+		message: "a field of deleteItemsByQuery is unknown, or its value has a wrong type",
+		attributes: { in: where, field },
+	});
+}
+
+function refuseUnknownFields(where: string, value: object, known: Record<string, true>): void {
+	for (const field of Object.keys(value)) {
+		if (!Object.hasOwn(known, field)) {
+			refuseDeleteField(where, field);
+		}
+	}
+}
+
+/** Refuses a condition that is not one of the `SortKeyCondition` forms. The encoding of a bound checks its value. */
+function checkDeleteCondition(condition: SortKeyCondition): void {
+	if (condition === null || !Object.hasOwn(DELETE_CONDITION_FIELDS, condition.op)) {
+		refuseDeleteField("sortKeyCondition", "op");
+	}
+	refuseUnknownFields("sortKeyCondition", condition, DELETE_CONDITION_FIELDS[condition.op]);
+	if (condition.op !== "range") {
+		return;
+	}
+	for (const side of ["lower", "upper"] as const) {
+		const bound = condition[side];
+		// `normalizeSkInterval` takes each falsy bound as no bound.
+		if (bound !== undefined) {
+			if (typeof bound?.inclusive !== "boolean") {
+				refuseDeleteField("sortKeyCondition", side);
+			}
+			refuseUnknownFields(side, bound, DELETE_BOUND_FIELDS);
+		}
+	}
+}
+
+/**
+ * The checks of a `deleteItemsByQuery` page, its queries, and its budget. Beyond the checks of
+ * `queryItems`, it refuses an unknown field, for example `condition` in place of `filter`, and a field of a
+ * query with a wrong type, for example a `null` bound, which is no bound in `queryItems`. Each of these
+ * mistakes could delete more than the caller wants.
+ */
+export function deleteItemsByQueryPage(opts: DeleteItemsByQueryOptions, limits: FokosDBLimits) {
+	refuseUnknownFields("options", opts, DELETE_FIELDS);
+	requireQueries(opts.queries);
+	for (const query of opts.queries) {
+		refuseUnknownFields("queries", query, DELETE_QUERY_FIELDS);
+		if (query.scanIndexForward !== undefined && typeof query.scanIndexForward !== "boolean") {
+			refuseDeleteField("queries", "scanIndexForward");
+		}
+		if (query.sortKeyCondition !== undefined) {
+			checkDeleteCondition(query.sortKeyCondition);
+		}
+	}
+	const { filter } = opts;
+	const { budget } = parseOptionsAndPrepareBudget({ limit: opts.limit === undefined ? MAX_EVALUATED_ITEMS_PER_PAGE : opts.limit, filter });
+	const encodeBound = (k: SortKey | undefined): KeyBytes => {
+		if (typeof k !== "string" && !(k instanceof Uint8Array)) {
+			refuseDeleteField("sortKeyCondition", "bound");
+		}
+		return encodeSortBound(k, limits);
+	};
+	const page = pageQueries(opts, limits, "delete", (condition) => normalizeSkInterval(condition, encodeBound));
+	return { ...page, filter: filter ?? null, budget };
 }

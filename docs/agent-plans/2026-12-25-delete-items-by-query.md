@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-12-25
 **Author:** Lambros Petrou
-**Status:** M1 and M2 are built.
+**Status:** M1, M2 and M3 are built.
 
 ## Table of contents
 
@@ -208,13 +208,22 @@ The budgets are for the page, over all its queries and partitions. A caller whos
 can give a lower `limit`, so that each visit is shorter.
 
 **Validation.** The checks of `queries`, `filter`, `limit`, and `cursor` are the checks of `queryItems`, with the same
-error codes. One check is new (R9). An unknown field in the options, or in an entry of `queries`, fails with the new
-code `delete_by_query_option_unknown` of `VALIDATION_CODES`. A request from JSON has no type check. Without this rule,
-each of these requests would delete more than the caller wants:
+error codes. Two checks are new (R9), because a request from JSON has no type check. Both fail with the new code
+`delete_by_query_fields_invalid` of `VALIDATION_CODES`:
+
+- **An unknown field** in the options, in an entry of `queries`, in a `sortKeyCondition`, or in a bound of a `range`.
+- **A wrong type** in an entry of `queries`: a sort-key bound that is not a string or a `Uint8Array`, a bound of a
+  `range` that is not an object with a boolean `inclusive`, a `scanIndexForward` that is not a boolean, or an operator
+  that does not exist. In `queryItems`, a prefix that is `undefined` selects every sort key, and a bound of a `range`
+  that is `null` is no bound.
+
+Without these rules, each of these requests would delete more than the caller wants:
 
 - `select: "count"`, from a caller who wants a dry run;
 - `condition` in place of `filter`;
-- a misspelled `sortKeyCondition`.
+- a misspelled `sortKeyCondition`, or a misspelled bound of a `range`;
+- `{ op: "begins_with", prefix: undefined }`;
+- `{ op: "range", lower: from, upper: null }`.
 
 A known field whose value is `undefined` is absent, as in the other methods. Thus `filter: undefined` is no filter, and
 the page deletes each candidate. The documentation of `filter` must say this.
@@ -404,18 +413,38 @@ more pages than that limit must continue in another invocation, with the stored 
 - **Round trips.** One for each page from the Worker, and one more for each forward in a range tree. The solution of
   section 1.1 needs two for each page.
 - **The time of a visit.** A visit holds the partition while it scans and deletes. It grows linearly with the
-  candidates and the matches. `TODO: measure` the time of 1,000 and of 100,000 deletes, with items of 100 bytes and of
-  1 KB, with and without change capture.
+  candidates and the matches. The first table below has the measurements.
 - **The CPU limit.** A request to a Durable Object has 30 seconds of CPU by default. A visit that goes past it deletes
-  nothing, and the same page then fails again. The caller must then continue with a lower `limit`. The measurement must
-  show that the largest visit stays far below this limit.
-- **Billed rows.** Cloudflare bills a delete as rows written. From the schema, each delete writes the item row, its
-  entry in `idx_items_item_id`, and its entry in `idx_items_ttl` when the item has a TTL. A table with GSIs or push
-  targets also writes an outbox row. `TODO: measure` the rows of each case.
+  nothing, and the same page then fails again. The caller must then continue with a lower `limit`. The largest visit of
+  the measurements took 3.5 seconds, which is far below this limit.
+- **Billed rows.** Cloudflare bills a delete as rows written. The second table below has the rows of each case. The
+  runtime does not count the index entries that a delete removes. Each visit also writes a few rows for the item facts
+  and the deletion metadata, and not one for each item.
 - **Rows read.** A page reads each candidate, also when the filter refuses it. A narrow `sortKeyCondition` costs less
   than a filter.
 - **Space.** SQLite frees the pages that a delete makes empty, and `databaseSize` counts the active pages only. The
   number of partitions does not go down, because no operation merges partitions.
+
+The time of one visit that deletes each candidate, in local `workerd` on a machine with 4 cores. For 1,000 deletes, the
+value is the median of 5 visits. For 100,000 deletes, it is the slower of 2 visits. The times of a deployed Durable
+Object can be different.
+
+| Deletes | Size of `data` | No change capture | With change capture |
+| --- | --- | --- | --- |
+| 1,000 | 100 bytes | 16 ms | 48 ms |
+| 1,000 | 1 KB | 33 ms | 65 ms |
+| 100,000 | 100 bytes | 1.0 s | 3.3 s |
+| 100,000 | 1 KB | 1.7 s | 3.5 s |
+
+The rows written for each deleted item, from `rowsWritten` of the SQL cursors in local `workerd`:
+
+| Case | Rows of `items` | Rows of the outbox |
+| --- | --- | --- |
+| No change capture, with or without a TTL | 1 | 0 |
+| With change capture, with or without a TTL | 1 | 3 |
+
+The three outbox rows are the row and its two index entries. The later export of the change writes more rows, as for
+each other write.
 
 #### 4.2.10 Effects on the other features
 

@@ -318,6 +318,50 @@ export interface FokosGsi {
 	scanItems<T = never>(opts: GsiScanItemsOptions): Promise<GsiQueryItemsResult<T> | QueryItemsProjectedResult<T>>;
 }
 
+// ─── deleteItemsByQuery public API ────────────────────────────────────────────
+
+/** A field that this type does not list is refused with `delete_by_query_fields_invalid`, before any I/O. */
+export type DeleteItemsByQueryOptions = {
+	/** The queries of `queryItems`. */
+	queries: QueryItemsOptions["queries"];
+	/**
+	 * The page deletes only the candidates that the filter accepts. Without a filter, the page deletes each
+	 * candidate. `undefined` is no filter, and an `and` with no `args` accepts each item, so make sure that a
+	 * filter that the code computes has a value.
+	 */
+	filter?: ConditionExpression;
+	/**
+	 * The candidates of one page, not the deletes. Default and maximum: 100,000. A larger value is clamped.
+	 * A partition serves no other request while it does its part of the page, which can take seconds. Use a
+	 * lower limit when the partition must also serve other traffic.
+	 */
+	limit?: number;
+	/**
+	 * The `cursor` of the previous page, sent back unchanged with the same `queries`. `limit` and `filter`
+	 * can change. A new filter applies only to the candidates after the cursor.
+	 */
+	cursor?: string;
+};
+
+/** One page of `deleteItemsByQuery`. */
+export type DeleteItemsByQueryResult = {
+	/**
+	 * The items that this page reports as deleted. It is a lower bound: when the answer of a partition is
+	 * lost, the partition can have committed deletes that no page counts.
+	 */
+	deletedCount: number;
+	/** The candidates that this page evaluated. A page evaluates at most 100 MiB of items. */
+	scannedCount: number;
+	/** Present when the page stopped before the end of the queries. Absent when the job is complete. */
+	cursor?: string;
+	/** One entry for each partition visit that answered, in visit order. */
+	meta: FokosMeta<AnsweredPartitionMeta>;
+};
+
+export interface QueryItemDeleter {
+	deleteItemsByQuery(opts: DeleteItemsByQueryOptions): Promise<DeleteItemsByQueryResult>;
+}
+
 // ─── scanItems public API ─────────────────────────────────────────────────────
 
 /**

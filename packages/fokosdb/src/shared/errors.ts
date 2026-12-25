@@ -476,6 +476,11 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	query_max_response_bytes_invalid: "xytewt",
 	query_select_invalid: "k6wmvn",
 	query_projection_with_count: "xyz9jz",
+	/**
+	 * `deleteItemsByQuery` got a field that it does not know, or a field of a query with a wrong type. Without
+	 * the refusal, it could delete more than the caller wants.
+	 */
+	delete_by_query_fields_invalid: "2ck4s5",
 	cursor_malformed: "pndxkq",
 	cursor_version_unknown: "s62ybe",
 	cursor_query_index_out_of_range: "sevnxx",

@@ -13,6 +13,7 @@ import type {
 	ItemQuerier,
 	ItemScanner,
 	ItemUpdater,
+	QueryItemDeleter,
 	ReadResultItem,
 } from "./types.js";
 import type { JsonComposite } from "../protocol/fokosdb/json.js";
@@ -206,4 +207,14 @@ export interface ItemTransactor {
 // batch half in `batch-api-types.ts`, so it lives here: `types.ts` holds the item primitives that this
 // module builds on and must not import back from it.
 export interface FokosDBAPI
-	extends ItemPutter, ItemGetter, ItemDeleter, ItemUpdater, ItemQuerier, ItemScanner, GsiReader, ItemTransactor, ItemBatcher {}
+	extends
+		ItemPutter,
+		ItemGetter,
+		ItemDeleter,
+		ItemUpdater,
+		ItemQuerier,
+		QueryItemDeleter,
+		ItemScanner,
+		GsiReader,
+		ItemTransactor,
+		ItemBatcher {}

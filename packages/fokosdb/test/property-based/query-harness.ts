@@ -1,5 +1,6 @@
 // The harness of the `queryItems` suites: the key order oracle, the model the pages are compared
-// with, the drain of one request, and the range tree that the split suites read.
+// with, the drain of one request, the range tree that the split suites read, and the churn that keeps
+// a tree splitting.
 //
 // The oracle is a second implementation of the key order: a string key is raw UTF-8, a binary key
 // gets a 0xFF tag, an absent sort key is the empty byte string, and the order is an unsigned byte
@@ -10,7 +11,9 @@
 import fc from "fast-check";
 import { expect } from "vitest";
 import type { FokosDB } from "../../src/client/db.js";
-import type { QueryItemsOptions, QueryItemsResult, SortKeyCondition } from "../../src/shared/types.js";
+import { FokosError, FokosUnavailableError, UNAVAILABLE_CODES } from "../../src/shared/errors.js";
+import { SHARDING_UNAVAILABLE_CODES } from "../../src/sharding/errors.js";
+import type { PutItemResult, QueryItemsOptions, QueryItemsResult, SortKeyCondition } from "../../src/shared/types.js";
 import { MAX_PARTITION_VISITS_PER_PAGE } from "../../src/shared/query/page-budget.js";
 import { expectedDataKind, makeTestDB, sleep, textEncoder, untilAvailable, type DataKind, type ItemData } from "./harness.js";
 
@@ -165,7 +168,7 @@ function expectPageInvariants(page: QueryItemsResult, opts: QueryItemsOptions): 
 }
 
 /** A page can stop between two sub-queries, so the bound holds one page per item and per sub-query. */
-const pageBudget = (expectedCount: number, queries: number) => expectedCount + queries + 8;
+export const pageBudget = (expectedCount: number, queries: number) => expectedCount + queries + 8;
 
 /**
  * Follows the cursor to the end and returns the whole answer of the request. `onPage` sees each
@@ -234,6 +237,7 @@ export async function drainFromCursor(
 //
 // `query-items-split.test.ts` queries the tree after it settles. `query-items-active-split.test.ts`
 // keeps writing to it, so a query runs while a leaf splits and its children still import.
+// `delete-items-by-query.test.ts` deletes from both.
 
 // A key moves into a range tree once it holds `hashSplitMaxSizeMb * promotionFraction`
 // bytes, and a range partition splits once it holds `rangeSplitMaxSizeMb`. The seed writes every
@@ -249,7 +253,7 @@ export const HOT_HASH_KEY = "range:hot";
 // A second hash key on an ordinary leaf of the same table. A request that names both reads a range
 // tree and a plain partition in one page, which is where the client carries one budget across two
 // sub-queries of different shapes.
-const COLD_HASH_KEY = "plain:cold";
+export const COLD_HASH_KEY = "plain:cold";
 
 export const hotSortKey = (i: number) => `sk${String(i).padStart(4, "0")}`;
 // A binary sort key carries a 0xFF tag, so these sort above every string key and land in the last
@@ -295,7 +299,7 @@ function middleLeafKeys(sorted: readonly OptionalQueryKey[], boundaries: readonl
 }
 
 /** Writes one item and records it in the model. The model holds the version the write returned. */
-const putAndRecord = (db: FokosDB, model: QueryModel, hashKey: QueryKey, sortKey: OptionalQueryKey, data: ItemData) =>
+export const putAndRecord = (db: FokosDB, model: QueryModel, hashKey: QueryKey, sortKey: OptionalQueryKey, data: ItemData) =>
 	untilAvailable(async () => {
 		const res = await db.putItem({ hashKey, sortKey, data });
 		recordItem(model, hashKey, sortKey, data, res.version);
@@ -644,4 +648,171 @@ function countBeforeEmptyLeaf(expected: readonly QueryModelItem[], fixture: Fixt
 	const after = expected.filter((item) => compareBytes(item.sortKeyBytes, end) > 0).length;
 	// The walk reaches the empty leaf from below when it scans upwards, and from above when it does not.
 	return expected.length > 0 && compareBytes(expected[0].sortKeyBytes, end) > 0 ? after : before;
+}
+
+// ─── The churn ────────────────────────────────────────────────────────────────
+
+// A churn item is large. Thus few writes fill one leaf from half full to more than its cap. A split
+// costs approximately one third of a megabyte of writes. A larger cost gives more time to the writes
+// than to the reads.
+// The item must also stay below one tenth of the range cap. The write that goes past the cap then
+// keeps the leaf in the 1.1x band, and the next push can write to the leaf while its split operates.
+// A larger item puts the leaf above the band. The partition then refuses each write until the split
+// is complete, and a push that gets a refusal queues no split. The properties then read a tree that
+// does not change, and the settled suite already does that test.
+const CHURN_ITEM_BYTES = 32 * 1024;
+// The live churn items a query has to read. SQLite keeps the space of a deleted row, so the leaf
+// still grows towards its cap and still splits, while the answer a property compares stays small.
+const CHURN_LIVE_MAX = 12;
+const MAX_PUTS_PER_PUSH = 20;
+// One tree gets no more than this. A split needs about 11 puts, so a tree ends at about 20 leaves.
+// Every split adds two partitions and every partition adds a hop to a scan, so an unbounded churn
+// would spend the suite on a walk of the tree instead of a check of it — and a deep search even more.
+const CHURN_PUT_BUDGET = 200;
+const RANGE_CAP_BYTES = RANGE_SPLIT_MAX_SIZE_MB * 1024 * 1024;
+// The runs of one property that share a tree. A push that queues a split uses about 10 puts. A run
+// after the budget reads a tree that does not change, and query-items-split.test.ts already does
+// that test. Thus a property builds a new tree and a new churn for each batch of runs, and does not
+// run on after the budget.
+export const RUNS_PER_TREE = CHURN_PUT_BUDGET / 10;
+// The time the churn tries a write again after another unavailable error. This limit finds a table
+// that stopped. It must not decide a table that is only slow, thus it is much more than the time a
+// retry needs under the load of the full suite.
+const CHURN_RETRY_BUDGET_MS = 10_000;
+
+/** A churn sort key sits between two stable ones, so the writes land inside the tree and not above it. */
+const churnSortKey = (region: number, seq: number) => `${hotSortKey(region)}.w${String(seq).padStart(4, "0")}`;
+const churnData = (sortKey: string) => `${sortKey}:`.padEnd(CHURN_ITEM_BYTES, "x");
+
+/** The outcome of one push. Only `queued` promises that a split is on its way. */
+type PushResult = "queued" | "refused" | "budget" | "under_cap";
+
+/**
+ * The writer that keeps the tree splitting. One push fills a single region of the hot key until the
+ * leaf that owns it reports a database past the range cap: that write queued the split, so the walk
+ * the caller runs next crosses a router whose children still import.
+ *
+ * The churn writes each key once and never again, so the model knows every version without a read.
+ */
+class Churn {
+	#seq = 0;
+	#puts = 0;
+	#pushes = 0;
+	readonly #live: string[] = [];
+
+	constructor(
+		private readonly fixture: Fixture,
+		private readonly regions: readonly number[],
+	) {}
+
+	/** The bounds a request can draw. Some of these keys exist by then and some never will. */
+	bounds(): QueryKey[] {
+		return this.regions.flatMap((region) => [
+			hotSortKey(region),
+			`${hotSortKey(region)}.`,
+			churnSortKey(region, 1),
+			churnSortKey(region, 9999),
+		]);
+	}
+
+	async push(): Promise<PushResult> {
+		// The regions rotate, so the splits happen over the whole tree and not in one stretch of it.
+		const region = this.regions[this.#pushes++ % this.regions.length];
+		for (let i = 0; i < MAX_PUTS_PER_PUSH; i++) {
+			if (this.#puts >= CHURN_PUT_BUDGET) {
+				return "budget";
+			}
+			const result = await this.#put(churnSortKey(region, this.#seq++));
+			if (result === "refused") {
+				return "refused";
+			}
+			this.#puts++;
+			await this.#trim();
+			if (result.meta.partitions[0].databaseSize > RANGE_CAP_BYTES) {
+				return "queued";
+			}
+		}
+		return "under_cap";
+	}
+
+	/** Writes one churn item and records it in the model. */
+	async #put(sortKey: string): Promise<PutItemResult | "refused"> {
+		const data = churnData(sortKey);
+		const res = await this.#write(() => this.fixture.db.putItem({ hashKey: HOT_HASH_KEY, sortKey, data }));
+		if (res === "refused") {
+			return res;
+		}
+		recordItem(this.fixture.model, HOT_HASH_KEY, sortKey, data, res.version);
+		this.#live.push(sortKey);
+		return res;
+	}
+
+	/**
+	 * Deletes the oldest churn items once too many are live. A refused delete leaves its key live and
+	 * a later trim removes it: the model only ever holds what the table answered for.
+	 */
+	async #trim(): Promise<void> {
+		while (this.#live.length > CHURN_LIVE_MAX) {
+			const sortKey = this.#live[0];
+			const res = await this.#write(() => this.fixture.db.deleteItem({ hashKey: HOT_HASH_KEY, sortKey }));
+			if (res === "refused") {
+				return;
+			}
+			this.#live.shift();
+			this.fixture.model.delete(itemId(HOT_HASH_KEY, sortKey));
+		}
+	}
+
+	/**
+	 * Runs one write and reports a refusal instead of a wait for it to clear. Two refusals apply:
+	 *
+	 * - A partition above 1.1 times its cap refuses every write, a delete included, until its split
+	 *   makes room. A wait for that would close the window that this suite reads in.
+	 * - A child that still imports refuses every write with `partition_migrating`. The length of the
+	 *   import depends on the load of the machine, thus a wait for it measures the clock.
+	 *
+	 * Both refusals occur before the write applies. The churn never writes a refused key again and
+	 * never puts it in the model, so the model still knows every version it holds.
+	 */
+	async #write<T>(op: () => Promise<T>): Promise<T | "refused"> {
+		const deadline = Date.now() + CHURN_RETRY_BUDGET_MS;
+		for (;;) {
+			try {
+				return await op();
+			} catch (e) {
+				if (FokosError.isCode(e, UNAVAILABLE_CODES.partition_over_size)) {
+					return "refused";
+				}
+				if (FokosError.isCode(e, SHARDING_UNAVAILABLE_CODES.partition_migrating)) {
+					return "refused";
+				}
+				if (!FokosUnavailableError.is(e) || Date.now() >= deadline) {
+					throw e;
+				}
+				await sleep(25);
+			}
+		}
+	}
+}
+
+/** The stable sort keys the churn writes around, spread over the hot items of the fixture. */
+const churnRegions = (fixture: Fixture): number[] =>
+	[0.1, 0.35, 0.6, 0.85].map((fraction) => Math.floor(fraction * fixture.hotSortKeys.length));
+
+/**
+ * A text that changes with every split of the hot key. A response names only the leaves that fit in
+ * its route data, so the names alone can miss a split late in the walk. `meta.partitions` has an
+ * entry for every leaf that answered, so a split changes its length immediately.
+ */
+export async function topologyOf(fixture: Fixture): Promise<string> {
+	const page = await untilAvailable(() => fixture.db.queryItems({ queries: [{ hashKey: HOT_HASH_KEY }], select: "count", limit: 100_000 }));
+	return `${page.meta.partitions.length}:${page.meta.partitions.map((meta) => meta.servedByActorName ?? meta.servedByActorId).join()}`;
+}
+
+/** A range tree and the churn that keeps it splitting. */
+export type Tree = { fixture: Fixture; churn: Churn };
+
+export async function buildTree(): Promise<Tree> {
+	const fixture = await buildSplittingFixture();
+	return { fixture, churn: new Churn(fixture, churnRegions(fixture)) };
 }
