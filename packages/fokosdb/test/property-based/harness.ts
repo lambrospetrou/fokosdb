@@ -1139,7 +1139,7 @@ function arbOpsOver(keys: fc.Arbitrary<ItemKey[]>, data: fc.Arbitrary<ItemData>)
 }
 
 /** The root partitions that a transaction of `ops` touches. */
-const participantsOf = (db: FokosDB, ops: readonly TxOp[]): string[] => [...new Set(ops.map((op) => rootPartitionOf(db, op.key)))];
+export const participantsOf = (db: FokosDB, ops: readonly TxOp[]): string[] => [...new Set(ops.map((op) => rootPartitionOf(db, op.key)))];
 
 /**
  * The commands of a run over a placed pool, with `write` in the place of the write transaction. The

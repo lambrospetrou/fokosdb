@@ -3,7 +3,8 @@
 **State:** Under-review
 **Date:** 2026-12-24
 **Author:** Lambros Petrou
-**Status:** M1 and M2 are built. M3 to M6 are not built. A prototype outside the repository gave the measurements of Appendix A.
+**Status:** M1 to M3 are built. M4 to M6 are not built. A prototype outside the repository gave the measurements of
+Appendix A.
 
 ## Table of contents
 
@@ -83,7 +84,7 @@ Each milestone merges alone.
 | --- | --- | --- |
 | M1 (DONE) | The search of the history checker, as a pure module, with unit tests over written histories. | — |
 | M2 (DONE) | `history.test.ts` with no faults, and the seeded defects `joined-read` and `dirty-read`. | M1 |
-| M3 | Faults in `history.test.ts`: lost requests and lost answers. | M2 |
+| M3 (DONE) | Faults in `history.test.ts`: lost requests and lost answers. | M2 |
 | M4 | The end-state check in the suites that write transactions, and the seeded defect `lost-cancel`. | — |
 | M5 | `differential.test.ts`, and the seeded defect `ttl-loss`. | — |
 | M6 | `gsi-convergence.test.ts`, and the seeded defect `gsi-delete-loss`. | — |
@@ -117,8 +118,11 @@ end-state check finds a state that no answer shows.
 **Record.** A wrapper of `FokosDB` takes a number from one counter when a call starts, and again when it ends. Operation
 A comes before operation B when A ended before B started. Calls with one idempotency token are one operation, from the
 first start to the first definite answer. A refusal of a replay is not definite, because the first call can still apply.
-Each write stores a unique value. Each run ends with one `transactGetItems` of
-all its keys.
+A transaction with an open outcome and a token is replayed one time. Each write stores a unique value.
+
+Each run ends with two `transactGetItems` of all its keys. A transaction with a pending commit locks its keys until the
+commit applies, and the first read succeeds only when it finds no such lock. Thus each pending commit applied before the
+first read ended, and the second read must see it.
 
 **Outcomes.** Section 4.2.6 of the DST spec gives the outcome of each answer. A failed condition is also a read of its
 key. A cancelled transaction gives one such read for each failed condition, because each participant answers alone.
@@ -142,14 +146,18 @@ key. A cancelled transaction gives one such read for each failed condition, beca
   latest end of that operation.
 
 **Cost.** On simulated correct histories of 48 operations with 4 unknown outcomes, the median search needs about 3 ms,
-and 95% need less than 25 ms. Many transactions and unknown outcomes make the search slow, so a run injects at most 4
-unknown outcomes. A search that goes above 1,000,000 states fails the run after some seconds, and the message names the
-limit.
+and 95% need less than 25 ms. Many transactions and unknown outcomes make the search slow, so a run loses at most 4
+writes that no token can replay. A search that goes above 1,000,000 states fails the run after some seconds, and the
+message names the limit.
 
 **Suite.** `history.test.ts` runs 6 clients with 8 operations each, on 4 keys. The table does not split. One property
-has no faults. The other loses requests and answers through the controls of `ControlledPartitionDO`, the commit calls
-included. A lost commit call makes the time longer between the commits of two participants. A `transactGetItems` that
-returns a part of a transaction needs that time: in 60 runs with no faults, the prototype did not find this defect.
+has no faults. The other loses requests and answers of the writes through the controls of `ControlledPartitionDO`, the
+commit calls included. It loses calls to the coordinator through the control of `ControlledTransactionCoordinatorDO`, so
+that a token replays a transaction with an open outcome.
+
+A lost commit call makes the time longer between the commits of two participants. A `transactGetItems` that returns a
+part of a transaction needs that time. With the defect `dirty-read`, the check failed in 36 of 200 runs with lost calls,
+and in 0 of 240 runs with no faults.
 
 **Defects that we miss today.** A stale read under load. A lost update between two concurrent writes. A
 `transactGetItems` that returns a part of a transaction. An answer that arrives before its effect.
@@ -267,11 +275,11 @@ timing.
 
 | Part | File time that it adds (estimate) |
 | --- | --- |
-| History: 30 runs with no faults, 15 runs with faults, 2 seeded defects | 9 s |
+| History: 30 runs with no faults, 15 runs with faults, 2 seeded defects | 11 s |
 | Differential: 10 runs, 1 seeded defect | 10 s |
 | End state of the protocol, 1 seeded defect | 4 s |
 | End state of the GSIs: 8 runs, 1 seeded defect | 8 s |
-| **Total** | **31 s** |
+| **Total** | **33 s** |
 
 The total is below 1 minute, also when no two files run at the same time.
 
