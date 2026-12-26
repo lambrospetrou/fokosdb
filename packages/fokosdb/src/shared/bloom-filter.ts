@@ -124,6 +124,7 @@ interface LayerSnapshot {
 }
 
 export interface BloomFilterSnapshot {
+	/** The format of the filter data: the layers, and how a key gives its bits. Increase it when one of them changes. */
 	version: 1;
 	errorRate: number;
 	maxSizeBytes: number;
