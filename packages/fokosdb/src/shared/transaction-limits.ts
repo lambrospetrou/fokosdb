@@ -272,6 +272,8 @@ function isEmptyKey(k: string | Uint8Array): boolean {
 
 /**
  * The content rules for one key, independent of whether it may be empty. Rejects:
+ * - a value that is not a string or a `Uint8Array`. An `ArrayBuffer` has a `byteLength` too, but the
+ *   encoding cannot copy its bytes, so different keys would get the same encoded key,
  * - lone-surrogate strings (invalid UTF-16),
  * - the NUL character in STRING keys. Binary (Uint8Array) keys may contain any byte, including 0x00.
  *
@@ -281,6 +283,12 @@ function isEmptyKey(k: string | Uint8Array): boolean {
  */
 export function validateKeyContent(name: "hashKey" | "sortKey", k: string | Uint8Array): void {
 	if (typeof k !== "string") {
+		if (!((k as unknown) instanceof Uint8Array)) {
+			throw new FokosValidationError(VALIDATION_CODES.key_type_invalid, {
+				message: `${name} must be a string or a Uint8Array`,
+				attributes: { key: name },
+			});
+		}
 		return;
 	}
 	if (k.includes("\0")) {
@@ -303,6 +311,10 @@ export function validateKeyContent(name: "hashKey" | "sortKey", k: string | Uint
  * allowed.
  */
 export function validateItemKeys(hashKey: string | Uint8Array, sortKey?: string | Uint8Array): void {
+	validateKeyContent("hashKey", hashKey);
+	if (sortKey !== undefined) {
+		validateKeyContent("sortKey", sortKey);
+	}
 	if (isEmptyKey(hashKey)) {
 		throw new FokosValidationError(VALIDATION_CODES.hash_key_empty, { message: "hashKey must not be empty" });
 	}
@@ -310,10 +322,6 @@ export function validateItemKeys(hashKey: string | Uint8Array, sortKey?: string 
 		throw new FokosValidationError(VALIDATION_CODES.sort_key_empty, {
 			message: "sortKey must not be empty (omit it for a hash-key only item)",
 		});
-	}
-	validateKeyContent("hashKey", hashKey);
-	if (sortKey !== undefined) {
-		validateKeyContent("sortKey", sortKey);
 	}
 }
 

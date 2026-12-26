@@ -59,6 +59,16 @@ describe("validateItemKeys", () => {
 		expect(() => validateItemKeys("hk")).not.toThrow();
 	});
 
+	it("rejects a key that is not a string or a Uint8Array", () => {
+		expect(() => validateItemKeys(Uint8Array.of(1), Buffer.from("sk"))).not.toThrow();
+		const notKeys = [null, 5, true, {}, [], [1], new ArrayBuffer(2), Uint16Array.of(1), new DataView(new ArrayBuffer(2))];
+		for (const notAKey of notKeys as unknown as string[]) {
+			expect(() => validateItemKeys(notAKey)).toThrow(fokosErrorWith("key_type_invalid", { key: "hashKey" }));
+			expect(() => validateItemKeys("hk", notAKey)).toThrow(fokosErrorWith("key_type_invalid", { key: "sortKey" }));
+		}
+		expect(() => validateItemKeys(undefined as unknown as string)).toThrow(fokosErrorWith("key_type_invalid", { key: "hashKey" }));
+	});
+
 	it("rejects a NUL character anywhere in the hashKey", () => {
 		expect(() => validateItemKeys("\0hk")).toThrow(fokosErrorWith("key_contains_nul", { key: "hashKey" }));
 		expect(() => validateItemKeys("h\0k")).toThrow(fokosErrorWith("key_contains_nul", { key: "hashKey" }));

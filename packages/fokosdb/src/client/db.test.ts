@@ -1772,6 +1772,31 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			}
 		});
 
+		it("rejects a key of the wrong type in every operation", async () => {
+			const db = makeDB();
+			// The types refuse these keys. An ArrayBuffer is the result of crypto.subtle.digest.
+			for (const bad of [Uint8Array.of(1, 2).buffer, 5, null] as unknown as string[]) {
+				const key = { hashKey: "hk", sortKey: bad };
+				const calls: Array<() => Promise<unknown>> = [
+					() => db.putItem({ ...key, data: "v" }),
+					() => db.getItem(key),
+					() => db.updateItem({ ...key, update: [{ action: "remove", target: { ref: "ttlAt" } }] }),
+					() => db.deleteItem(key),
+					() => db.batchGetItems({ items: [key] }),
+					() => db.batchWriteItems({ items: [{ ...key, operation: "put", data: "v" }] }),
+					() => db.transactGetItems({ items: [key] }),
+					() => db.transactWriteItems({ items: [{ ...key, operation: "put", data: "v" }] }),
+					() => db.queryItems({ queries: [{ hashKey: bad }] }),
+					() => db.queryItems({ queries: [{ hashKey: "hk", sortKeyCondition: { op: "gte", value: bad } }] }),
+					() => db.queryItems({ queries: [{ hashKey: "hk", exclusiveStartKey: { sortKey: bad } }] }),
+					() => db.scanItems({ exclusiveStartKey: key }),
+				];
+				for (const call of calls) {
+					await expect(call(), call.toString()).rejects.toThrow(fokosErrorWith("key_type_invalid"));
+				}
+			}
+		});
+
 		it("rejects a NUL in every sort-key bound a query can carry", async () => {
 			const db = makeDB();
 			const bad = "s\0k";
