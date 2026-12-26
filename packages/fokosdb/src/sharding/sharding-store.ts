@@ -668,8 +668,13 @@ export class FokosShardingStore {
 		this.#storage.kv.put<FokosStoredHashArena>(FOKOS_KV_KEYS.HASH_ARENA, { schema: 1, ...snapshot });
 	}
 
+	/**
+	 * The stored filter of promoted keys, or undefined when its record or its filter data has a format
+	 * that this code does not know. It is a cache, so the partition learns the promoted keys again.
+	 */
 	getPromotionBloom(): PartialRangeTopologySnapshot | undefined {
-		return this.#storage.kv.get<PartialRangeTopologySnapshot>(FOKOS_KV_KEYS.PROMOTION_BLOOM);
+		const record = this.#storage.kv.get<PartialRangeTopologySnapshot>(FOKOS_KV_KEYS.PROMOTION_BLOOM);
+		return record?.schema === 1 && record.promotedKeysBloom.version === 1 ? record : undefined;
 	}
 
 	/**

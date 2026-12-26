@@ -2,7 +2,8 @@ import { AddResult, BloomFilter, type BloomFilterSnapshot } from "../shared/bloo
 import type { RoutingHash } from "../protocol/sharding/keys.js";
 
 export type PartialRangeTopologySnapshot = {
-	version: 1;
+	/** The shape of this record. `promotedKeysBloom.version` is the format of the filter data. */
+	schema: 1;
 	promotedKeysBloom: BloomFilterSnapshot;
 };
 
@@ -35,7 +36,7 @@ export class PartialRangeTopology {
 
 	toSnapshot(): PartialRangeTopologySnapshot {
 		return {
-			version: 1,
+			schema: 1,
 			promotedKeysBloom: this.bloom.toSnapshot(),
 		};
 	}

@@ -70,7 +70,7 @@ describe("PartialRangeTopology", () => {
 			}
 
 			const snapshot = prt.toSnapshot();
-			expect(snapshot.version).toBe(1);
+			expect(snapshot.schema).toBe(1);
 
 			const restored = PartialRangeTopology.fromSnapshot(snapshot);
 			for (const key of keys) {

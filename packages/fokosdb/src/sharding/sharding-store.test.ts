@@ -6,6 +6,7 @@ import { KeyCodec } from "./key-codec.js";
 import { fokosErrorWith, invariantFailure } from "../../test/errors-matchers.js";
 import { asRoutingHash } from "./hash-primitives.js";
 import { HashTopology } from "./hash-topology.js";
+import { PartialRangeTopology } from "./partial-range-topology.js";
 import { FOKOS_KV_KEYS, FokosShardingStore, type FokosShardingStoreOptions } from "./sharding-store.js";
 import { DEFAULT_RUNTIME_CONFIG } from "./runtime-config.js";
 
@@ -360,6 +361,21 @@ describe("FokosShardingStore - KV records", () => {
 			expect(store.getHashArena()).toEqual({ schema: 1, ...snapshot });
 			state.storage.kv.put(FOKOS_KV_KEYS.HASH_ARENA, { ...snapshot, schema: 2 });
 			expect(store.getHashArena()).toBeUndefined();
+		});
+	});
+
+	it("ignores a stored promotion filter with a schema or a filter version that it does not know", async () => {
+		await withStore(async (store, state) => {
+			const snapshot = PartialRangeTopology.create({ maxSizeBytes: 1024, initialCapacityN: 10 }).toSnapshot();
+			await store.putPromotionBloomUnconfirmed(snapshot);
+			expect(store.getPromotionBloom()).toEqual(snapshot);
+			state.storage.kv.put(FOKOS_KV_KEYS.PROMOTION_BLOOM, { ...snapshot, schema: 2 });
+			expect(store.getPromotionBloom()).toBeUndefined();
+			state.storage.kv.put(FOKOS_KV_KEYS.PROMOTION_BLOOM, {
+				...snapshot,
+				promotedKeysBloom: { ...snapshot.promotedKeysBloom, version: 2 },
+			});
+			expect(store.getPromotionBloom()).toBeUndefined();
 		});
 	});
 
