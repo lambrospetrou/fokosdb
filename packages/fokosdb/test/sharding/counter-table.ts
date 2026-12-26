@@ -9,9 +9,6 @@ import { itemSpan } from "../../src/sharding/storage-position.js";
 const SETTLE_TIMEOUT_MS = 20_000;
 const POLL_MS = 50;
 
-/** The first routingHash of the table, and no end. */
-const WHOLE_TABLE = { start: { routingHash: new Uint8Array(8) }, end: null };
-
 export function stub(doName: string): DurableObjectStub<CounterPartitionDO> {
 	return env.COUNTER_PARTITION_DO.getByName(doName);
 }
@@ -68,15 +65,6 @@ export function makeCounterTable(maxRequests = 5) {
 		return result;
 	}
 
-	/** Sends one `clear` to the root, and removes each counter that the answer names. The default is the whole table. */
-	async function clear(req: Partial<CounterOps["clear"]["req"]> = {}) {
-		const result = await client.send("clear", root, { interval: WHOLE_TABLE, ...req });
-		for (const key of result.value.cleared) {
-			expected.delete(key);
-		}
-		return result;
-	}
-
 	/** Reads every partition of the tree. A parent comes before its children. */
 	async function tree(): Promise<TreeNode[]> {
 		const nodes: TreeNode[] = [];
@@ -116,5 +104,5 @@ export function makeCounterTable(maxRequests = 5) {
 		return nodes;
 	}
 
-	return { client, root, increment, incrementMany, clear, tree, childrenOf, settle };
+	return { client, root, increment, incrementMany, tree, childrenOf, settle };
 }

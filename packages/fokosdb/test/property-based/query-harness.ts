@@ -244,7 +244,7 @@ export async function drainFromCursor(
 // hot item in one pass, so the range root can receive more bytes than it accepts. A range root that
 // refuses a write for size queues its own split, and the retry of the write succeeds after the split.
 const TREE_HASH_SPLIT_MAX_SIZE_MB = 1;
-export const RANGE_SPLIT_MAX_SIZE_MB = 0.5;
+const RANGE_SPLIT_MAX_SIZE_MB = 0.5;
 const PROMOTE_ITEMS = 72;
 export const HOT_ITEMS = 340;
 const ITEM_BYTES = 4 * 1024;
@@ -255,7 +255,7 @@ export const HOT_HASH_KEY = "range:hot";
 // sub-queries of different shapes.
 export const COLD_HASH_KEY = "plain:cold";
 
-export const hotSortKey = (i: number) => `sk${String(i).padStart(4, "0")}`;
+const hotSortKey = (i: number) => `sk${String(i).padStart(4, "0")}`;
 // A binary sort key carries a 0xFF tag, so these sort above every string key and land in the last
 // leaf of the tree. They keep the byte order of the walk from being a pure string comparison.
 const BINARY_SORT_KEYS: Uint8Array[] = [
@@ -496,7 +496,7 @@ export async function buildFixture(): Promise<Fixture> {
  * binary sort keys, no emptied leaf and no boundaries, because every split after the build moves
  * the boundaries. `buildFixture` gives a settled tree these cases.
  */
-export async function buildSplittingFixture(): Promise<Fixture> {
+async function buildSplittingFixture(): Promise<Fixture> {
 	const { db, model } = await promotedTable();
 	await Promise.all(COLD_SORT_KEYS.map((sortKey, index) => putAndRecord(db, model, COLD_HASH_KEY, sortKey, coldData(sortKey, index))));
 	const leaves = await leavesOf(db, { queries: [{ hashKey: HOT_HASH_KEY }] });

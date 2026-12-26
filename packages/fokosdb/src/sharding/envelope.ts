@@ -95,23 +95,6 @@ export class RouteCollector {
 	}
 
 	/**
-	 * Removes the raiser mark, when a walk keeps the error of a visit and answers with a value: an answer
-	 * has no raiser. The node moves to the end of the list, so the byte cap drops it before the nodes of
-	 * the partitions that served the request.
-	 */
-	clearRaiser(): void {
-		if (this.#raiserId === undefined) {
-			return;
-		}
-		const node = this.#nodes.get(this.#raiserId);
-		if (node) {
-			this.#nodes.delete(this.#raiserId);
-			this.#nodes.set(this.#raiserId, node);
-		}
-		this.#raiserId = undefined;
-	}
-
-	/**
 	 * Removes the node of a partition that refused a forward before any handler ran, when the sender
 	 * resolves the request again. The forward still counts, because the RPC was sent.
 	 */

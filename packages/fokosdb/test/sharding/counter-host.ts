@@ -13,7 +13,6 @@ import {
 	type FokosStoragePosition,
 	fokosTopologyEntrypointFetch,
 } from "../../src/sharding/index-server.js";
-import { defaultRoutingHashSeedResolver, routingHashOf } from "../../src/sharding/hash-primitives.js";
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
 import type { FokosRouteContext } from "../../src/protocol/sharding/route-context.js";
 import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
@@ -69,7 +68,7 @@ export type CounterOps = {
 		res: { applied: CounterRow[]; failed: CounterFailure[] };
 	};
 	/**
-	 * A walk that writes: deletes the counters of an interval, and answers their keys. With
+	 * A walk that writes: deletes the counters of each partition in an interval, and answers their keys. With
 	 * `afterSplit`, the walk waits before its first visit until this partition completed a split, so the
 	 * cutover comes between the plan and the visit.
 	 */
@@ -96,7 +95,7 @@ type CounterRow = { key: string; val: number };
 /** A hash-only host uses no sort key. */
 const NO_SORT_KEY = KeyCodec.asKeyBytes(new Uint8Array());
 
-/** The interval of the one span of a walk. The tests cut each interval at a routingHash, never inside one. */
+/** The interval of the one span of a walk. */
 function intervalOf(span: FokosSpan): FokosStorageInterval {
 	if (span.kind !== "interval") {
 		throw new Error("counter host: the span of a walk is an interval");
@@ -262,10 +261,6 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 		return role === "router" && !activeRepartition;
 	}
 
-	private routingHashOf(key: string): Uint8Array {
-		return routingHashOf(KeyCodec.encode(key), this.fokos.routeContext().topology.shardGroup, defaultRoutingHashSeedResolver);
-	}
-
 	private keyCount(): number {
 		return this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM counters").one().n;
 	}
@@ -373,20 +368,9 @@ export class CounterPartitionDO extends DurableObject<Env> implements FokosShard
 					},
 				},
 				whileMigrating: "throw",
-				local: (req) => {
-					const { start, end } = req.interval;
-					const keys = sql
-						.exec<CounterRow>("SELECT key, val FROM counters ORDER BY key")
-						.toArray()
-						.map((row) => row.key)
-						.filter((key) => {
-							const at = this.routingHashOf(key).toHex();
-							return at >= start.routingHash.toHex() && (end === null || at < end.routingHash.toHex());
-						});
-					for (const key of keys) {
-						sql.exec("DELETE FROM counters WHERE key = ?", key);
-					}
-					return { cleared: keys };
+				local: () => {
+					const rows = sql.exec<{ key: string }>("DELETE FROM counters RETURNING key").toArray();
+					return { cleared: rows.map((row) => row.key) };
 				},
 			},
 		};

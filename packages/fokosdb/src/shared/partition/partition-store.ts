@@ -1482,35 +1482,22 @@ export class PartitionStore implements ItemSource {
 			const resumeAfter = owned.length === limit || scanned === scanLimit ? last : null;
 
 			// The logical delete of an expired row happened at its expiry.
-			const { deletedRows, deletedBytes } = this.#deleteRows(owned, (ttlAt) => (ttlAt ?? 0) * 1000 * TX_ORDER_TS_UNITS_PER_MS);
+			const { deletedRows, deletedBytes } = this.deleteItems(owned, (ttlAt) => (ttlAt ?? 0) * 1000 * TX_ORDER_TS_UNITS_PER_MS);
 			return { deletedRows, deletedBytes, resumeAfter };
 		});
 	}
 
 	/**
-	 * Deletes the items of one hash key at the sort keys `sks`, and updates all deletion bookkeeping, as
-	 * `deleteItem` does for one item. The caller runs it in `transactionSync`, checks the locks first,
-	 * and does not read an open cursor over `items` after this call. The metrics cover the DELETE statements only.
-	 */
-	deleteItems(opts: { routingHash: RoutingHash; hk: KeyBytes; sks: readonly KeyBytes[]; txOrderTs: number }): SqlMetrics & {
-		deletedRows: number;
-	} {
-		const { routingHash, hk, sks, txOrderTs } = opts;
-		return this.#deleteRows(
-			sks.map((sk) => ({ routingHash, hk, sk })),
-			() => txOrderTs,
-		);
-	}
-
-	/**
-	 * Deletes the rows of `keys`, with one primary-key DELETE for each. It captures each delete, and then
-	 * writes the facts and the deletion metadata one time for the list. A key with no row changes nothing.
+	 * Deletes the rows of `keys`, and updates all deletion bookkeeping, as `deleteItem` does for one item.
+	 * It writes the facts and the deletion metadata one time for the list. A key with no row changes
+	 * nothing. The caller runs it in `transactionSync`, checks the locks first, and does not read an open
+	 * cursor over `items` after this call. The metrics cover the DELETE statements only.
 	 *
 	 * `deletedAtOf` gives the transaction order timestamp of the delete of a row from its `ttlAt`. The
 	 * metadata records the maximum of that timestamp and the `last_read_ts` of the row, and the delete
 	 * revision `v + 1`. So a later create of the key starts above them.
 	 */
-	#deleteRows(
+	deleteItems(
 		keys: readonly { routingHash: RoutingHash; hk: KeyBytes; sk: KeyBytes }[],
 		deletedAtOf: (ttlAt: number | null) => number,
 	): SqlMetrics & { deletedRows: number; deletedBytes: number } {

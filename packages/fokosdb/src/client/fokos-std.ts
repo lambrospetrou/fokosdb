@@ -106,10 +106,9 @@ export class FokosDBStd {
 	 * starts at `opts.cursor` when it is present.
 	 *
 	 * When a call throws an error that can clear (`retryable`, or an overloaded Durable Object), the helper
-	 * waits a random time with exponential backoff, and sends the same page again. It does that also after
-	 * a fault that hides if the page applied. `deleteItemsByQuery` tells the effects of that. After `retry.maxAttempts`
-	 * failed calls in sequence, or on any other error, it throws the error. The pages before it stay
-	 * deleted. When `retry` is absent, it uses `db.retry`.
+	 * waits with a random exponential backoff, and sends the same page again. It does that also after a fault
+	 * that hides if the page applied: `deleteItemsByQuery` tells the effects. After `retry.maxAttempts` failed
+	 * calls in sequence, or on any other error, it throws the error. The default of `retry` is `db.retry`.
 	 *
 	 * `onPage` gets each page, and the helper waits for it before the next call. A caller that must
 	 * continue a job later stores `page.cursor` there. An error of `onPage` stops the helper, and goes to

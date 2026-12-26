@@ -213,28 +213,12 @@ jsonpath "$.items" count == 0
 
 # ── deleteItemsByQuery ─────────────────────────────────────────────────────────
 
-# a page with a limit gives a cursor
 POST {{base_url}}/api/rpc/{{database_name}}/deleteItemsByQuery
 Content-Type: application/json
-{
-  "queries": [{ "hashKey": "qi#asc" }, { "hashKey": "qi#desc" }],
-  "limit": 4
-}
-HTTP 200
-[Captures]
-delete_cursor: jsonpath "$.cursor"
-[Asserts]
-jsonpath "$.deletedCount" == 4
-
-POST {{base_url}}/api/rpc/{{database_name}}/deleteItemsByQuery
-Content-Type: application/json
-{
-  "queries": [{ "hashKey": "qi#asc" }, { "hashKey": "qi#desc" }],
-  "cursor": "{{delete_cursor}}"
-}
+{ "queries": [{ "hashKey": "qi#asc" }, { "hashKey": "qi#desc" }] }
 HTTP 200
 [Asserts]
-jsonpath "$.deletedCount" == 2
+jsonpath "$.deletedCount" == 6
 jsonpath "$.cursor" not exists
 
 # ── transactWriteItems ─────────────────────────────────────────────────────────

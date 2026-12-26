@@ -603,29 +603,24 @@ do {
 
 The rules of a delete by query:
 
-- Without a `filter`, it deletes each item that `queries` select. `filter: undefined` is no filter, and an `and` with no
-  `args` accepts each item. A `begins_with` with an empty `prefix`, and a `range` with no bounds, select the whole hash
-  key.
-- The cursor does not hold the filter. A page with a cursor and no `filter` deletes each item after the cursor.
-- A request with an unknown field, or with a wrong type in `sortKeyCondition` or `scanIndexForward`, fails with
-  `delete_by_query_fields_invalid`, and deletes nothing.
-- In one page, a partition deletes the matches of one query together. A page is not atomic across queries or partitions.
-- A job does not delete an item that a write creates or changes behind its cursor. Stop the writes first, or run the job
-  again.
+- Without a `filter`, it deletes each item that `queries` select. `filter: undefined` is no filter. A `begins_with`
+  with an empty `prefix`, and a `range` with no bounds, select the whole hash key.
+- The cursor does not hold the filter, so send the same `filter` with each page.
+- A request with an unknown field, or with a wrong type in a query, fails with `delete_by_query_fields_invalid`, and
+  deletes nothing.
 - `limit` is the number of items that a page evaluates, not the number that it deletes. The default and the maximum are
   100,000, and a page also stops after 100 MiB of items. A partition serves no other request while it does its part of
   a page, which can take seconds. Use a lower `limit` when the partition also serves other traffic.
+- A page is not atomic across queries or partitions. A job does not delete an item that a write creates or changes behind
+  its cursor.
 - A page stops, with a cursor, at an item that a transaction holds. When that is the first item of the page, the call
-  throws `item_locked_by_transaction`. `deleteAllByQuery` waits and tries again, until
-  `retry.maxAttempts` calls in sequence fail (default 5).
-- `deleteAllByQuery` throws when it cannot complete the job, and the deletes before the error stay. To continue a large
-  job in another Worker invocation, store `page.cursor` in its `onPage` option, and give it back as `cursor`
-  with the same `queries` and `filter`.
+  throws `item_locked_by_transaction`. `deleteAllByQuery` waits and tries again.
+- `deleteAllByQuery` throws when `retry.maxAttempts` calls in sequence fail, or at once on an error that a retry
+  cannot clear. The deletes before the error stay. To continue a large job in another Worker invocation, store
+  `page.cursor` in its `onPage` option.
 - After a fault, `deleteAllByQuery` sends the page again, although the first call can have deleted items. Thus
   `deletedCount` is a lower bound. A late first call can also delete a matching item that you created after it. A filter
   with an upper limit, as in the example, prevents that.
-- Each deleted item is at least one row written in the Durable Objects bill. The rows that a filter refuses are rows
-  read, so a narrow `sortKeyCondition` costs less than a filter.
 - It works on the base table only, not on a GSI. The GSIs and the push targets get the deletes in the background.
 
 ### Custom partition operations

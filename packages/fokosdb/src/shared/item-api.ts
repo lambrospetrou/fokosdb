@@ -872,24 +872,17 @@ export function* queryItemsSteps(
 	return { items, count, scannedCount, cursor, rowsReturned };
 }
 
-/** The fields that a request of `deleteItemsByQuery` can have. */
-const DELETE_FIELDS: Record<keyof DeleteItemsByQueryOptions, true> = { queries: true, filter: true, limit: true, cursor: true };
-const DELETE_QUERY_FIELDS: Record<keyof QueryItemsOptions["queries"][number], true> = {
-	hashKey: true,
-	sortKeyCondition: true,
-	scanIndexForward: true,
+/** The bounds that each sort-key condition can have. */
+const CONDITION_BOUNDS: Record<SortKeyCondition["op"], string[]> = {
+	eq: ["value"],
+	lt: ["value"],
+	lte: ["value"],
+	gt: ["value"],
+	gte: ["value"],
+	between: ["lower", "upper"],
+	begins_with: ["prefix"],
+	range: ["lower", "upper"],
 };
-const DELETE_CONDITION_FIELDS: { [C in SortKeyCondition as C["op"]]: Record<keyof C, true> } = {
-	eq: { op: true, value: true },
-	lt: { op: true, value: true },
-	lte: { op: true, value: true },
-	gt: { op: true, value: true },
-	gte: { op: true, value: true },
-	between: { op: true, lower: true, upper: true },
-	begins_with: { op: true, prefix: true },
-	range: { op: true, lower: true, upper: true },
-};
-const DELETE_BOUND_FIELDS = { value: true, inclusive: true } as const;
 
 function refuseDeleteField(where: string, field: string): never {
 	throw new FokosValidationError(VALIDATION_CODES.delete_by_query_fields_invalid, {
@@ -898,31 +891,26 @@ function refuseDeleteField(where: string, field: string): never {
 	});
 }
 
-function refuseUnknownFields(where: string, value: object, known: Record<string, true>): void {
-	for (const field of Object.keys(value)) {
-		if (!Object.hasOwn(known, field)) {
-			refuseDeleteField(where, field);
-		}
+function refuseUnknownFields(where: string, value: object, known: string[]): void {
+	const field = Object.keys(value).find((name) => !known.includes(name));
+	if (field !== undefined) {
+		refuseDeleteField(where, field);
 	}
 }
 
 /** Refuses a condition that is not one of the `SortKeyCondition` forms. The encoding of a bound checks its value. */
 function checkDeleteCondition(condition: SortKeyCondition): void {
-	if (condition === null || !Object.hasOwn(DELETE_CONDITION_FIELDS, condition.op)) {
+	if (condition === null || !Object.hasOwn(CONDITION_BOUNDS, condition.op)) {
 		refuseDeleteField("sortKeyCondition", "op");
 	}
-	refuseUnknownFields("sortKeyCondition", condition, DELETE_CONDITION_FIELDS[condition.op]);
-	if (condition.op !== "range") {
-		return;
-	}
-	for (const side of ["lower", "upper"] as const) {
-		const bound = condition[side];
+	refuseUnknownFields("sortKeyCondition", condition, ["op", ...CONDITION_BOUNDS[condition.op]]);
+	for (const bound of condition.op === "range" ? [condition.lower, condition.upper] : []) {
 		// `normalizeSkInterval` takes each falsy bound as no bound.
 		if (bound !== undefined) {
 			if (typeof bound?.inclusive !== "boolean") {
-				refuseDeleteField("sortKeyCondition", side);
+				refuseDeleteField("range", "inclusive");
 			}
-			refuseUnknownFields(side, bound, DELETE_BOUND_FIELDS);
+			refuseUnknownFields("range", bound, ["value", "inclusive"]);
 		}
 	}
 }
@@ -934,10 +922,10 @@ function checkDeleteCondition(condition: SortKeyCondition): void {
  * mistakes could delete more than the caller wants.
  */
 export function deleteItemsByQueryPage(opts: DeleteItemsByQueryOptions, limits: FokosDBLimits) {
-	refuseUnknownFields("options", opts, DELETE_FIELDS);
+	refuseUnknownFields("options", opts, ["queries", "filter", "limit", "cursor"]);
 	requireQueries(opts.queries);
 	for (const query of opts.queries) {
-		refuseUnknownFields("queries", query, DELETE_QUERY_FIELDS);
+		refuseUnknownFields("queries", query, ["hashKey", "sortKeyCondition", "scanIndexForward"]);
 		if (query.scanIndexForward !== undefined && typeof query.scanIndexForward !== "boolean") {
 			refuseDeleteField("queries", "scanIndexForward");
 		}

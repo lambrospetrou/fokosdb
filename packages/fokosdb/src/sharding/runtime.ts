@@ -1307,9 +1307,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	/**
 	 * Gives the visits of a plan to the walk of the host. In the owned scope the walk admits the spans
 	 * of its local visits one time, runs `beforeForward`, and applies the signals. In a read-through it
-	 * does none of these, and each local call has the caller slice. The signals of the local visits that
-	 * completed apply with the next forward, and at the end of the walk also when it throws, because their
-	 * writes are committed.
+	 * does none of these, and each local call has the caller slice.
 	 */
 	async #walkPlans(
 		op: string,
@@ -1349,13 +1347,6 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 			const { call, signals: own } = this.#localCall(slice, spans);
 			collector.add(this.#selfNode("executed"));
 			const out = this.#runLocal(descriptor, r, call, collector.level);
-			if (isThenable(out)) {
-				// An async handler can signal until it settles, and one that rejects gives no signal.
-				return out.then((value) => {
-					signals.push(...own);
-					return value;
-				});
-			}
 			signals.push(...own);
 			return out;
 		};
@@ -1385,27 +1376,16 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 					// A walk that forwards makes this partition a router of the request. A leaf that also ran
 					// the handler keeps its `executed` role, because `executed` outranks `merged`.
 					collector.add(this.#selfNode("merged"));
-					const answer = this.#forwardRangeVisit(op, compiled, visit, r, collector, (part, again) =>
-						walk(part, again, this.#ownershipEpoch),
-					);
-					if (signals.length > 0) {
-						// The writes of the earlier local visits are committed. Their signals do not wait for this RPC.
-						answer.catch(() => {});
-						await this.#applySignalsIn(scope, signals.splice(0));
-					}
-					return await answer;
+					return await this.#forwardRangeVisit(op, compiled, visit, r, collector, (part, again) => walk(part, again, this.#ownershipEpoch));
 				},
 			});
 		};
 		// The first plan is admitted already, before `beforeForward`.
-		try {
-			const value = await walk(req, plan, this.#ownershipEpoch, false);
-			// The walk of the host can keep the error of a visit and answer with the visits before it.
-			collector.clearRaiser();
-			return value;
-		} finally {
-			await this.#applySignalsIn(scope, signals);
+		const value = await walk(req, plan, this.#ownershipEpoch, false);
+		if (owned) {
+			await this.#applySignals(signals);
 		}
+		return value;
 	}
 
 	/**
@@ -1739,7 +1719,11 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * be `readOnly`: only `dispatch` checks for a cutover before each local visit.
 	 */
 	visitsOf<K extends keyof Ops & string>(op: K, req: Ops[K]["req"]): { visits: FokosVisit[]; resume: FokosStoragePosition | null } {
-		const compiled = this.#readOnlyWalk(op);
+		const compiled = this.#compiled[op];
+		invariant(
+			compiled?.kind === "walk" && routedDescriptor(compiled).readOnly === true,
+			() => `fokos/runtime: ${op} is not a readOnly walk`,
+		);
 		const span = intervalSpan(this.#spansOf(op, compiled, req));
 		const plan = this.#planWalk(op, span, walkExecution(compiled).order(req), true);
 		return { visits: plan.plans.map((p) => p.visit), resume: plan.resume };
@@ -1756,7 +1740,11 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 
 	/** Forwards one visit that `visitsOf` planned, with the miss ladder of every forward. */
 	async forwardVisit<K extends keyof Ops & string>(visit: FokosVisit, op: K, req: Ops[K]["req"]): Promise<FokosEnvelope<Ops[K]["res"]>> {
-		const compiled = this.#readOnlyWalk(op);
+		const compiled = this.#compiled[op];
+		invariant(
+			compiled?.kind === "walk" && routedDescriptor(compiled).readOnly === true,
+			() => `fokos/runtime: ${op} is not a readOnly walk`,
+		);
 		const descriptor = routedDescriptor(compiled);
 		const execution = walkExecution(compiled);
 		const collector = new RouteCollector(FOKOS_PROTOCOL_LEVEL);
@@ -1783,19 +1771,6 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		const value = await this.#forwardRangeVisit(op, compiled, visit, req, collector, walkAgain);
 		await this.#applySignals(signals);
 		return envelope(value as Ops[K]["res"], collector.build());
-	}
-
-	/** The operation of `visitsOf` and `forwardVisit`. Neither checks for a cutover before a local visit, so neither can write. */
-	#readOnlyWalk(op: string): CompiledOperation {
-		const compiled = this.#compiled[op];
-		invariant(compiled?.kind === "walk", () => `fokos/runtime: ${op} is not a walk`);
-		if (routedDescriptor(compiled).readOnly !== true) {
-			throw new FokosInternalError(SHARDING_INTERNAL_CODES.sharding_operation_invalid, {
-				message: "a host can walk the visits of a readOnly operation only",
-				attributes: { operation: op, execution: compiled.kind },
-			});
-		}
-		return compiled;
 	}
 
 	// ═══ signals and jobs ═══════════════════════════════════════════════════
@@ -2818,9 +2793,7 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 	 * failed target. `walkAgain` walks every other new plan for the part of this visit. Every retry of a
 	 * cache miss goes through the same ladder, so a miss on a retry cannot skip a fallback.
 	 * `maxForwardRetries` bounds the misses one call can absorb.
-	 *
-	 * A router below the target can serve one visit before another visit fails, so the fallback can send a
-	 * visit again to an owner that served it. Each visit of a walk that writes is safe to repeat.
+	 * The fallback can send a visit again to an owner below the target that served it already.
 	 */
 	async #forwardRangeVisit(
 		op: string,
@@ -3672,8 +3645,7 @@ function hashPathOwns(idBytes: Uint8Array, routingHash: RoutingHash, topology: {
 
 /**
  * True when the lifecycle gate of a target in `awaiting_data` refused the request. The gate refuses
- * before the handler of that target runs. A walk that writes can have served other visits before it, and
- * each of them is safe to repeat.
+ * before the handler of that target runs.
  *
  * The error can come from a partition below the one that the sender called. For example, a range root
  * cuts over and splits, and its range child stays in `awaiting_data` until its first page arrives. The

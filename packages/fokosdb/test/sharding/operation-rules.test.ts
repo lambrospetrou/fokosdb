@@ -5,12 +5,9 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FokosShardingRuntime } from "../../src/sharding/runtime.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
-import { FokosUnavailableError } from "../../src/shared/errors.js";
-import { SHARDING_UNAVAILABLE_CODES } from "../../src/sharding/errors.js";
-import { asRoutingHash, routingHashOf, defaultRoutingHashSeedResolver } from "../../src/sharding/hash-primitives.js";
-import { FokosShardingStore } from "../../src/sharding/sharding-store.js";
+import { routingHashOf, defaultRoutingHashSeedResolver } from "../../src/sharding/hash-primitives.js";
 import { hashKeyInterval } from "../../src/sharding/storage-position.js";
-import type { FokosOperations, FokosShardingHooks, FokosSpan, FokosVisit } from "../../src/sharding/runtime-types.js";
+import type { FokosOperations, FokosShardingHooks, FokosSpan } from "../../src/sharding/runtime-types.js";
 import type { CounterPolicy } from "./counter-host.js";
 import { makeCounterTable, stub } from "./counter-table.js";
 import { fokosErrorWith } from "../errors-matchers.js";
@@ -18,7 +15,7 @@ import { fokosErrorWith } from "../errors-matchers.js";
 type Ops = {
 	tokenRead: { req: { token: string }; res: { spans: FokosSpan[] } };
 	intervalAsOwner: { req: { token: string }; res: null };
-	scan: { req: { routingHash: Uint8Array; end: Uint8Array | null; desc?: boolean; fail?: boolean }; res: { spans: FokosSpan[] } };
+	scan: { req: { routingHash: Uint8Array; end: Uint8Array | null; desc?: boolean }; res: { spans: FokosSpan[] } };
 	/** A request with no list of parts: the footprint has one span for each distinct token of `csv`. */
 	fromCsv: { req: { csv: string }; res: { csv: string; spans: FokosSpan[] }; span: TokenSpan };
 	taggedScan: { req: { routingHash: Uint8Array; end: Uint8Array; tag: string }; res: null; span: TaggedInterval };
@@ -28,13 +25,8 @@ type Ops = {
 type TokenSpan = Extract<FokosSpan<{ token: string }>, { kind: "hash_key" }>;
 type TaggedInterval = Extract<FokosSpan<{ tag: string }>, { kind: "interval" }>;
 
-const wholeTable = { routingHash: new Uint8Array(8), end: null };
-
-const hooks = (admitted: FokosSpan[][], splitChecks: { count: number }): FokosShardingHooks<CounterPolicy> => ({
-	evaluateSplit: () => {
-		splitChecks.count++;
-		return false;
-	},
+const hooks = (admitted: FokosSpan[][]): FokosShardingHooks<CounterPolicy> => ({
+	evaluateSplit: () => false,
 	migration: { buildPage: () => ({ page: [], nextCursor: null }), applyPage: () => {}, validatePage: () => {} },
 	admit: ({ spans }) => {
 		admitted.push([...spans]);
@@ -111,21 +103,18 @@ async function withRuntime(
 		runtime: FokosShardingRuntime<CounterPolicy, Ops>,
 		root: ReturnType<typeof makeCounterTable>["root"],
 		admitted: FokosSpan[][],
-		splitChecks: { count: number },
-		storage: DurableObjectStorage,
 	) => Promise<void>,
 ): Promise<void> {
 	const table = makeCounterTable(100);
 	await runInDurableObject(stub(table.root.doName), async (_instance, state) => {
 		const admitted: FokosSpan[][] = [];
-		const splitChecks = { count: 0 };
 		const runtime = new FokosShardingRuntime<CounterPolicy, Ops>({
 			ctx: state,
 			stub: (_ctx, doName) => stub(doName),
 			operations,
-			hooks: hooks(admitted, splitChecks),
+			hooks: hooks(admitted),
 		});
-		await fn(runtime, table.root, admitted, splitChecks, state.storage);
+		await fn(runtime, table.root, admitted);
 	});
 }
 
@@ -143,113 +132,12 @@ describe("operation rules", () => {
 		);
 	});
 
-	it("runs a walk that writes through dispatch only", async () => {
+	it("runs a walk that writes through dispatch, and visitsOf refuses it", async () => {
 		const operations: FokosOperations<Ops> = { ...validOps, scan: { ...validOps.scan, readOnly: false, whileMigrating: "throw" } };
+		const wholeTable = { routingHash: new Uint8Array(8), end: null };
 		await withRuntime(operations, async (runtime, root) => {
-			const { value } = await runtime.dispatch("scan", root, wholeTable);
-			expect(value.spans).toHaveLength(1);
-			const refusal = fokosErrorWith("sharding_operation_invalid", { operation: "scan", execution: "walk" });
-			expect(() => runtime.visitsOf("scan", wholeTable)).toThrow(refusal);
-			const visit: FokosVisit = { target: root, spans: [], speculative: false };
-			await expect(runtime.forwardVisit(visit, "scan", wholeTable)).rejects.toThrow(refusal);
-		});
-		await withRuntime(validOps, async (runtime, root) => {
-			await runtime.dispatch("scan", root, wholeTable);
-			expect(runtime.visitsOf("scan", wholeTable).visits).toHaveLength(1);
-		});
-	});
-
-	it("applies the signals of each local visit that completed when the walk throws", async () => {
-		const local: FokosOperations<Ops>["scan"]["local"] = (req, call) => {
-			call.signal({ evaluateSplit: true });
-			if (req.fail) {
-				throw new FokosUnavailableError(SHARDING_UNAVAILABLE_CODES.partition_migrating, { message: "a later visit fails" });
-			}
-			return { spans: [] };
-		};
-		const scan = (visitsBeforeFailure: number, localMode: "sync" | "async") =>
-			({
-				...validOps.scan,
-				readOnly: false,
-				whileMigrating: "throw",
-				execution: {
-					kind: "walk",
-					order: () => "asc",
-					split: (req) => req,
-					walk: async ({ request, local }) => {
-						for (let i = 0; i < visitsBeforeFailure; i++) {
-							await local(request);
-						}
-						return await local({ ...request, fail: true });
-					},
-				},
-				localMode,
-				local: localMode === "sync" ? local : async (req, call) => await scheduler.wait(1).then(() => local(req, call)),
-			}) as FokosOperations<Ops>["scan"];
-		for (const localMode of ["sync", "async"] as const) {
-			for (const completed of [0, 1]) {
-				await withRuntime({ ...validOps, scan: scan(completed, localMode) }, async (runtime, root, _admitted, splitChecks) => {
-					await expect(runtime.dispatch("scan", root, wholeTable)).rejects.toThrow("a later visit fails");
-					// The visit that threw wrote nothing, so its signal does not apply.
-					expect(splitChecks.count).toBe(completed);
-				});
-			}
-		}
-	});
-
-	it("applies the signals of a local visit while the walk waits for the next remote visit", async () => {
-		const promoted = asRoutingHash(new Uint8Array(8).fill(0x11));
-		const order: string[] = [];
-		let checksDuringForward: number | undefined;
-		let checks: { count: number } | undefined;
-		const scan = {
-			...validOps.scan,
-			readOnly: false,
-			whileMigrating: "throw",
-			execution: {
-				kind: "walk",
-				order: () => "asc",
-				split: (req) => req,
-				walk: async ({ request, visits, local, forward }) => {
-					for (const visit of visits) {
-						order.push(visit.target === "local" ? "local" : "remote");
-						await (visit.target === "local" ? local(request) : forward(visit, request));
-					}
-					return { spans: [] };
-				},
-			},
-			local: (_req, call) => {
-				call.signal({ evaluateSplit: true });
-				return { spans: [] };
-			},
-			forward: async () => {
-				await scheduler.wait(20);
-				checksDuringForward = checks!.count;
-				return { value: { spans: [] }, routing: { servedBy: [], forwardCount: 0, servedByTruncated: false } };
-			},
-		} as FokosOperations<Ops>["scan"];
-		await withRuntime({ ...validOps, scan }, async (runtime, root, _admitted, splitChecks, storage) => {
-			checks = splitChecks;
-			// The first request creates the identity. Then a promoted routingHash cuts the table in 3 visits.
-			await runtime.dispatch("tokenRead", root, { token: "t-1" });
-			const store = new FokosShardingStore(storage);
-			const now = Date.now();
-			store.insertRepartition({
-				id: "promotion-1",
-				seq: 1,
-				kind: "key_promotion",
-				state: "completed",
-				routingHash: promoted,
-				queuedAt: now,
-				nextAttemptAt: now,
-			});
-			store.insertRouteOverride(promoted, "promotion-1");
-
-			await runtime.dispatch("scan", root, wholeTable);
-
-			expect(order).toEqual(["local", "remote", "local"]);
-			expect(checksDuringForward).toBe(1);
-			expect(splitChecks.count).toBe(2);
+			expect((await runtime.dispatch("scan", root, wholeTable)).value.spans).toHaveLength(1);
+			expect(() => runtime.visitsOf("scan", wholeTable)).toThrow(fokosErrorWith("invariant_failed"));
 		});
 	});
 

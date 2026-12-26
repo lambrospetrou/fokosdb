@@ -312,10 +312,9 @@ export type FokosExecution<Req, Res, S extends FokosSpan = FokosSpan> =
 	 * The host visits the owners of one interval span in storage order, and owns the budget, the early
 	 * exit, and the folding of the answers.
 	 *
-	 * A walk can write. One visit then commits before the next one starts, so a walk that throws can leave
-	 * the writes of its earlier visits. The runtime or the caller can also run a visit again, so the local
-	 * effect of each visit must be safe to repeat. The runtime admits all the local visits of a plan before
-	 * the first one runs, and not again before a later one.
+	 * A walk can write. One visit then commits before the next one starts, so a walk that throws leaves the
+	 * writes of its earlier visits, and drops their signals. The runtime or the caller can also run a visit
+	 * again, so the local effect of each visit must be safe to repeat.
 	 */
 	| {
 			kind: "walk";

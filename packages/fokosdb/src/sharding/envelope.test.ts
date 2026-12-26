@@ -155,16 +155,6 @@ describe("RouteCollector", () => {
 			expect(routing.servedByTruncated).toBe(true);
 		});
 
-		it("an answer after a kept error drops the node of the raiser first", () => {
-			const collector = new RouteCollector(FOKOS_PROTOCOL_LEVEL);
-			collector.mergeForwarded(routingOf([node("served")]));
-			collector.addRaiser(oversized("failed", "executed"));
-			collector.clearRaiser();
-			const routing = collector.build();
-			expect(routing.servedBy.map((n) => n.ref.doName)).toEqual(["t.h.served"]);
-			expect(routing.servedByTruncated).toBe(true);
-		});
-
 		it("clears the raiser mark when it forgets the raiser", () => {
 			const collector = new RouteCollector(FOKOS_PROTOCOL_LEVEL);
 			collector.addRaiser(oversized("target", "merged"));

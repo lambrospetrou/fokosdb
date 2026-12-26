@@ -238,7 +238,9 @@ describe("FokosDBStd.deleteAllByQuery", () => {
 
 	it("sends each cursor until a page has none, and sums the counts", async () => {
 		const { db, calls, waits } = deleter([page("c1"), page("c2"), page()]);
-		const total = await FokosDBStd.deleteAllByQuery(db, { ...OPTIONS, cursor: "c0" });
+		const pages: DeleteItemsByQueryResult[] = [];
+		const total = await FokosDBStd.deleteAllByQuery(db, { ...OPTIONS, cursor: "c0" }, { onPage: (p) => void pages.push(p) });
+		expect(pages).toEqual([page("c1"), page("c2"), page()]);
 		expect(total).toEqual({ deletedCount: 3, scannedCount: 6 });
 		expect(calls).toEqual(["c0", "c1", "c2"].map((cursor) => ({ ...OPTIONS, cursor })));
 		expect(waits).toEqual([]);
@@ -289,12 +291,5 @@ describe("FokosDBStd.deleteAllByQuery", () => {
 			["c2", 2],
 		]);
 		expect(calls).toHaveLength(2);
-	});
-
-	it("gives the last page to onPage", async () => {
-		const { db } = deleter([page()]);
-		const pages: DeleteItemsByQueryResult[] = [];
-		await FokosDBStd.deleteAllByQuery(db, OPTIONS, { onPage: (p) => void pages.push(p) });
-		expect(pages).toEqual([page()]);
 	});
 });

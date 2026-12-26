@@ -233,20 +233,18 @@ first.
 
 #### 4.2.2 The sharding runtime
 
-Four changes in `packages/fokosdb/src/sharding/runtime.ts`:
+Three changes in `packages/fokosdb/src/sharding/runtime.ts`:
 
 1. **`walk` accepts an operation that writes.** `needsReadOnly` is then false for each execution kind, so the field and
    its check go away. The rule that `whileMigrating: "read_source"` needs `readOnly` stays. The comments of
    `FokosOperationGates.readOnly` and of the `walk` execution change with it.
 2. **`#forwardRangeVisit` gives the `readOnly` flag of the operation to `#missLadder`.** Today it gives the constant
    `true`. The flag selects the fallback after `repartition_not_cut_over`, which is a fallback for reads only.
-3. **`visitsOf` and `forwardVisit` refuse a walk that is not `readOnly`,** with `sharding_operation_invalid`. The local
-   function of `forwardVisit` has no epoch check, so after a cutover it could write a row that another partition owns.
-   Neither method has a caller today.
-4. **`#walkPlans` applies the signals of the completed local visits also when the walk throws.** A visit commits before
-   the next one starts. Without this change, the error of a later visit drops the split check or the job that the
-   earlier write asked for. The signals also apply before the walk waits for a remote visit, so a restart during that
-   visit does not drop them.
+3. **`visitsOf` and `forwardVisit` refuse a walk that is not `readOnly`.** The local function of `forwardVisit` has no
+   epoch check, so after a cutover it could write a row that another partition owns. Neither method has a caller today.
+
+A walk that throws drops the signals of its completed visits, as before. The delete gives no signal. A later operation
+that signals from a walk, for example an update that grows an item, must first change this.
 
 The four conditions of section 4.2.12 of `docs/agent-plans/2026-11-28-routing-by-footprint-and-execution.md` hold:
 
@@ -311,8 +309,8 @@ No other request runs between the steps, so each key still matches at its delete
 The chunk limits the memory. With the default limit of 512 bytes for a sort key, a chunk holds about 0.5 MB of keys.
 One list for 100,000 candidates would hold about 50 MB, and the isolate has 128 MB.
 
-**The shared delete.** `PartitionStore.deleteExpiredItems` has the loop that this operation needs. The loop moves to a
-private method that both callers use. For each key, it does these steps:
+**The shared delete.** `PartitionStore.deleteExpiredItems` has the loop that this operation needs. The loop moves to
+`PartitionStore.deleteItems`, which both callers use. For each key, it does these steps:
 
 1. It deletes the row by its primary key, with `RETURNING` for the facts of the row.
 2. It records the delete in the outbox with `#captureDelete`, at the revision `v + 1`.
@@ -350,9 +348,6 @@ The byte limit of a page must hold one item of the maximum size. Otherwise a pag
 A walk or a client that keeps an error logs it with `console.warn`, with its `code` and its `error_id`. The error is
 not lost: the next page starts at the same place, and throws it when the cause is still there. This is different from a
 `fan_out`, where a failed part must fail the operation, because a `fan_out` has no cursor to report the part.
-
-When the walk keeps an error, the partition that raised it must not stay the raiser in the routing of the answer.
-`RouteCollector.build` puts the raiser first and always keeps it, and an answer has no raiser.
 
 `walkRangeVisits` and the new walk share the selection and the clip of the visits.
 
@@ -498,9 +493,8 @@ Its spec must decide these points:
 
 #### 4.2.13 Testing
 
-- **Runtime.** On the counter host: a walk that writes is accepted. Its signals apply when a later visit fails.
-  `visitsOf` and `forwardVisit` refuse it. A `read_source` operation that writes is still refused. A cutover between
-  the plan and a local visit sends the write to the new owner.
+- **Runtime.** A walk that writes is accepted, and `visitsOf` refuses it. A `read_source` operation that writes is still
+  refused. On the counter host, a cutover between the plan and a local visit sends the write to the new owner.
 - **Partition.**
   - The filter, both directions, each limit, and an item with no sort key.
   - A visit of more than one chunk, with a lock, a limit, and a throw in a later chunk.
@@ -517,8 +511,7 @@ Its spec must decide these points:
 - **Helper.** The backoff after a lock and after a fault, the reset of the count, the end of the attempts, and
   `onPage`.
 - **Properties.** With the model of `test/property-based/query-harness.ts`: after `deleteAllByQuery`, the table holds
-  exactly the items that did not match. One suite runs on a settled range tree. One suite runs while a split or a
-  promotion is active. One suite runs with concurrent transactions, and no committed write of a transaction is lost.
+  exactly the items that did not match. One suite runs on a settled range tree, and one suite runs while a leaf splits.
 
 ## 5. Alternative options
 

@@ -795,20 +795,17 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	}
 
 	/**
-	 * Deletes the items that `queries` select and that `filter` accepts, one page for each call. A page
-	 * evaluates at most `limit` candidates and 100 MiB of items. Send the `cursor` of each page in the next
-	 * call until a page has none, or use `FokosDBStd.deleteAllByQuery`. The items of one partition visit are
-	 * deleted together, and a page is not atomic across partitions.
+	 * Deletes the items that `queries` select and that `filter` accepts, one page for each call. Send the
+	 * `cursor` of each page in the next call until a page has none, or use `FokosDBStd.deleteAllByQuery`. A
+	 * page is not atomic across partitions.
 	 *
 	 * A page also stops, with a cursor, at an item that a transaction holds, or at a partition that fails.
-	 * When it stops there before any progress, the method throws the error, and the caller can send the same
-	 * page again.
+	 * When it stops there before any progress, the method throws the error.
 	 *
-	 * The client does not send a page again after a fault of the runtime, because the partition can have
-	 * deleted items before the fault. A caller that sends the page again accepts two effects. The counts do
-	 * not include the items of the lost answer. And the first call can still arrive late, and delete a
-	 * matching item that the application created after it. A filter with an upper limit, for example on a
-	 * creation time, prevents the second effect.
+	 * The client does not send a page again after a fault of the runtime. A caller that does so accepts two
+	 * effects. The counts do not include the items of the lost answer. And the first call can still arrive
+	 * late, and delete a matching item that the application created after it. A filter with an upper limit,
+	 * for example on a creation time, prevents the second effect.
 	 */
 	async deleteItemsByQuery(opts: DeleteItemsByQueryOptions): Promise<DeleteItemsByQueryResult> {
 		return await withFokosErrors(async () => await this.#deleteItemsByQuery(opts));

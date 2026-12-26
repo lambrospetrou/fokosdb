@@ -1830,7 +1830,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 			for (let isDrained = false; !isDrained && out.nextCursor === null; ) {
 				// One row beyond the budget tells a stopped page from a drained interval.
 				const limit = Math.min(DELETE_CHUNK_ITEMS, Math.max(0, req.remainingEvaluatedItems - out.scannedCount) + 1);
-				const sks: KeyBytes[] = [];
+				const matches: Array<{ routingHash: RoutingHash; hk: KeyBytes; sk: KeyBytes }> = [];
 				let candidates = 0;
 				const scan = this.#store.scanQueryPage(
 					{
@@ -1866,13 +1866,13 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 						out.evaluatedBytes += itemBytes;
 						lastEvaluated = { hk, sk };
 						if (matched) {
-							sks.push(sk);
+							matches.push({ routingHash, hk, sk });
 						}
 						return true;
 					},
 				);
 				isDrained = candidates < limit;
-				const deleted = this.#store.deleteItems({ routingHash, hk, sks, txOrderTs });
+				const deleted = this.#store.deleteItems(matches, () => txOrderTs);
 				out.deletedCount += deleted.deletedRows;
 				rowsRead += scan.rowsRead + deleted.rowsRead;
 				rowsWritten += scan.rowsWritten + deleted.rowsWritten;

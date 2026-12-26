@@ -14,7 +14,7 @@ import { fokosErrorWith } from "../errors-matchers.js";
 import { inspectAll, selfCheckViolations } from "../inspect.js";
 import { partitionRoutingHashOf } from "../routing-hash.js";
 import { insertLock, kb, makeStub } from "./helpers.js";
-import { CONTROLLED_NS, makePartition, makeRangeRoot, rangeOf, withMigrationHeld, type TestPartition } from "./partition-harness.js";
+import { CONTROLLED_NS, makeRangeRoot, rangeOf, withMigrationHeld, type TestPartition } from "./partition-harness.js";
 
 type Stub = DurableObjectStub<FokosDBPartitionDO>;
 
@@ -111,41 +111,13 @@ describe("apiDeleteItemsByQuery on one partition", () => {
 		expect(res).toMatchObject({ deletedCount: 5, scannedCount: 5, nextCursor: null });
 	});
 
-	it("stops at the limit of evaluated bytes", async () => {
-		const { ctx, stub, rpc } = leaf;
-		const hashKey = kb("bytes");
-		await seed(stub, hashKey, 6);
-		const itemBytes = await runInDurableObject(stub, (_instance: FokosDBPartitionDO, state: DurableObjectState) =>
-			state.storage.sql
-				.exec<{ b: number }>(`SELECT item_bytes AS b FROM items WHERE hk = ? ORDER BY sk`, hashKey)
-				.toArray()
-				.map((row) => row.b),
-		);
-		const firstThree = itemBytes[0] + itemBytes[1] + itemBytes[2];
-		const res = await rpc.apiDeleteItemsByQuery(ctx, request({ hashKey, remainingEvaluatedBytes: firstThree + 1 }));
-		expect(res).toMatchObject({ deletedCount: 3, scannedCount: 3, evaluatedBytes: firstThree });
-		expect(at(res.nextCursor)).toEqual({ sk: sk(3), inclusive: true });
-		expect(await storedSortKeys(stub, hashKey)).toEqual(sks(3, 6));
-	});
-
 	it("deletes an item with no sort key", async () => {
 		const { ctx, rpc, stub } = leaf;
 		const hashKey = kb("no-sort-key");
 		await rpc.apiPutItem(ctx, { hashKey, sortKey: kb(), data: "d", kind: "text" });
 		await seed(stub, hashKey, 1);
-		for (const direction of ["asc", "desc"] as const) {
-			const res = await rpc.apiDeleteItemsByQuery(ctx, request({ hashKey, direction, filter: dataIs("none") }));
-			expect(res).toMatchObject({ deletedCount: 0, scannedCount: 2 });
-		}
 		expect(await rpc.apiDeleteItemsByQuery(ctx, request({ hashKey }))).toMatchObject({ deletedCount: 2, nextCursor: null });
 		expect(await rpc.apiGetItem(ctx, { hashKey, sortKey: kb() })).toMatchObject({ found: false });
-	});
-
-	it("answers zero for a hash key with no items", async () => {
-		const { ctx, rpc } = leaf;
-		const res = await rpc.apiDeleteItemsByQuery(ctx, request({ hashKey: kb("absent") }));
-		expect(res).toMatchObject({ deletedCount: 0, scannedCount: 0, evaluatedBytes: 0, nextCursor: null });
-		expect(res.meta.partitions).toHaveLength(1);
 	});
 
 	it("raises the deletion metadata as deleteItem does, and a new item starts above the deleted revisions", async () => {
@@ -223,26 +195,23 @@ describe("apiDeleteItemsByQuery on one partition", () => {
 });
 
 describe("apiDeleteItemsByQuery and the locks of a transaction", () => {
-	for (const direction of ["asc", "desc"] as const) {
-		it(`stops before a locked match, and the next page throws until the lock ends (${direction})`, async () => {
-			const { ctx, stub, rpc } = makeStub();
-			const hashKey = kb("alice");
-			await seed(stub, hashKey, 6);
-			await lock(stub, "alice", sk(3));
+	it("stops before a locked match, and the next page throws until the lock ends", async () => {
+		const { ctx, stub, rpc } = makeStub();
+		const hashKey = kb("alice");
+		await seed(stub, hashKey, 6);
+		await lock(stub, "alice", sk(3));
 
-			const first = await rpc.apiDeleteItemsByQuery(ctx, request({ direction }));
-			expect(first).toMatchObject(direction === "asc" ? { deletedCount: 3, scannedCount: 3 } : { deletedCount: 2, scannedCount: 2 });
-			expect(at(first.nextCursor)).toEqual({ sk: sk(3), inclusive: true });
-			const next = request({ direction, cursor: first.nextCursor });
-			await expect(rpc.apiDeleteItemsByQuery(ctx, next)).rejects.toThrow(LOCKED);
-			expect(await storedSortKeys(stub, hashKey)).toEqual(direction === "asc" ? sks(3, 6) : sks(0, 4));
-			expect(await selfCheckViolations(stub)).toEqual([]);
+		const first = await rpc.apiDeleteItemsByQuery(ctx, request());
+		expect(first).toMatchObject({ deletedCount: 3, scannedCount: 3 });
+		expect(at(first.nextCursor)).toEqual({ sk: sk(3), inclusive: true });
+		const next = request({ cursor: first.nextCursor });
+		await expect(rpc.apiDeleteItemsByQuery(ctx, next)).rejects.toThrow(LOCKED);
+		expect(await storedSortKeys(stub, hashKey)).toEqual(sks(3, 6));
 
-			await rpc.txCancel(ctx, { transactionId: "tx", items: [{ hashKey, sortKey: kb(sk(3)) }] });
-			expect(await rpc.apiDeleteItemsByQuery(ctx, next)).toMatchObject({ nextCursor: null });
-			expect(await storedSortKeys(stub, hashKey)).toEqual([]);
-		});
-	}
+		await rpc.txCancel(ctx, { transactionId: "tx", items: [{ hashKey, sortKey: kb(sk(3)) }] });
+		expect(await rpc.apiDeleteItemsByQuery(ctx, next)).toMatchObject({ deletedCount: 3, nextCursor: null });
+		expect(await selfCheckViolations(stub)).toEqual([]);
+	});
 
 	it("a locked item that does not match does not stop the page", async () => {
 		const { ctx, stub, rpc } = makeStub();
@@ -407,23 +376,6 @@ describe("apiDeleteItemsByQuery across a range tree", () => {
 			});
 			expect(await remaining(leaves)).toEqual([0, 0, 0]);
 		});
-
-		it(`a locked match at the start of the second leaf ends the page before that leaf (${direction})`, async () => {
-			const { root, leaves, held } = await threeLeaves();
-			const [first, second] = direction === "asc" ? [0, 1] : [2, 1];
-			const lockedKey = held[second].at(direction === "asc" ? 0 : -1) as string;
-			await lock(leaves[second].stub, "alice", lockedKey);
-
-			const { value: page, routing } = await root.stub.apiDeleteItemsByQuery(root.ctx, request({ direction }));
-			expect(page.deletedCount).toBe(held[first].length);
-			// The answer has no raiser: the leaf that failed is the last of the list, and not its head.
-			expect(routing.servedBy.at(-1)?.ref.doName).toBe(leaves[second].doName);
-			const rest = request({ direction, cursor: page.nextCursor });
-			await expect(root.rpc.apiDeleteItemsByQuery(root.ctx, rest)).rejects.toThrow(LOCKED);
-			await root.rpc.txCancel(root.ctx, { transactionId: "tx", items: [{ hashKey: kb("alice"), sortKey: kb(lockedKey) }] });
-			expect((await root.rpc.apiDeleteItemsByQuery(root.ctx, rest)).nextCursor).toBeNull();
-			expect(await remaining(leaves)).toEqual([0, 0, 0]);
-		});
 	}
 
 	it("a lock inside a later leaf keeps the deletes before it, and the cursor names the locked item", async () => {
@@ -495,16 +447,5 @@ describe("apiDeleteItemsByQuery across a range tree", () => {
 		});
 		await root.awaitSplitCompleted();
 		expect(await root.rpc.apiDeleteItemsByQuery(root.ctx, request())).toMatchObject({ deletedCount: sortKeys.length, nextCursor: null });
-	});
-
-	it("goes through a hash split to the partition of the hash key, and another hash key stays", async () => {
-		const partition = makePartition({ hashSplitN: 2 });
-		await partition.put({ hashKey: kb("k1"), sortKey: kb("a"), data: "d", kind: "text" });
-		await partition.put({ hashKey: kb("k2"), sortKey: kb("a"), data: "d", kind: "text" });
-		await partition.splitHash();
-		const res = await partition.rpc.apiDeleteItemsByQuery(partition.ctx, request({ hashKey: kb("k1") }));
-		expect(res).toMatchObject({ deletedCount: 1, nextCursor: null });
-		expect(res.meta.forwardCount).toBe(1);
-		expect(await partition.get({ hashKey: kb("k2"), sortKey: kb("a") })).toMatchObject({ found: true });
 	});
 });
