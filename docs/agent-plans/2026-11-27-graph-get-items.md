@@ -192,8 +192,8 @@ it can before the graph makes another hop.
    and the fixpoint. Eager scheduling in the Worker. `stats.localReads`. The `graphLocalContinuation` option and its
    property test. This milestone removes the `L_w` of each level inside one partition.
 3. **Failure handling and resume (section 4.2.14).** `onFailure: "collect"`, the outcomes and their propagation,
-   `complete` and `failures`, `retry` and `given`, and `FokosDBStd.graphGetItemsWithRetry`. This milestone keeps the
-   results of the branches that did not fail.
+   `complete` and `failures`, the `retry` graph with literal keys, and `FokosDBStd.graphGetItemsWithRetry`. This
+   milestone keeps the results of the branches that did not fail.
 4. **Limits (section 4.2.15).** Uniform limits for all steps, from the accumulated item count and the accumulated
    size of the graph. Limits on the items that a query scans and on the elements of a `forEach`, with a rule to
    continue a graph that stopped at a limit.
@@ -382,6 +382,7 @@ type GraphOp = (GetOp<FromValue> | QueryOp<FromValue> | TransactGetOp | ForEachO
 
 type GraphGetItemsOptions = {
 	ops: Record<string, GraphOp>;
+	onFailure?: "throw" | "collect"; // milestone 3 (section 4.2.14). The default is "throw".
 };
 ```
 
@@ -866,38 +867,96 @@ Milestone 3 adds the option `onFailure: "collect"`. The default stays `"throw"` 
 not break the callers of milestones 1 and 2.
 
 With `"collect"`, a failed read fails only its own branch. The method does not throw after I/O starts. Each
-operation has one outcome:
+operation, and each element of a `forEach`, has one outcome:
 
 | Outcome | Meaning | Can a retry succeed? |
 | --- | --- | --- |
-| `ok`, with `count` | The operation ran. | — |
+| `ok`, with `count` | It ran. | — |
 | `skipped`, with a reason | The graph decided not to run it. It is a success. | — |
 | `unprocessed`, with a `code` | It did not run, or a transient error stopped it: a transport error, `partition_migrating`, `read_conflict`, `response_too_large`, `dependency_unprocessed`. | Yes |
-| `rejected`, with `code`, `error_id`, `attributes` | The same request fails the same way again: a projection that is not valid, `dependency_rejected`. | No |
+| `rejected`, with a `code` and an `error_id` | The same request fails the same way again: a projection that is not valid, `read_graph_item_not_found`, `read_graph_key_type_invalid`, `dependency_rejected`. | No |
+
+`classifyBatchFailure` in `shared/batch-failure.ts` gives the outcome of an error, as for a read of `batchGetItems`.
+A `forEach` that ran is `ok`, also when some of its elements failed.
 
 The result gets three fields:
 
 ```ts
 complete: boolean; // no operation, and no element of a forEach, is unprocessed or rejected
 failures: { op: string; index?: number; outcome: "unprocessed" | "rejected"; code: string }[];
-retry?: GraphGetItemsOptions; // the same ops, with `given` set to the results that completed
+retry?: GraphGetItemsOptions; // a graph that reads what is unprocessed. Absent when nothing is unprocessed.
 ```
 
-The rules:
+**The outcome of a dependent.** The Worker binds the values of the parents that completed, also when another parent
+failed. It then applies the first rule that matches:
 
-- **A dependent takes the class of the failure of its parent.** A dependent of an `unprocessed` operation is
-  `unprocessed` with `dependency_unprocessed`. A dependent of a `rejected` operation is `rejected` with
-  `dependency_rejected`. Thus `skipped` always means a decision of the graph, and `complete` is one check.
-- **A partial input never feeds a dependent.** When one element of a `forEach` is `unprocessed` or `rejected`, an
-  operation with that `forEach` as its `from` fails in the same class.
-- **`given`.** `given: { slug: <a result> }` gives the result of an operation that the caller already has. The
-  graph does not read it again. `given` also lets a caller inject a cached item, for example a cached slug. A
-  result in `given` can be older than the items that the retry reads (section 4.2.6). The operations in `given` join
-  the ready set at the start.
-- **`retry`** is the same `ops`, with `given` set to each result that completed. A retry reads only what is missing.
-- **`FokosDBStd.graphGetItemsWithRetry`** sends `retry` again with backoff. It stops when the graph is complete, when
-  only `rejected` failures stay, or when the attempts run out.
-- **`apiGraphGetStep` changes to `failurePolicy: "collect"`**, with failure parts, as `apiBatchGetItems` has.
+1. A parent that completed skips the operation: it is `skipped`, with the reason of section 4.2.5.
+2. A parent is `rejected`: the operation is `rejected` with `dependency_rejected`. When a value of a parent that
+   completed gives an error, the operation is `rejected` with the code of that error. Examples are a value that is not
+   a valid key, and an absent `path` with `onMissing: "fail"`.
+3. A parent is `unprocessed`: the operation is `unprocessed` with `dependency_unprocessed`.
+
+Thus `skipped` always means a decision of the graph, and `complete` is one check. A partial input never feeds a
+dependent. When an element of a `forEach` is `unprocessed` or `rejected`, an operation with that `forEach` as its
+`from` gets the same class of outcome. `rejected` wins when both are present.
+
+**The `retry` graph.** `retry` is an ordinary graph that the caller can send, store, or change. It has each operation
+that is `unprocessed`, and each `forEach` with an `unprocessed` element. The Worker writes each value that a completed
+operation gave into it as a literal, as it does for the graph of a step (section 4.2.12). A `skipIf` over the item of a
+completed operation was false, so the Worker removes it. The retry thus reads no parent again only to find a key.
+
+| What failed | What `retry` reads |
+| --- | --- |
+| A `get`, a `query`, or a `transactGet` | That operation only. |
+| A dependent of an `unprocessed` operation | The two operations. |
+| A `forEach` over a `get` or a `query`, or one of its elements | The `from` of the `forEach`, and all the elements. |
+| A `forEach` over another `forEach` | Each `from` of that chain of lists, and all their elements. |
+
+- **A `forEach` needs its `from` again,** because no operation takes its elements from a literal. The keys of that
+  `from` are literals. When that `from` is a `forEach`, the same rule applies to it.
+- **`retry` has no `rejected` operation,** and no dependent of one. A `rejected` element of a `forEach` that is in
+  `retry` runs again with the other elements.
+- **`retry` keeps the names and the options** of the operations, for example `projection` and `includeInResult`. It
+  also keeps `onFailure: "collect"`.
+- **Example.** In `slug → post → author`, the read of `author` fails. `retry` has one operation:
+
+```ts
+{ ops: { author: { op: "get", hashKey: "user#42", sortKey: "profile" } } }
+```
+
+**The results of a retry.** The result has only the operations of `retry`. The caller joins them with the results of
+the first call by their names. The join has two rules:
+
+- A new result replaces the old one, but a new result that is `unprocessed` or `rejected` as a whole does not replace
+  an `ok`. This can occur for the `from` of a `forEach`, which was `ok` before.
+- `partitionIndex` refers to the `meta` of its own call. The join must move it to the joined `meta`.
+
+**Consistency.** A literal in `retry` can be older than the items that the retry reads. When `authorId` of the post
+changes between the two calls, the retry reads the first author. The graph is not one snapshot (section 4.2.6), so its
+guarantee does not change. A caller that needs the new keys sends the whole graph again.
+
+**`FokosDBStd.graphGetItemsWithRetry`** sends the graph with `"collect"`, then sends each `retry` with backoff, and
+joins the results with the two rules. It stops when one of these conditions is true:
+
+- Nothing is `unprocessed`.
+- The attempts run out.
+- The calls make no progress: a `retry` has the same operations as the graph that gave it, and
+  `response_too_large` is the only failure that is not `dependency_unprocessed`. A query that is too large alone fails
+  the same way each time.
+
+**The step.** `apiGraphGetStep` changes to `failurePolicy: "collect"`, as `apiBatchGetItems` has, for both values of
+`onFailure`:
+
+- A read that fails does not stop the other reads of its step. Its answer has the error as a `FokosErrorWire`.
+- When a part of the step fails, `merge` gives its error to each read of that part. For a query over range partitions,
+  the rule of `unprocessed` applies: a part that fails before `limit` fails the whole query (section 4.2.7).
+- The Worker sends the reads that failed with a retryable error again, with the retry rules of section 4.2.13. A read
+  gets its outcome only after these retries.
+- With `"throw"`, the Worker throws the error of the first read that failed, with its class, its code, and its
+  attributes. The behavior of section 4.2.13 does not change.
+
+The tests of milestone 3 send `retry` after a failure of each kind of operation, and compare the joined results with
+the results of a graph that did not fail.
 
 #### 4.2.15 Limits
 
@@ -908,8 +967,8 @@ dependents take from it are at most 48 together (`EXPRESSION_LIMITS.projectionEn
 - A partition adds each read to its answer while the answer stays inside the limit.
 - A read that does not fit is `unprocessed` with `response_too_large`. Its dependents are `unprocessed` with
   `dependency_unprocessed`.
-- The caller sends the graph again, or a smaller graph, for the `unprocessed` reads. From milestone 3, `retry` and
-  `given` do this.
+- The caller sends the graph again, or a smaller graph, for the `unprocessed` reads. From milestone 3, `retry` is that
+  smaller graph.
 
 Milestones 1 to 3 have no limit on these two numbers:
 
@@ -996,8 +1055,13 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
   4. A difference aborts the graph with `read_conflict`.
 
   The costs: one more `L_w` round for each graph, a second read of each query range, and more aborts when the graph
-  is large and its steps take a long time. A retry cannot use `given`, because a snapshot needs both phases over every
-  item. When one partition completed the whole graph in one handler call, phase 2 is not necessary.
+  is large and its steps take a long time. A `retry` graph cannot give a snapshot, because a snapshot needs both phases
+  over every item. When one partition completed the whole graph in one handler call, phase 2 is not necessary.
+
+- **A retry that takes the results of the first call** (`given: { post: <a result> }`). A result often does not have the
+  values that a dependent needs. A projection can omit them, and `includeInResult: false` returns only a count. The
+  Worker cannot compute them, because it evaluates no expression. A retry that also carries the internal state of the
+  graph solves this, but it is large and opaque. The literal keys of section 4.2.14 are small and visible.
 
 - **A callback API with automatic batching** (`db.readFlow(async (r) => { ... })`, a DataLoader). The executor groups
   the reads that the callback starts in one microtask. A closure cannot travel over RPC. Thus each level costs one
