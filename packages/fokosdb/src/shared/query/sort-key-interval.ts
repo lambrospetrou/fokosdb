@@ -49,13 +49,14 @@ export function normalizeSkInterval(sort: SortKeyCondition | undefined, encode: 
 
 /**
  * The part of `interval` strictly after `key` in the read direction. It can be empty. Throws when `key` is
- * outside `interval`. A key that is equal to an exclusive bound is not outside.
+ * outside `interval`.
  */
 export function skIntervalAfter(interval: SkInterval, key: KeyBytes, direction: "asc" | "desc"): SkInterval {
 	const { lower, upper } = interval;
-	if ((lower && KeyCodec.compare(key, lower.value) < 0) || (upper && KeyCodec.compare(key, upper.value) > 0)) {
+	const { start, end } = halfOpenBounds(interval);
+	if ((start && KeyCodec.compare(key, start) < 0) || (end && KeyCodec.compare(key, end) >= 0)) {
 		throw new FokosValidationError(VALIDATION_CODES.query_start_key_outside_query, {
-			message: "exclusiveStartKey is outside the sortKeyCondition of its query",
+			message: "exclusiveStartKey does not match the sortKeyCondition of its query",
 		});
 	}
 	const bound = { value: key, inclusive: false };

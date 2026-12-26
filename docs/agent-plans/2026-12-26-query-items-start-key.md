@@ -146,12 +146,11 @@ condition with these bounds had this failure. Its fingerprint changes, which is 
 | The start key is not an object, or its `hashKey` is not the `hashKey` of the query | `query_start_key_invalid` |
 | A GSI start key has no `baseHashKey` | `query_start_key_invalid` |
 | A table start key has `baseHashKey` or `baseSortKey` | `query_start_key_invalid` |
-| The start key is outside the `sortKeyCondition` | `query_start_key_outside_query` |
+| The start key does not match the `sortKeyCondition` | `query_start_key_outside_query` |
 
-- A start key that is equal to a bound is accepted, also when the bound is exclusive.
-- On a GSI, a bound is before or after all the entries with its sort key. So with `gt: "t2"`, a start key at an entry of
-  `t2` is outside the condition.
-- When `lower` of the condition is above its `upper`, each start key is outside.
+- A start key matches the condition when an item with this key matches it. So a returned item always matches the
+  condition of its query. With `gt: "t2"`, a start key at `t2` does not match, on a table and on a GSI.
+- When no key can match the condition, the client refuses each start key.
 
 **`baseHashKey` is mandatory on a GSI query.** Without it, the position is before all the entries with the GSI keys. An
 ascending query then returns all of them, and a descending query skips all of them. A `sortKeyCondition` already gives
@@ -184,7 +183,7 @@ hash key visits no partition before the start key.
   that also has a `cursor`. A key in the query needs neither.
 - **Keys in place of the cursor.** `docs/ideas/2026-11-21-query-items-key-pagination.md` describes it. Rejected: a page
   that stops at a partition boundary must then compute a key, and the partition must send the reason of the stop.
-- **Accept a start key outside the condition, and ignore it or return no item.** Rejected: the key is most likely from
+- **Accept a start key that does not match the condition, and ignore it or return no item.** Rejected: the key is most likely from
   another query, and an error shows the defect.
 
 ## 6. Frequently asked questions

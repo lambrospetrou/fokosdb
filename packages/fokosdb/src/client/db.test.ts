@@ -1515,6 +1515,16 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 						).rejects.toThrow(fokosErrorWith("query_start_key_outside_query"));
 					}
 				}
+				// A key that is equal to an exclusive bound does not match the condition.
+				for (const sortKeyCondition of [
+					{ op: "gt", value: "b" },
+					{ op: "lt", value: "b" },
+					{ op: "begins_with", prefix: "a" },
+				] as const) {
+					await expect(query({ sortKeyCondition, exclusiveStartKey: { sortKey: "b" } })).rejects.toThrow(
+						fokosErrorWith("query_start_key_outside_query"),
+					);
+				}
 				await expect(query({ exclusiveStartKey: { sortKey: "" } })).rejects.toThrow(fokosErrorWith("sort_key_empty"));
 				// The types refuse base keys on a table query. A JavaScript caller gets an error.
 				const withBaseKey = { sortKey: "a", baseHashKey: "k" } as { sortKey: string };
@@ -1534,9 +1544,6 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			expect(sksOf(await query({ exclusiveStartKey: { hashKey: undefined, sortKey: "a" } as { sortKey: string } }))).toEqual(["b"]);
 			const { items } = await query({ sortKeyCondition: { op: "eq", value: "b" } });
 			expect(sksOf(await query({ exclusiveStartKey: items[0] as { sortKey: string } }))).toEqual([]);
-			// A key that is equal to an exclusive bound is accepted.
-			expect(sksOf(await query({ sortKeyCondition: { op: "gt", value: "a" }, exclusiveStartKey: { sortKey: "a" } }))).toEqual(["b"]);
-			expect(sksOf(await query({ sortKeyCondition: { op: "lt", value: "c" }, exclusiveStartKey: { sortKey: "c" } }))).toEqual([]);
 		});
 
 		it("returns no item when no key can be between the two bounds", async () => {

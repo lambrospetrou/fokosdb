@@ -248,7 +248,7 @@ export type QueryItemsOptions = {
 		scanIndexForward?: boolean;
 		/**
 		 * The query starts strictly after this key, in its read direction. The key can name an item that does
-		 * not exist, but it must not be outside `sortKeyCondition`. An absent `sortKey` is the key of the item
+		 * not exist, but it must match `sortKeyCondition`. An absent `sortKey` is the key of the item
 		 * with no sort key, which sorts before every other item of the hash key.
 		 */
 		exclusiveStartKey?: { sortKey?: SortKey };
