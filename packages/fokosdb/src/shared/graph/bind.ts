@@ -27,8 +27,8 @@ import type { TransactGetItemKey } from "../transaction-api-types.js";
 import type { GsiReadItem, ReadResultItem, SortKeyCondition } from "../types.js";
 import {
 	GRAPH_KEY_ENCODERS,
+	mapKeys,
 	mapSortKeyCondition,
-	nameGraphOp,
 	type GraphNode,
 	type GraphReadNode,
 	type GraphReadPlan,
@@ -51,8 +51,11 @@ export type GraphOpState = { reads: GraphReadState[] } | GraphNotRun;
 
 /** The part of a `GraphOpState` that the operations after it need. */
 export type GraphOpRows =
-	| { reads: ReadonlyArray<Pick<GraphReadOk, "outcome" | "rows" | "arrays"> | { outcome: "skipped" | "unprocessed" }> }
-	| { outcome: "skipped" | "unprocessed" };
+	| { reads: ReadonlyArray<Pick<GraphReadOk, "outcome" | "rows" | "arrays"> | Pick<GraphNotRun, "outcome">> }
+	| Pick<GraphNotRun, "outcome">;
+
+/** Gives the outcome of a read or of an operation that failed with `e`, or throws. `index` is the position of the element. */
+export type GraphFail = (e: unknown, index?: number) => GraphNotRun;
 
 /** One read before its call: the keys of its result, and the encoded keys. */
 export type GraphReadRequest = { hashKey: HashKey; sortKey?: SortKey; keys: GraphReadKeys };
@@ -80,39 +83,44 @@ export function* elementOrigins<R extends { outcome: string; rows?: readonly unk
 	}
 }
 
-const DEPENDENCY_UNPROCESSED: GraphNotRun = { outcome: "unprocessed", code: "dependency_unprocessed" };
+const DEPENDENCY_FAILED = {
+	unprocessed: { outcome: "unprocessed", code: "dependency_unprocessed" },
+	rejected: { outcome: "rejected", code: "dependency_rejected" },
+} satisfies Record<string, GraphNotRun>;
 
 const skipped = (reason: GraphSkipped["reason"]): GraphSkipped => ({ outcome: "skipped", reason });
 
-/** Binds the values of `node` from the states of its dependencies. An error names the operation and the element. */
+/**
+ * Binds the values of `node` from the states of its dependencies. When some of them failed, the values of
+ * the other ones can still skip the node or reject it. Each error goes to `fail`.
+ */
 export function bindGraphNode(
 	node: BindNode<GraphStepNode>,
 	states: ReadonlyMap<string, GraphOpRows>,
 	limits: FokosDBLimits,
+	fail: GraphFail,
 ): GraphReadBinding;
-export function bindGraphNode(node: GraphNode, states: ReadonlyMap<string, GraphOpRows>, limits: FokosDBLimits): GraphBinding;
+export function bindGraphNode(
+	node: GraphNode,
+	states: ReadonlyMap<string, GraphOpRows>,
+	limits: FokosDBLimits,
+	fail: GraphFail,
+): GraphBinding;
 export function bindGraphNode(
 	node: BindNode<GraphStepNode | GraphTransactGetNode>,
 	states: ReadonlyMap<string, GraphOpRows>,
 	limits: FokosDBLimits,
+	fail: GraphFail,
 ): GraphBinding {
 	const rows = new Map<string, readonly ProjectedWireRow[]>();
 	const arrays = new Map<string, readonly ProjectedWireRow[][]>();
 	let skip: GraphSkipped | undefined;
+	let failed: keyof typeof DEPENDENCY_FAILED | undefined;
 	for (const dep of node.deps) {
 		const state = states.get(dep)!;
-		if ("outcome" in state) {
-			if (state.outcome === "unprocessed") {
-				return DEPENDENCY_UNPROCESSED;
-			}
-			skip ??= skipped("from_skipped");
-			continue;
-		}
 		const found: ProjectedWireRow[] = [];
-		for (const read of state.reads) {
-			if (read.outcome === "unprocessed") {
-				return DEPENDENCY_UNPROCESSED;
-			}
+		let ok = true;
+		for (const read of "reads" in state ? state.reads : [state]) {
 			if (read.outcome === "ok") {
 				// A list of items can be longer than the most arguments of a call.
 				for (const row of read.rows) {
@@ -121,22 +129,38 @@ export function bindGraphNode(
 				if (read.arrays !== undefined) {
 					arrays.set(dep, read.arrays);
 				}
+			} else if (read.outcome !== "skipped") {
+				ok = false;
+				failed = failed === "rejected" ? failed : read.outcome;
 			}
 		}
-		rows.set(dep, found);
-		// Only the elements of a `forEach` can come from a list of items, and an empty list has no element.
-		if (found.length === 0 && listOf(node) !== dep) {
-			skip ??= skipped("from_not_found");
+		if ("outcome" in state && state.outcome === "skipped") {
+			skip ??= skipped("from_skipped");
+		} else if (ok) {
+			rows.set(dep, found);
+			// Only the elements of a `forEach` can come from a list of items, and an empty list has no element.
+			if (found.length === 0 && listOf(node) !== dep) {
+				skip ??= skipped("from_not_found");
+			}
 		}
 	}
 	if (skip !== undefined) {
 		return skip;
+	}
+	if (failed !== undefined) {
+		try {
+			const known = bindKnownValues(node, rows, limits);
+			return "outcome" in known ? known : DEPENDENCY_FAILED[failed];
+		} catch (e) {
+			return fail(e);
+		}
 	}
 	const rowOf = (from: string): ProjectedWireRow => rows.get(from)![0];
 	if (node.skipIf !== undefined && rowOf(node.skipIf.from)[node.skipIf.column] === true) {
 		return skipped("skip_if");
 	}
 	const cellOf = (value: GraphCell): ProjectedWireCell => rowOf(value.from!)[value.column];
+	let elements: readonly ProjectedWireRow[];
 	try {
 		switch (node.kind) {
 			case "read": {
@@ -154,7 +178,7 @@ export function bindGraphNode(
 				return keys.skip ?? { kind: "transactGet", items };
 			}
 			case "forEach": {
-				let elements = rows.get(node.from)!;
+				elements = rows.get(node.from)!;
 				if (node.array !== undefined) {
 					const { index, typeColumn } = node.array;
 					const type = rowOf(node.from)[typeColumn];
@@ -169,22 +193,52 @@ export function bindGraphNode(
 					}
 					elements = arrays.get(node.from)![index];
 				}
-				const reads = elements.map((element, index) => {
-					if (node.skipElement !== undefined && element[node.skipElement] === true) {
-						return skipped("skip_if");
-					}
-					try {
-						return bindRead(node.read, new KeyBinder((value) => element[value.column], false), limits);
-					} catch (e) {
-						throw nameGraphOp(e, node.name, index);
-					}
-				});
-				return { kind: "reads", reads };
 			}
 		}
 	} catch (e) {
-		throw nameGraphOp(e, node.name);
+		return fail(e);
 	}
+	const reads = elements.map((element, index) => {
+		if (node.skipElement !== undefined && element[node.skipElement] === true) {
+			return skipped("skip_if");
+		}
+		try {
+			return bindRead(node.read, new KeyBinder((value) => element[value.column], false), limits);
+		} catch (e) {
+			return fail(e, index);
+		}
+	});
+	return { kind: "reads", reads };
+}
+
+/**
+ * `node` with each value that it takes from an item of `rows` as a literal, and with no `skipIf` over such an
+ * item. Or the outcome, when one of these values skips the node.
+ */
+function bindKnownValues<N extends BindNode<GraphStepNode | GraphTransactGetNode>>(
+	node: N,
+	rows: ReadonlyMap<string, readonly ProjectedWireRow[]>,
+	limits: FokosDBLimits,
+): N | GraphSkipped {
+	const { skipIf, ...fields } = node;
+	const skipRow = skipIf === undefined ? undefined : rows.get(skipIf.from)?.[0];
+	if (skipRow !== undefined && skipRow[skipIf!.column] === true) {
+		return skipped("skip_if");
+	}
+	const keys = new KeyBinder(({ from, column }) => rows.get(from!)![0][column], node.failOnMissing === true);
+	const valueOf = (value: GraphValue, role: keyof typeof GRAPH_KEY_ENCODERS): GraphValue => {
+		if ("literal" in value || value.from === undefined || !rows.has(value.from)) {
+			return value;
+		}
+		const literal = keys.bind(value, role);
+		if (keys.skip === undefined) {
+			GRAPH_KEY_ENCODERS[role](literal, limits);
+		}
+		return { literal };
+	};
+	const bound =
+		node.kind === "transactGet" ? { items: node.items.map((item) => mapKeys(item, valueOf)) } : { read: mapKeys(node.read, valueOf) };
+	return keys.skip ?? ({ ...fields, ...(skipIf === undefined || skipRow !== undefined ? {} : { skipIf }), ...bound } as N);
 }
 
 function missingPath(fail: boolean): GraphSkipped {
@@ -205,7 +259,7 @@ class KeyBinder {
 		this.#failOnMissing = failOnMissing;
 	}
 
-	bind(value: GraphValue, role: string): HashKey {
+	bind(value: GraphValue, role: keyof typeof GRAPH_KEY_ENCODERS): HashKey {
 		if ("literal" in value) {
 			return value.literal;
 		}
@@ -226,7 +280,10 @@ class KeyBinder {
 		}
 		throw new FokosUnprocessableError(UNPROCESSABLE_CODES.read_graph_key_type_invalid, {
 			message: "a key from an item must be text or bytes",
-			attributes: { key: role, type: typeof cell === "object" ? "json" : typeof cell },
+			attributes: {
+				key: role === "hashKey" || role === "sortKey" ? role : "sortKeyCondition",
+				type: typeof cell === "object" ? "json" : typeof cell,
+			},
 		});
 	}
 }
@@ -250,7 +307,7 @@ function bindRead(read: GraphStepReadPlan, keys: KeyBinder, limits: FokosDBLimit
 	const condition =
 		read.sortKeyCondition === undefined
 			? undefined
-			: (mapSortKeyCondition(read.sortKeyCondition, (value) => keys.bind(value as GraphValue, "sortKeyCondition")) as SortKeyCondition);
+			: (mapSortKeyCondition(read.sortKeyCondition, (value, role) => keys.bind(value as GraphValue, role)) as SortKeyCondition);
 	if (keys.skip !== undefined) {
 		return keys.skip;
 	}
@@ -274,54 +331,28 @@ export function stepNodeOf(
 	states: ReadonlyMap<string, GraphOpRows>,
 	limits: FokosDBLimits,
 ): GraphStepNode | undefined {
-	const { included: _included, failOnMissing: _failOnMissing, level: _level, skipIf, read, ...fields } = node;
-	const { output: _output, mustExist: _mustExist, ...plan } = read;
 	const deps = node.deps.filter((dep) => inStep.has(dep));
 	if (deps.length === 0) {
 		return undefined;
 	}
-	const rows = new Map<string, ProjectedWireRow>();
-	for (const dep of node.deps) {
-		if (inStep.has(dep)) {
-			continue;
-		}
+	const rows = new Map<string, readonly ProjectedWireRow[]>();
+	for (const dep of node.deps.filter((dep) => !inStep.has(dep))) {
 		const state = states.get(dep);
 		const read = state !== undefined && "reads" in state ? state.reads[0] : undefined;
 		// The elements of a `forEach` are not a literal.
 		if (read?.outcome !== "ok" || read.rows.length === 0 || (node.kind === "forEach" && node.from === dep)) {
 			return undefined;
 		}
-		rows.set(dep, read.rows[0]);
+		rows.set(dep, read.rows);
 	}
-	const skipRow = skipIf === undefined ? undefined : rows.get(skipIf.from);
-	if (skipRow !== undefined && skipRow[skipIf!.column] === true) {
-		return undefined;
-	}
-	const keys = new KeyBinder(({ from, column }) => rows.get(from!)![column], false);
-	const valueOf = (value: GraphValue, role: keyof typeof GRAPH_KEY_ENCODERS): GraphValue => {
-		if ("literal" in value || value.from === undefined || !rows.has(value.from)) {
-			return value;
-		}
-		const literal = keys.bind(value, role);
-		// The limit of a key is also a limit of the request.
-		GRAPH_KEY_ENCODERS[role](literal, limits);
-		return { literal };
-	};
 	try {
-		const hashKey = valueOf(plan.hashKey, "hashKey");
-		const bound: GraphStepReadPlan =
-			plan.op === "get"
-				? { ...plan, hashKey, ...(plan.sortKey === undefined ? {} : { sortKey: valueOf(plan.sortKey, "sortKey") }) }
-				: {
-						...plan,
-						hashKey,
-						...(plan.sortKeyCondition === undefined
-							? {}
-							: { sortKeyCondition: mapSortKeyCondition(plan.sortKeyCondition, (value) => valueOf(value as GraphValue, "bound")) }),
-					};
-		return keys.skip === undefined
-			? { ...fields, deps, ...(skipIf === undefined || skipRow !== undefined ? {} : { skipIf }), read: bound }
-			: undefined;
+		const bound = bindKnownValues(node, rows, limits);
+		if ("outcome" in bound) {
+			return undefined;
+		}
+		const { included: _included, failOnMissing: _failOnMissing, level: _level, read, ...fields } = bound;
+		const { output: _output, mustExist: _mustExist, ...plan } = read;
+		return { ...fields, deps, read: plan };
 	} catch {
 		return undefined;
 	}
@@ -345,8 +376,10 @@ export function readStateOf(
 	partitionIndex: (index: number) => number,
 ): GraphReadState {
 	switch (answer.kind) {
-		case "unprocessed":
-			return { outcome: "unprocessed", code: answer.code };
+		case "failed": {
+			const { outcome, code, error_id } = answer;
+			return { outcome, code, ...(error_id === undefined ? {} : { error_id }) };
+		}
 		case "get": {
 			const { row, arrays } = answer;
 			if (row === undefined) {
@@ -401,7 +434,7 @@ export function rowsOf(answer: GraphReadData): ProjectedWireRow[] {
 			return answer.row === undefined ? [] : [answer.row];
 		case "query":
 			return answer.pieces.flatMap(({ items }) => items.map(({ row }) => row));
-		case "unprocessed":
+		case "failed":
 			return [];
 	}
 }

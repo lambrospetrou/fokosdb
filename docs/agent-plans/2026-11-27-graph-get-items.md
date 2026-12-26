@@ -416,7 +416,7 @@ type GraphUnprocessed = GraphNotRunFields & {
 	error_id?: string;
 };
 /** Milestone 3 (section 4.2.14). */
-type GraphRejected = GraphNotRunFields & { outcome: "rejected"; code: string; error_id: string };
+type GraphRejected = GraphNotRunFields & { outcome: "rejected"; code: string; error_id?: string };
 type GraphNotRun = GraphSkipped | GraphUnprocessed | GraphRejected;
 
 type GraphGetResult<T> = GraphGetOk<T> | GraphNotRun;
@@ -568,7 +568,7 @@ the partition. An item that only gives keys costs only those keys on the network
   dependent is `skipped` with `from_skipped`.
 - When a `path` of a derived value is absent, the operation is `skipped` with `missing_path`. With
   `onMissing: "fail"`, the operation fails with `read_graph_missing_path`.
-- With `onNotFound: "fail"` on a `get`, an absent item fails the graph with `read_graph_item_not_found`.
+- With `onNotFound: "fail"` on a `get`, an absent item fails the operation with `read_graph_item_not_found`.
 - `skipped` is a decision of the graph, not a failure. The graph continues.
 - `index` names a GSI (section 4.2.9). Only a `query` has it. A `get` and a `transactGet` read only the base table.
 
@@ -707,7 +707,7 @@ set, and the binding of derived values. It does no I/O.
 
 **The client bundle.** The module is part of the client bundle. On 2026-12-25 the bundle is 143.6 kB, and its budget is
 144 kB (`CLIENT_MAX_BYTES` in `packages/fokosdb/tsdown.config.ts`). `pnpm build` fails above the budget. Thus
-milestones 1 and 2 raise the budget by the measured size of their client code. The check that the bundle holds no
+each milestone raises the budget by the measured size of its client code. The check that the bundle holds no
 server code does not change.
 
 #### 4.2.11 Milestone 1: `apiGraphGetStep` and waves
@@ -874,7 +874,7 @@ operation, and each element of a `forEach`, has one outcome:
 | `ok`, with `count` | It ran. | — |
 | `skipped`, with a reason | The graph decided not to run it. It is a success. | — |
 | `unprocessed`, with a `code` | It did not run, or a transient error stopped it: a transport error, `partition_migrating`, `read_conflict`, `response_too_large`, `dependency_unprocessed`. | Yes |
-| `rejected`, with a `code` and an `error_id` | The same request fails the same way again: a projection that is not valid, `read_graph_item_not_found`, `read_graph_key_type_invalid`, `dependency_rejected`. | No |
+| `rejected`, with a `code`, and an `error_id` except for `dependency_rejected` | The same request fails the same way again: a projection that is not valid, `read_graph_item_not_found`, `read_graph_key_type_invalid`, `dependency_rejected`. | No |
 
 `classifyBatchFailure` in `shared/batch-failure.ts` gives the outcome of an error, as for a read of `batchGetItems`.
 A `forEach` that ran is `ok`, also when some of its elements failed.
@@ -896,26 +896,38 @@ failed. It then applies the first rule that matches:
    a valid key, and an absent `path` with `onMissing: "fail"`.
 3. A parent is `unprocessed`: the operation is `unprocessed` with `dependency_unprocessed`.
 
+The rules have four effects:
+
+- With `"throw"`, a parent can also be `unprocessed`, because its answer is too large. The rules are the same, but an
+  error of rule 2 makes the graph throw.
+- Rule 2 comes before a `skipIf` over the parent that failed. The operation is then `rejected`, also when that
+  `skipIf` is true. A value that is not valid thus needs a `skipIf` over the item that has the value.
+- The outcome uses only the parents that the Worker knows at that time. When more than one rule applies, the `reason`
+  of a skip, or `dependency_rejected` in place of a skip, can thus differ from a call with no fault.
+- The Worker reads the array of a `forEach` only after all the parents completed. An absent array, or a value that is
+  not an array, has an effect only then.
+
 Thus `skipped` always means a decision of the graph, and `complete` is one check. A partial input never feeds a
 dependent. When an element of a `forEach` is `unprocessed` or `rejected`, an operation with that `forEach` as its
 `from` gets the same class of outcome. `rejected` wins when both are present.
 
 **The `retry` graph.** `retry` is an ordinary graph that the caller can send, store, or change. It has each operation
-that is `unprocessed`, and each `forEach` with an `unprocessed` element. The Worker writes each value that a completed
-operation gave into it as a literal, as it does for the graph of a step (section 4.2.12). A `skipIf` over the item of a
-completed operation was false, so the Worker removes it. The retry thus reads no parent again only to find a key.
+that is `unprocessed`, and each `forEach` with an `unprocessed` element. A value from an operation that `retry` does not
+have is a literal, as in the graph of a step (section 4.2.12). A `skipIf` over the item of such an operation was false,
+so the Worker removes it. The retry thus reads no parent again only to find a key.
 
 | What failed | What `retry` reads |
 | --- | --- |
-| A `get`, a `query`, or a `transactGet` | That operation only. |
-| A dependent of an `unprocessed` operation | The two operations. |
-| A `forEach` over a `get` or a `query`, or one of its elements | The `from` of the `forEach`, and all the elements. |
-| A `forEach` over another `forEach` | Each `from` of that chain of lists, and all their elements. |
+| A `get`, a `query`, or a `transactGet` | That operation, and its dependents. |
+| A `forEach`, or one of its elements | The `from` of the `forEach`, all the elements, and each other `forEach` over that `from`. |
 
-- **A `forEach` needs its `from` again,** because no operation takes its elements from a literal. The keys of that
-  `from` are literals. When that `from` is a `forEach`, the same rule applies to it.
+- **A `forEach` and its `from` are always in `retry` together.** No operation takes its elements from a literal. Also,
+  the results of a `forEach` have the positions of the items of one read of `from`. When only `from` runs again, the
+  positions of the old results can be wrong. The rule applies along a chain of lists.
 - **`retry` has no `rejected` operation,** and no dependent of one. A `rejected` element of a `forEach` that is in
   `retry` runs again with the other elements.
+- **`retry` can be the whole graph.** For example, two `forEach` operations over one `from` run again together, also
+  when only one of them failed.
 - **`retry` keeps the names and the options** of the operations, for example `projection` and `includeInResult`. It
   also keeps `onFailure: "collect"`.
 - **Example.** In `slug → post → author`, the read of `author` fails. `retry` has one operation:
@@ -927,8 +939,9 @@ completed operation was false, so the Worker removes it. The retry thus reads no
 **The results of a retry.** The result has only the operations of `retry`. The caller joins them with the results of
 the first call by their names. The join has two rules:
 
-- A new result replaces the old one, but a new result that is `unprocessed` or `rejected` as a whole does not replace
-  an `ok`. This can occur for the `from` of a `forEach`, which was `ok` before.
+- A new result replaces the old one, but a new result that is `unprocessed` as a whole does not replace an `ok`. This
+  can occur for the `from` of a `forEach`, which was `ok` before. When the new result of `from` replaces the old one,
+  the new result of the `forEach` also does.
 - `partitionIndex` refers to the `meta` of its own call. The join must move it to the joined `meta`.
 
 **Consistency.** A literal in `retry` can be older than the items that the retry reads. When `authorId` of the post
@@ -938,10 +951,10 @@ guarantee does not change. A caller that needs the new keys sends the whole grap
 **`FokosDBStd.graphGetItemsWithRetry`** sends the graph with `"collect"`, then sends each `retry` with backoff, and
 joins the results with the two rules. It stops when one of these conditions is true:
 
-- Nothing is `unprocessed`.
+- Nothing in the joined results is `unprocessed`. The result then has no `retry`.
 - The attempts run out.
-- The calls make no progress: a `retry` has the same operations as the graph that gave it, and
-  `response_too_large` is the only failure that is not `dependency_unprocessed`. A query that is too large alone fails
+- The calls make no progress: a `retry` has the same operations as the graph that gave it, and each `unprocessed`
+  failure is `response_too_large` or `dependency_unprocessed`. A query that is too large alone fails
   the same way each time.
 
 **The step.** The request of `apiGraphGetStep` gets the field `collect?: true`. The Worker sets it only for a graph with
@@ -949,9 +962,9 @@ joins the results with the two rules. It stops when one of these conditions is t
 
 - **Without `collect`,** the handler throws at the first read that fails, as in milestones 1 and 2. A graph that fails
   does not wait for the reads that are left.
-- **With `collect`,** the handler puts the error of the read in its answer as a `FokosErrorWire`, and continues with the
-  other reads of the step. The Worker sends the reads that failed with a retryable error again, with the retry rules
-  of section 4.2.13. A read gets its outcome only after these retries.
+- **With `collect`,** the handler puts the outcome, the `code`, and the `error_id` of the read in its answer, and
+  continues with the other reads of the step. The Worker does not send this read again. A transient error, for example
+  `partition_migrating`, stops the call before the handler runs, and the retries of section 4.2.13 apply to the call.
 
 A query over range partitions can have a part with an error. The rule of `unprocessed` applies: an error before `limit`
 fails the whole query (section 4.2.7).
@@ -976,7 +989,7 @@ dependents take from it are at most 48 together (`EXPRESSION_LIMITS.projectionEn
 - A read that does not fit is `unprocessed` with `response_too_large`. Its dependents are `unprocessed` with
   `dependency_unprocessed`.
 - The caller sends the graph again, or a smaller graph, for the `unprocessed` reads. From milestone 3, `retry` is that
-  smaller graph.
+  graph.
 
 Milestones 1 to 3 have no limit on these two numbers:
 

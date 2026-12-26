@@ -51,7 +51,7 @@ function found(answer: GraphReadAnswer): unknown {
 			return answer.row?.[0];
 		case "query":
 			return answer.pieces.flatMap((piece) => piece.items.map(({ row }) => row[0]));
-		case "unprocessed":
+		case "failed":
 			return answer.code;
 	}
 }

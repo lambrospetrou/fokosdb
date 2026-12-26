@@ -832,7 +832,9 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	 * Reads a graph of operations, where a key of one operation can come from the item of another. It
 	 * answers each operation by its name. Each item is strongly consistent, except an item of a GSI query,
 	 * and the graph is not one snapshot. A read again of one partition call follows the retries of
-	 * `getItem`. The first operation that fails throws, and `attributes.graphGet` of the error names it.
+	 * `getItem`. The first operation that fails throws, and `attributes.graphGet` of the error names it. With
+	 * `onFailure: "collect"`, each operation has its own outcome, and `retry` is the graph that reads the
+	 * `unprocessed` ones: send it, or use `FokosDBStd.graphGetItemsWithRetry`.
 	 */
 	async graphGetItems<Ops extends Record<string, GraphOp>>(opts: GraphGetItemsOptions<Ops>): Promise<GraphGetItemsResult<Ops>> {
 		return (await withFokosErrors(

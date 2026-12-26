@@ -18,6 +18,7 @@ import { WORKERS_RPC_MAX_BYTES } from "../sharding/rpc-limits.js";
 export type BatchFailureOutcome = "rejected" | "unprocessed" | "unknown";
 
 export type BatchFailureClass = { outcome: BatchFailureOutcome; code: BatchUnprocessedCode; error_id: string };
+export type BatchReadFailureClass = BatchFailureClass & { outcome: Exclude<BatchFailureOutcome, "unknown"> };
 
 /**
  * The start of the message of the error that workerd raises for an RPC value above
@@ -49,6 +50,8 @@ const RPC_TOO_LARGE_PREFIX = "Serialized RPC arguments or return values are limi
  *
  * It never throws.
  */
+export function classifyBatchFailure(error: unknown, opts: { write: false; local: boolean }): BatchReadFailureClass;
+export function classifyBatchFailure(error: unknown, opts: { write: boolean; local: boolean }): BatchFailureClass;
 export function classifyBatchFailure(error: unknown, opts: { write: boolean; local: boolean }): BatchFailureClass {
 	if (isRpcTooLarge(error)) {
 		const err = new FokosValidationError(VALIDATION_CODES.batch_request_too_large, {
