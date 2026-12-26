@@ -944,19 +944,23 @@ joins the results with the two rules. It stops when one of these conditions is t
   `response_too_large` is the only failure that is not `dependency_unprocessed`. A query that is too large alone fails
   the same way each time.
 
-**The step.** Only a graph with `"collect"` continues after a failure. With `"throw"`, the Worker sends
-`apiGraphGetStep`, which does not change: `failurePolicy: "fail_fast"` stops the step at the first failure. A graph
-that fails thus does not wait for the reads that are left.
+**The step.** The request of `apiGraphGetStep` gets the field `collect?: true`. The Worker sets it only for a graph with
+`"collect"`. The handler of the partition reads it:
 
-With `"collect"`, the Worker sends a second operation, `apiGraphGetStepCollect`. It has the same request, footprint,
-`split`, and reads. The policy is a constant of an operation, so one operation cannot have both. The differences:
+- **Without `collect`,** the handler throws at the first read that fails, as in milestones 1 and 2. A graph that fails
+  does not wait for the reads that are left.
+- **With `collect`,** the handler puts the error of the read in its answer as a `FokosErrorWire`, and continues with the
+  other reads of the step. The Worker sends the reads that failed with a retryable error again, with the retry rules
+  of section 4.2.13. A read gets its outcome only after these retries.
 
-- It has `failurePolicy: "collect"`, as `apiBatchGetItems` has.
-- A read that fails does not stop the other reads of its step. Its answer has the error as a `FokosErrorWire`.
-- When a part of the step fails, `merge` gives its error to each read of that part. For a query over range partitions,
-  the rule of `unprocessed` applies: a part that fails before `limit` fails the whole query (section 4.2.7).
-- The Worker sends the reads that failed with a retryable error again, with the retry rules of section 4.2.13. A read
-  gets its outcome only after these retries.
+A query over range partitions can have a part with an error. The rule of `unprocessed` applies: an error before `limit`
+fails the whole query (section 4.2.7).
+
+The operation keeps `failurePolicy: "fail_fast"`, and the runtime does not change. A partition that cannot run its
+handler at all, for example after a network fault, still fails the call. The Worker sends the call again, and after
+the last attempt each read of the call is `unprocessed`. When the call went through a router, these reads can include
+reads of a partition that answered. This is rare, because the Worker sends most steps directly to their owner. The
+result stays correct, and `retry` reads them again.
 
 The tests of milestone 3 send `retry` after a failure of each kind of operation, and compare the joined results with
 the results of a graph that did not fail. A test with `"throw"` makes one read fail while another partition does not
@@ -1043,8 +1047,8 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
 - **Before the first stable release,** each milestone can change the step with no new protocol level.
 - **After the first stable release,** each milestone that changes the step raises the level, and the reader comes
   first. For milestone 1, a release adds `apiGraphGetStep` to the partition, and the next release adds
-  `graphGetItems` to the client. Milestone 2 adds the downstream graph to the request. Milestone 3 adds
-  `apiGraphGetStepCollect`. Each needs the same two releases.
+  `graphGetItems` to the client. Milestone 2 adds the downstream graph to the request. Milestone 3 adds the
+  field `collect` to the request, and the errors of the reads to the answer. Each needs the same two releases.
 
 ## 5. Alternative Options
 
