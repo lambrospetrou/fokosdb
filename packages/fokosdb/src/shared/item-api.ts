@@ -102,7 +102,7 @@ import {
 	MAX_RESPONSE_BYTES_PER_PAGE,
 	QueryPageBudget,
 } from "./query/page-budget.js";
-import { normalizeSkInterval } from "./query/sort-key-interval.js";
+import { isEmptySkInterval, normalizeSkInterval } from "./query/sort-key-interval.js";
 import { gsiSkInterval } from "./gsi/query.js";
 import { decodeGsiSortKey } from "./gsi/sort-key.js";
 import { validateConditionExpression, validateProjectionExpression, validateUpdateExpression } from "./expression/semantic.js";
@@ -752,11 +752,9 @@ export function* queryItemsSteps(
 		// written cannot be queried either. Sort-key BOUNDS get only the content rules: they are not
 		// item keys, and `begins_with: ""` is a legitimate "everything" query.
 		validateItemKeys(q.hashKey);
-		return {
-			hashKey: encodeHashKey(q.hashKey, limits),
-			interval: (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits)),
-			direction,
-		};
+		const hashKey = encodeHashKey(q.hashKey, limits);
+		const interval = (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits));
+		return { hashKey, interval: isEmptySkInterval(interval) ? null : interval, direction };
 	});
 	const fingerprint = computeCursorFingerprint(normalizedQueries);
 

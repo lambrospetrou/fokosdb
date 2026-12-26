@@ -1461,6 +1461,16 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			expect(new Set(got.map(String)).size).toBe(got.length);
 		});
 
+		it("returns no item when no key can be between the two bounds", async () => {
+			const db = makeDB();
+			await db.putItem({ hashKey: "k", sortKey: Uint8Array.of(1), data: "x" });
+			const bound = (...bytes: number[]) => ({ value: Uint8Array.of(...bytes), inclusive: false });
+			const page = await db.queryItems({
+				queries: [{ hashKey: "k", sortKeyCondition: { op: "range", lower: bound(1), upper: bound(1, 0) } }],
+			});
+			expect(page.items).toEqual([]);
+		});
+
 		it("rejects a cursor whose request fingerprint differs from the resumed request", async () => {
 			const db = makeDB();
 			for (const sk of ["a1", "a2", "a3"]) {
