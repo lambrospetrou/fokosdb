@@ -1502,7 +1502,7 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			).rejects.toThrow(fokosErrorWith("cursor_fingerprint_mismatch"));
 		});
 
-		it("refuses a start key outside the sort-key condition, before any call", async () => {
+		it("refuses a start key that is not valid for its query, before any call", async () => {
 			const db = makeDB();
 			await db.putItem({ hashKey: "k", sortKey: "b", data: "x" });
 			const query = (q: Omit<QueryItemsOptions["queries"][number], "hashKey">) => db.queryItems({ queries: [{ hashKey: "k", ...q }] });
@@ -1531,6 +1531,7 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			} finally {
 				spy.mockRestore();
 			}
+			expect(sksOf(await query({ exclusiveStartKey: { hashKey: undefined, sortKey: "a" } as { sortKey: string } }))).toEqual(["b"]);
 			const { items } = await query({ sortKeyCondition: { op: "eq", value: "b" } });
 			expect(sksOf(await query({ exclusiveStartKey: items[0] as { sortKey: string } }))).toEqual([]);
 			// A key that is equal to an exclusive bound is accepted.

@@ -287,11 +287,7 @@ export type QueryItemsProjectedOptions = QueryItemsOptions & {
  * base item with no sort key. A projected entry has no base keys. To continue a page, send its `cursor`.
  */
 export type GsiQueryItemsOptions = Omit<QueryItemsOptions, "queries"> & {
-	queries: Array<
-		Omit<QueryItemsOptions["queries"][number], "exclusiveStartKey"> & {
-			exclusiveStartKey?: { sortKey?: SortKey; baseHashKey: HashKey; baseSortKey?: SortKey };
-		}
-	>;
+	queries: Array<QueryItemsOptions["queries"][number] & { exclusiveStartKey?: { baseHashKey: HashKey; baseSortKey?: SortKey } }>;
 };
 
 export type GsiQueryItemsProjectedOptions = GsiQueryItemsOptions & {

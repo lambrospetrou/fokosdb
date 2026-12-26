@@ -17,7 +17,6 @@ import {
 	type DeleteItemOptions,
 	type EncodedItemData,
 	type GetItemOptions,
-	type GsiQueryItemsOptions,
 	type GsiScanItemsOptions,
 	type ItemKey,
 	type ProjectedReadItem,
@@ -360,8 +359,9 @@ type StartKey = NonNullable<GsiScanItemsOptions["exclusiveStartKey"]>;
  */
 export function encodeStartKey(key: StartKey, limits: FokosDBLimits, gsi: boolean, op: "query" | "scan"): { hk: KeyBytes; sk: KeyBytes } {
 	const { hashKey, sortKey, baseHashKey, baseSortKey } = key;
-	if (gsi ? baseHashKey === undefined && (op === "query" || baseSortKey !== undefined) : (baseHashKey ?? baseSortKey) !== undefined) {
-		throw new FokosValidationError(VALIDATION_CODES[`${op}_start_key_invalid`], {
+	const noBaseKeys = baseHashKey === undefined && baseSortKey === undefined;
+	if (noBaseKeys ? gsi && op === "query" : !gsi || baseHashKey === undefined) {
+		throw new FokosValidationError(op === "query" ? VALIDATION_CODES.query_start_key_invalid : VALIDATION_CODES.scan_start_key_invalid, {
 			message: gsi ? "exclusiveStartKey needs baseHashKey" : "exclusiveStartKey of a table has no baseHashKey or baseSortKey",
 		});
 	}
@@ -766,7 +766,7 @@ export type QueryItemsPage = {
  * ```
  */
 export function* queryItemsSteps(
-	opts: QueryItemsOptions | GsiQueryItemsOptions,
+	opts: QueryItemsOptions,
 	limits: FokosDBLimits,
 	gsi: boolean,
 ): Generator<QueryItemsStep, QueryItemsPage, QueryItemsRpcResponse> {
@@ -787,8 +787,8 @@ export function* queryItemsSteps(
 		if (startKey !== undefined) {
 			// A caller can give a returned item as the start key, so the key can have a hash key too. A spread
 			// of a value that is not an object gives no key fields, which is a valid start key.
-			const valid = typeof startKey === "object" && startKey !== null;
-			const start = valid && encodeStartKey({ hashKey: q.hashKey, ...startKey }, limits, gsi, "query");
+			const isObject = typeof startKey === "object" && startKey !== null;
+			const start = isObject && encodeStartKey({ ...startKey, hashKey: startKey.hashKey ?? q.hashKey }, limits, gsi, "query");
 			if (!start || KeyCodec.compare(start.hk, hashKey) !== 0) {
 				throw new FokosValidationError(VALIDATION_CODES.query_start_key_invalid, {
 					message: "exclusiveStartKey must be a key with the hashKey of its query",

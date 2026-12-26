@@ -41,8 +41,8 @@ export function normalizeSkInterval(sort: SortKeyCondition | undefined, encode: 
 		}
 		case "range":
 			return {
-				lower: sort.lower && { value: encode(sort.lower.value), inclusive: sort.lower.inclusive },
-				upper: sort.upper && { value: encode(sort.upper.value), inclusive: sort.upper.inclusive },
+				lower: sort.lower ? { value: encode(sort.lower.value), inclusive: sort.lower.inclusive } : undefined,
+				upper: sort.upper ? { value: encode(sort.upper.value), inclusive: sort.upper.inclusive } : undefined,
 			};
 	}
 }

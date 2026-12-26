@@ -8,6 +8,7 @@ import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import type { SkInterval } from "../../protocol/fokosdb/items.js";
 import type { SortKeyCondition } from "../types.js";
 import { escapeKey } from "./sort-key.js";
+import { normalizeSkInterval } from "../query/sort-key-interval.js";
 
 function withSuffix(key: KeyBytes, last: number): KeyBytes {
 	const escaped = escapeKey(key);
@@ -19,49 +20,23 @@ function withSuffix(key: KeyBytes, last: number): KeyBytes {
 
 const start = (key: KeyBytes) => withSuffix(key, 0x00);
 const end = (key: KeyBytes) => withSuffix(key, 0x01);
+const prefix = (key: KeyBytes) => KeyCodec.encode(escapeKey(key));
 
-/** The physical interval of a GSI query, which can be empty. `encode` validates and encodes each bound. */
+/**
+ * The physical interval of a GSI query, which can be empty: the interval of the same condition on a table,
+ * with each bound moved to the start or the end of the entries of its key. `encode` validates and encodes
+ * each bound.
+ */
 export function gsiSkInterval(sort: SortKeyCondition | undefined, encode: (k: string | Uint8Array) => KeyBytes): SkInterval {
-	if (sort === undefined) {
-		return { lower: { value: KeyCodec.encodeOptional(undefined), inclusive: true } };
+	const { lower, upper } = normalizeSkInterval(sort, encode);
+	if (lower?.value.length === 0) {
+		// The empty key is before every entry.
+		return { lower };
 	}
-	switch (sort.op) {
-		case "eq": {
-			const k = encode(sort.value);
-			return { lower: { value: start(k), inclusive: true }, upper: { value: end(k), inclusive: false } };
-		}
-		case "gte":
-			return { lower: { value: start(encode(sort.value)), inclusive: true } };
-		case "gt":
-			return { lower: { value: end(encode(sort.value)), inclusive: true } };
-		case "lte":
-			return { upper: { value: end(encode(sort.value)), inclusive: false } };
-		case "lt":
-			return { upper: { value: start(encode(sort.value)), inclusive: false } };
-		case "between":
-			return {
-				lower: { value: start(encode(sort.lower)), inclusive: true },
-				upper: { value: end(encode(sort.upper)), inclusive: false },
-			};
-		case "begins_with": {
-			const prefix = sort.prefix;
-			if ((typeof prefix === "string" && prefix.length === 0) || (prefix instanceof Uint8Array && prefix.byteLength === 0)) {
-				return { lower: { value: KeyCodec.encodeOptional(undefined), inclusive: true } };
-			}
-			const p = encode(prefix);
-			const succ = KeyCodec.successor(p);
-			return {
-				lower: { value: KeyCodec.encode(escapeKey(p)), inclusive: true },
-				upper: succ ? { value: KeyCodec.encode(escapeKey(succ)), inclusive: false } : undefined,
-			};
-		}
-		case "range": {
-			const lo = sort.lower && encode(sort.lower.value);
-			const hi = sort.upper && encode(sort.upper.value);
-			return {
-				...(lo ? { lower: { value: sort.lower!.inclusive ? start(lo) : end(lo), inclusive: true } } : {}),
-				...(hi ? { upper: { value: sort.upper!.inclusive ? end(hi) : start(hi), inclusive: false } } : {}),
-			};
-		}
-	}
+	// A prefix is not a whole key, so its bounds have no separator.
+	const [before, after] = sort?.op === "begins_with" ? [prefix, prefix] : [start, end];
+	return {
+		lower: lower && { value: (lower.inclusive ? before : after)(lower.value), inclusive: true },
+		upper: upper && { value: (upper.inclusive ? after : before)(upper.value), inclusive: false },
+	};
 }

@@ -1335,7 +1335,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 
 	/** `gsi` is the client of a GSI table, or undefined for the base table. */
 	async #queryItems(
-		opts: QueryItemsOptions | GsiQueryItemsOptions,
+		opts: QueryItemsOptions,
 		gsi?: FokosShardingClient<FokosDBPolicy, PartitionOps>,
 	): Promise<QueryItemsResult | GsiQueryItemsResult | QueryItemsProjectedResult> {
 		const partitions = gsi ?? this.#partitions;

@@ -53,8 +53,10 @@ OPEN     t3       o4
 
 ### 2.2 Out of scope
 
-- **`lastEvaluatedKey`.** A page still returns a `cursor`. A page can stop at a partition boundary, which no key names.
-- **Base keys in expressions.** A projection cannot name `baseHashKey` or `baseSortKey`.
+- **`lastEvaluatedKey`.** A page still returns a `cursor` (section 5).
+- **Base keys in expressions.** A projection cannot name `baseHashKey` or `baseSortKey`, because that changes the wire
+  format. A caller continues a page of projected entries with the `cursor`, or sends no projection when it needs a start
+  key.
 - **A change of `scanItems`.** It accepts the same start keys as before.
 
 ### 2.3 Requirements
@@ -121,6 +123,9 @@ exclusiveStartKey?: { sortKey?: SortKey; baseHashKey: HashKey; baseSortKey?: Sor
 
 The start key is inside the interval (section 4.2.3), so the new interval is a part of the old one. This holds R1.
 
+`gsiSkInterval` (`packages/fokosdb/src/shared/gsi/query.ts`) makes the interval of a GSI query from the interval of the
+same condition on a table: it moves each bound to the start or the end of the entries of its key.
+
 The fingerprint of the cursor covers the narrow intervals, so it covers the start keys. A request with no start key has
 the same fingerprint as before, which holds R2.
 
@@ -146,7 +151,7 @@ condition with these bounds had this failure. Its fingerprint changes, which is 
 - A start key that is equal to a bound is accepted, also when the bound is exclusive.
 - On a GSI, a bound is before or after all the entries with its sort key. So with `gt: "t2"`, a start key at an entry of
   `t2` is outside the condition.
-- When no key can match the condition, for example `between` with `lower` above `upper`, each start key is outside.
+- When `lower` of the condition is above its `upper`, each start key is outside.
 
 **`baseHashKey` is mandatory on a GSI query.** Without it, the position is before all the entries with the GSI keys. An
 ascending query then returns all of them, and a descending query skips all of them. A `sortKeyCondition` already gives
@@ -181,14 +186,8 @@ hash key visits no partition before the start key.
   that stops at a partition boundary must then compute a key, and the partition must send the reason of the stop.
 - **Accept a start key outside the condition, and ignore it or return no item.** Rejected: the key is most likely from
   another query, and an error shows the defect.
-- **Base keys in projections.** Rejected: it changes the wire format, and a `cursor` continues a page of projected
-  entries.
 
 ## 6. Frequently asked questions
-
-**How does a caller continue after a projected GSI entry?**
-With the `cursor` of the page. A projected entry has no base keys, so a caller cannot make a start key from it. A caller
-that needs a start key sends no projection.
 
 **Is a start key correct when the entry changes?**
 Yes. The start key is a position in the key order, and the entry does not need to exist. When the GSI sort key of a base
