@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-11-27
 **Author:** Lambros Petrou
-**Status:** Milestones 1 and 2 are built.
+**Status:** Milestones 1 to 4 are built.
 **Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 References:
@@ -616,14 +616,15 @@ request runs on the partition during that call. Milestone 4 sets a limit on the 
 - Each range partition reads up to `limit` items of its part of the interval. The `merge` of the step puts the parts
   of one query in the order of the query, and cuts them at `limit`. The range partitions read in parallel, so a query
   across `n` range partitions reads at most `n × limit` items to return `limit`.
-- When the items of a query do not fit in the step answer, the query is `unprocessed` with `response_too_large`
-  (section 4.2.15). When one part of a query is `unprocessed`, the `merge` marks the whole query `unprocessed`, but
-  not when the parts before it already hold `limit` items. A split of the hash key adds such a part, and it must not
-  stop a query that gave a result before. A query never returns a part of its items.
-- A router can join parts that are not adjacent, because another router can have a part between them. A query that
-  the inner `merge` marks `unprocessed` thus takes the place of the first of its parts, and the outer `merge` never
-  cuts the query after a part that has lost its items. In this case the query can be `unprocessed` when one join of all
-  the parts gives a result.
+- A query that is too large for one partition call gives no items (section 4.2.15). When one part of a query is too
+  large or fails, the `merge` gives that answer to the whole query, but not when the parts before it already hold
+  `limit` items. A split of the hash key adds such a part, and it must not stop a query that gave a result before. A
+  query never returns a part of its items.
+- A router can join parts that are not adjacent, because another router can have a part between them. The inner router
+  does not know if the parts of the outer router hold the `limit` before the part that failed. Thus the answer of the
+  inner `merge` has the place of that part, and in `before` the items before it. The outer `merge` joins these items
+  with its other parts, and applies the same rule. A query with no `limit` has no `before`, because its failure always
+  has an effect.
 
 #### 4.2.8 `transactGet`
 
@@ -768,8 +769,8 @@ A wave sends at most one step to each partition. A retry sends the same step aga
 owns waits for the next wave.
 
 The step answer holds the results and the derived values, up to the byte limit of section 4.2.15. Each part of a
-step stays inside the limit, but the parts together can go above it when a router joins them. The join marks each
-read that does not fit as `unprocessed` with `response_too_large`, as the `merge` of `apiBatchGetItems` does.
+step stays inside the limit, but the parts together can go above it when a router joins them. The join applies the
+limit again.
 
 #### 4.2.12 Milestone 2: local continuation
 
@@ -801,7 +802,7 @@ partitions do not continue from it.
 **Errors and full answers.** A partition stops the continuation at the first local read that fails or that does not
 fit. The results of the step and the local answers before that point stay valid. The Worker then sends the read
 itself. A failure thus gives the same error as with no continuation, with the position of the element. The reads of the
-step have priority: a local read never makes one of them `unprocessed`.
+step have priority: a local read never takes the space of one of them.
 
 **The scope check:**
 
@@ -824,14 +825,6 @@ frontier. A key of a promoted routingHash is outside the slice of a hash child, 
 **Scheduling in the Worker.** The Worker does not use waves. When a step answer arrives, the Worker sends its
 frontier at once, grouped by partition. It coalesces for one microtask, so that answers that arrive together share
 RPCs. A slow partition then delays only its own dependents. A partition can get more than one step at the same time.
-
-**One level for each step.** The level of an operation is the length of its longest chain of dependencies. A step has
-the reads of one level only. After a continuation, the reads of more than one level can be ready together, and one
-answer for all of them could be full when each level alone fits. With this rule, a step has no read that the wave of
-milestone 1 does not have in the same step. Thus, when all the reads of each level fit together in one answer for each
-partition, and the routes are the same, the graph gives the same results with and without the continuation. When the
-reads of a level do not fit together, the time of the answers decides which reads share a step, and thus which ones are
-`unprocessed`.
 
 **The option `graphLocalContinuation: false`** of the client is internal. It turns the continuation off. It is a kill
 switch, and the property test of section 4.2.18 uses it.
@@ -900,8 +893,7 @@ failed. It then applies the first rule that matches:
 
 The rules have four effects:
 
-- With `"throw"`, a parent can also be `unprocessed`, because its answer is too large. The rules are the same, but an
-  error of rule 2 makes the graph throw.
+- With `"throw"`, an error of rule 2 makes the graph throw.
 - Rule 2 comes before a `skipIf` over the parent that failed. The operation is then `rejected`, also when that
   `skipIf` is true. A value that is not valid thus needs a `skipIf` over the item that has the value.
 - The outcome uses only the parents that the Worker knows at that time. When more than one rule applies, the `reason`
@@ -955,9 +947,6 @@ joins the results with the two rules. It stops when one of these conditions is t
 
 - Nothing in the joined results is `unprocessed`. The result then has no `retry`.
 - The attempts run out.
-- The calls make no progress: a `retry` has the same operations as the graph that gave it, and each `unprocessed`
-  failure is `response_too_large` or `dependency_unprocessed`. A query that is too large alone fails
-  the same way each time.
 
 **The step.** The request of `apiGraphGetStep` gets the field `collect?: true`. The Worker sets it only for a graph with
 `"collect"`. The handler of the partition reads it:
@@ -1005,19 +994,24 @@ the local continuation. It has no separate number for a `forEach`: each element 
 
 | Number | Value | What counts |
 | --- | --- | --- |
-| Answer bytes | 24 MiB (`MAX_PAYLOAD_BYTES_PER_BATCH`) | The answer, as today. |
+| Answer bytes | 24 MiB (`MAX_PAYLOAD_BYTES_PER_BATCH`) | The values of the answer, and an estimate of the other fields of each read. |
 | Scanned items | 100,000 (`MAX_EVALUATED_ITEMS_PER_PAGE`) | One for a `get`. For a query, each item that it scans, also when the `filter` does not match. |
 | Scanned bytes | 100 MiB (`MAX_EVALUATED_BYTES_PER_PAGE`) | The stored bytes of these items. |
 
-- A partition runs its reads in their order, and stops at the first read that goes above the limit. The reads after it
-  do not run. They are `unprocessed` in the step answer.
-- When the read that stops the call is the first read, it had the whole limit, so it is too large alone. It is
-  `rejected`. Otherwise it is `unprocessed` in the step answer.
-- The `merge` of a router uses the same rule for the answer bytes: a read whose own answer is above the limit is
-  `rejected`, and a read that does not fit after the others is `unprocessed`.
-- **The Worker sends each `unprocessed` read of a step answer again,** in the next step to its partition. The caller
-  never sees this outcome. Each step makes progress, because its first read gets a result or is `rejected`. For
-  example, a `forEach` with 50 MiB of items in one partition needs three steps.
+- A partition runs its reads in the order of `readIndex`, and stops at the first read that goes above the limit. The
+  reads after it do not run.
+- When the read that stops the call is the first read, it had the whole limit, so it is too large alone. Its answer has
+  the kind `too_large`, with the limit. Otherwise the list `left` of the step answer has the `readIndex` of the read
+  and of each read after it. A list of numbers is small. An answer for each of these reads can make the response too
+  large.
+- The `merge` of a router uses the same rule for the answer bytes: a query whose joined answer is above the limit is
+  `too_large`, and a read that does not fit after the others is in `left`. When a part of a query is in `left`, the
+  whole query is in `left`.
+- **The Worker sends each read of `left` again,** in the next step to its partition. The caller sees only more steps in
+  `stats`. Each step makes progress, because its read with the lowest `readIndex` is never in `left`. For example, a
+  `forEach` with 50 MiB of items in one partition needs three steps.
+- A step answer with a read in `left` has no answer of the local continuation. The read runs again and can find a newer
+  item, with other keys for the reads after it.
 - The limit protects one handler call, so it applies to each range partition of a query. A query that is `rejected` can
   thus succeed after its range partition splits.
 - The local continuation stops at the limit with no outcome. The Worker sends the reads that are left
@@ -1067,8 +1061,8 @@ examples. TODO: measure both.
 - **Other local reads:** hash keys that share a leaf continue locally, because the scope check is exact. A promoted hash
   key continues locally while the sort keys stay in the interval of the range partition. The option
   `boundaryRestriction` of a table keeps related sort keys in one range partition more often.
-- **RPC count:** the Worker sends at most one step to each partition for the reads of one level that are ready at the
-  same time, without the retries.
+- **RPC count:** the Worker sends at most one step to each partition for the reads that are ready at the same time,
+  without the retries.
 - **Bytes:** a derived value replaces the item that it comes from on the network (section 4.2.4).
 - **Learned routes:** each step answer carries the routing metadata of today. The topology cache then improves the
   grouping of the next step.
@@ -1080,8 +1074,8 @@ examples. TODO: measure both.
 | The Worker evaluates no expression. | The partition of `from` computes each derived value (section 4.2.2). |
 | A partition continues only the reads in the scope of its call. | `call.owns` for a key, and also `call.ownedSliceEnd` for a query, for its own shard group only. |
 | A step during an import reads only rows that the source holds. | `read_source` runs the step on the source, and the scope is the slice of the partition that imports. |
-| The reads of one level that are ready at the same time make at most one step for each partition. | The Worker groups them with `FokosShardingClient.plan`. |
-| When the reads of each level fit in one answer for each partition, the result is the same with and without the continuation. | One function binds the keys in the partition and in the Worker. The Worker uses a local answer only for a read that it binds itself. A step has the reads of one level. |
+| The reads of one shard group that are ready at the same time make at most one step for each partition. | The Worker groups them with `FokosShardingClient.plan`. |
+| When each read fits alone in one call, the result is the same with and without the continuation. | One function binds the keys in the partition and in the Worker. The Worker uses a local answer only for a read that it binds itself, and sends each read again that did not fit (section 4.2.15). |
 | One step answer stays under the RPC limit. | A read that does not fit is not in the answer (section 4.2.15). |
 | From milestone 4, a retry cannot fail only because of a size. | A size limit gives `rejected`, and `retry` has only `unprocessed` operations (section 4.2.15). |
 | A query in a result is complete. | A query that does not fit gives no items (section 4.2.7). |
@@ -1100,8 +1094,9 @@ examples. TODO: measure both.
 - A test makes a step fail one time with a transient fault. The graph must succeed.
 - The tests of milestone 4 have, for each number of the call limit, a read that is too large alone and reads that are
   too large only together. The first one is `rejected`. The other ones give the results of a graph with no limit.
-- A property test with small limits compares the results with the results of a graph with no limit, with and without
-  the continuation. No result is `unprocessed` when no call fails.
+- A property test with small limits compares the results with the results of a graph with the usual limits, with and
+  without the continuation. The test replaces the constants of the limits. No result is `unprocessed` when no call
+  fails.
 
 #### 4.2.19 The wire format
 
@@ -1114,8 +1109,8 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
 - **After the first stable release,** each milestone that changes the step raises the level, and the reader comes
   first. For milestone 1, a release adds `apiGraphGetStep` to the partition, and the next release adds
   `graphGetItems` to the client. Milestone 2 adds the downstream graph to the request. Milestone 3 adds the
-  field `collect` to the request, and the errors of the reads to the answer. Milestone 4 adds `limitBytes` and
-  `limitItems` to these errors. Each needs the same two releases.
+  field `collect` to the request, and the errors of the reads to the answer. Milestone 4 adds the list
+  `left` and the kind `too_large` to the answer. Each needs the same two releases.
 
 ## 5. Alternative Options
 

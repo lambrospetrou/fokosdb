@@ -32,8 +32,8 @@ export const EXPRESSION_LIMITS = {
 	/**
 	 * The entries in one projection. SQLite in a Durable Object limits a result set to 100 columns
 	 * (platform limit: "Maximum number of columns per table", 100). Each entry adds two columns to the
-	 * statement: its value and its type. The query statement has 3 fixed columns and the point read has
-	 * 2, so 48 is the largest count that both statements accept (3 + 2 × 48 = 99). A change of the fixed
+	 * statement: its value and its type. The query statement and the point read have 3 fixed columns
+	 * each, so 48 is the largest count that both statements accept (3 + 2 × 48 = 99). A change of the fixed
 	 * columns of `composeQueryStatement` or `composeProjectionStatement` changes this value.
 	 */
 	projectionEntries: 48,

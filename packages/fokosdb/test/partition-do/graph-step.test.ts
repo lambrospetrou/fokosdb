@@ -53,6 +53,8 @@ function found(answer: GraphReadAnswer): unknown {
 			return answer.pieces.flatMap((piece) => piece.items.map(({ row }) => row[0]));
 		case "failed":
 			return answer.code;
+		case "too_large":
+			return answer.limit;
 	}
 }
 
@@ -97,7 +99,7 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 		expect(absent.kind === "get" && value.partitions[absent.partitionIndex].actorId).toBe(actorOf(children[0]));
 	});
 
-	it("marks the reads that do not fit when the parts of a router are together above the limit", async () => {
+	it("leaves the reads that do not fit when the parts of a router are together above the limit", async () => {
 		const partition = makePartition({ hashSplitN: 2 });
 		await partition.splitHash();
 		const first = "a";
@@ -122,7 +124,23 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 				{ op: 1, hashKey: second, sortKey: "7" },
 			],
 		);
-		expect(value.reads.map(found)).toEqual([["0", "1", "2", "3", "4", "5", "6", "7"], "response_too_large", "7"]);
+		expect(value.reads.map(found)).toEqual([["0", "1", "2", "3", "4", "5", "6", "7"], "7"]);
+		expect(value.left).toEqual([1]);
+	});
+
+	it("answers the read with the lowest index, also when the reads are in another order", async () => {
+		const partition = makePartition();
+		for (let i = 0; i < 8; i++) {
+			await partition.put({ hashKey: kb("a"), sortKey: kb(`${i}`), data: "x".repeat(1000 * 1024), kind: "text" });
+		}
+		const op = { name: "q", columns: [{ storedData: true } as const], query: { direction: "asc" } as const };
+		const reads = [2, 0, 1].map((readIndex) => ({ readIndex, op: 0, hashKey: kb("a"), interval: intervalOf() }));
+		const { value } = (await partition.stub.apiGraphGetStep(partition.ctx, {
+			ops: [op],
+			reads,
+		})) as unknown as FokosEnvelope<GraphStepResponse>;
+		expect(value.reads.map(({ readIndex, kind }) => [readIndex, kind])).toEqual([[0, "query"]]);
+		expect(value.left).toEqual([1, 2]);
 	});
 
 	it("reads a query of a promoted key from each range partition of its interval, in order and up to its limit", async () => {
@@ -186,6 +204,29 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 				expect(found(value.reads[0]), `${direction} ${limit}`).toEqual(ordered.slice(0, limit));
 			}
 		}
+	});
+});
+
+describe("FokosDBPartitionDO — apiGraphGetStep through a learned slice", () => {
+	it("gives a query its limit when a router joins a part before it and a part after it that does not fit", async () => {
+		const partition = makePartition({ rangeSplitN: 3 });
+		await partition.promote("bob");
+		const rangeRoot = await partition.awaitPromoted("bob");
+		// The range partitions start at the lowest key, at "a0001", and at "a0002".
+		await rangeRoot.splitRange("a");
+		const put = (sortKey: string, data: string) => rangeRoot.put({ hashKey: kb("bob"), sortKey: kb(sortKey), data, kind: "text" });
+		const between = Array.from({ length: 20 }, (_, i) => `a0001-${i + 10}`);
+		await Promise.all(between.map((sortKey) => put(sortKey, "x")));
+		// 14 items of 2 MiB on the wire are more than 24 MiB.
+		for (let i = 0; i < 14; i++) {
+			await put(`z${i + 10}`, "x".repeat(1000 * 1024));
+		}
+		// This answer teaches the hash partition only the slice of the middle partition. The hash partition then reads
+		// that part itself, and the range root joins the parts before it and after it.
+		await partition.get({ hashKey: kb("bob"), sortKey: kb("a0001") });
+		const op: GraphStepOp = { columns: [...SK, { storedData: true }], query: { direction: "asc", limit: 18 } };
+		const { value } = await step(partition, [op], [{ op: 0, hashKey: "bob" }]);
+		expect(value.reads.map(found)).toEqual([["a0000", "a0001", ...between.slice(0, 16)]]);
 	});
 });
 

@@ -465,6 +465,8 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	transact_duplicate_key: "hgxg2r",
 	transact_payload_too_large: "hsvepa",
 	transact_response_too_large: "r8tz2q",
+	/** One read of a `graphGetItems` is above the limit of one partition call. */
+	response_too_large: "kpte62",
 	transact_operation_fields_invalid: "jr49a5",
 	transact_version_after_write: "ja8vq2",
 	/** An update sets the TTL in its `ttlAt` field and in an action on `ttlAt`. */

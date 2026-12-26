@@ -13,7 +13,7 @@ import type {
 	ItemBatcher,
 } from "../shared/batch-api-types.js";
 import { PartitionMetaJoin } from "../shared/partition-meta.js";
-import type { GraphFailure, GraphGetItemsOptions, GraphGetItemsResult, GraphOp, ItemGraphReader } from "../shared/graph/types.js";
+import type { GraphGetItemsOptions, GraphGetItemsResult, GraphOp, ItemGraphReader } from "../shared/graph/types.js";
 import { validateKeyContent } from "../shared/transaction-limits.js";
 import type { QueryItemsOptions } from "../shared/types.js";
 import type { FokosMeta } from "../protocol/fokosdb/meta.js";
@@ -103,9 +103,7 @@ export class FokosDBStd {
 
 	/**
 	 * Calls `db.graphGetItems` with `onFailure: "collect"`, then again with the `retry` of the answer, until
-	 * nothing is `unprocessed` or the attempts run out. Each retry waits, with the backoff of `retry`. It also
-	 * stops when only `response_too_large` stops the same operations again: a read that is too large has the
-	 * same answer each time.
+	 * nothing is `unprocessed` or the attempts run out. Each retry waits, with the backoff of `retry`.
 	 *
 	 * `results` has the last answer of each operation, and `stats` is the sum of all the calls. An operation
 	 * that is `ok` stays `ok` when a later call cannot read it again. A `retry` in the result reads what is
@@ -124,7 +122,7 @@ export class FokosDBStd {
 			const answer: GraphGetItemsResult = await db.graphGetItems(graph);
 			total = total === undefined ? answer : joinGraphResults(total, graph, answer);
 			const next = total.retry;
-			if (next === undefined || attempt + 1 >= policy.maxAttempts || isStuck(graph, next, answer.failures)) {
+			if (next === undefined || attempt + 1 >= policy.maxAttempts) {
 				// The graph has the operations of `Ops`, so its results have their types.
 				return total as GraphGetItemsResult<Ops>;
 			}
@@ -171,14 +169,6 @@ export class FokosDBStd {
 		const above: QuerySpec = { hashKey, sortKeyCondition: { op: "gte", value: successor }, scanIndexForward };
 		return scanIndexForward ? [below, above] : [above, below];
 	}
-}
-
-/** True when `next` reads all of `graph` again, and only the size of the answers stopped it. */
-function isStuck(graph: GraphGetItemsOptions, next: GraphGetItemsOptions, failures: readonly GraphFailure[]): boolean {
-	return (
-		Object.keys(next.ops).length === Object.keys(graph.ops).length &&
-		failures.every(({ outcome, code }) => outcome === "rejected" || code === "response_too_large" || code === "dependency_unprocessed")
-	);
 }
 
 /** Joins the answer of the retry `graph` with the results before it. */

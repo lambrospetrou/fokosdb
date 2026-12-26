@@ -256,8 +256,8 @@ describe("PartitionStore - items", () => {
 		});
 	});
 
-	it("getItemProjected returns the wire cells, the version, and the ttl of one row", async () => {
-		await withStore((store) => {
+	it("getItemProjected returns the wire cells, the version, the ttl, and the stored size of one row", async () => {
+		await withStore((store, state) => {
 			const doc = { n: 7, s: "x", none: null, k: [1, 2] };
 			store.upsertItem({
 				routingHash: P(kb("hk")),
@@ -283,6 +283,7 @@ describe("PartitionStore - items", () => {
 				projected: [7, undefined, null, { json: "[1,2]" }, 1],
 				version: 1,
 				ttlAt: 1234,
+				itemBytes: state.storage.sql.exec<{ item_bytes: number }>(`SELECT item_bytes FROM items`).one().item_bytes,
 			});
 
 			const bin = new Uint8Array([9, 8]);

@@ -15,7 +15,8 @@ export function graphFailures(nodes: readonly GraphNode[], states: States): Grap
 	for (const { name, kind } of nodes) {
 		const add = (read: GraphReadState, index?: number) => {
 			if (read.outcome === "unprocessed" || read.outcome === "rejected") {
-				failures.push({ op: name, ...(index === undefined ? {} : { index }), outcome: read.outcome, code: read.code });
+				const { error_id: _errorId, ...failure } = read;
+				failures.push({ op: name, ...(index === undefined ? {} : { index }), ...failure });
 			}
 		};
 		const state = states.get(name)!;

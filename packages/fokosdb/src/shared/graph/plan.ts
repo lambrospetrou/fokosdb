@@ -49,8 +49,6 @@ export type GraphReadPlan = GraphStepReadPlan & {
 type GraphNodeFields = {
 	included: boolean;
 	failOnMissing: boolean;
-	/** The length of the longest chain of its dependencies. */
-	level: number;
 };
 export type GraphReadNode = GraphStepNode & GraphNodeFields & { read: GraphReadPlan };
 export type GraphTransactGetNode = Pick<GraphStepNode, "name" | "deps" | "skipIf"> &
@@ -100,9 +98,7 @@ export function planGraph(ops: Readonly<Record<string, GraphOp>>, limits: FokosD
 		}
 		visiting.add(node.name);
 		for (const name of node.deps) {
-			const dep = nodes.get(name)!;
-			visit(dep);
-			node.level = Math.max(node.level, dep.level + 1);
+			visit(nodes.get(name)!);
 		}
 		ordered.add(node);
 	};
@@ -204,7 +200,6 @@ class GraphPlanner {
 			name,
 			included: op.includeInResult !== false,
 			failOnMissing: op.onMissing === "fail",
-			level: 0,
 			...(skipIf === undefined
 				? {}
 				: { skipIf: { from: skipIf.from, column: this.#itemOf(skipIf.from, deps).item.add({ when: skipIf.condition }) } }),

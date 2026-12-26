@@ -17,7 +17,7 @@ import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import type { FokosSpan } from "../../sharding/runtime-types.js";
 import { KeyCodec } from "../../sharding/key-codec.js";
 import { itemSpan } from "../../sharding/storage-position.js";
-import { FokosUnprocessableError, UNPROCESSABLE_CODES } from "../errors.js";
+import { FokosUnprocessableError, FokosValidationError, UNPROCESSABLE_CODES, VALIDATION_CODES } from "../errors.js";
 import { projectedItemFromWireRow } from "../expression/projection.js";
 import { gsiSkInterval } from "../gsi/query.js";
 import invariant from "../invariant.js";
@@ -350,7 +350,7 @@ export function stepNodeOf(
 		if ("outcome" in bound) {
 			return undefined;
 		}
-		const { included: _included, failOnMissing: _failOnMissing, level: _level, read, ...fields } = bound;
+		const { included: _included, failOnMissing: _failOnMissing, read, ...fields } = bound;
 		const { output: _output, mustExist: _mustExist, ...plan } = read;
 		return { ...fields, deps, read: plan };
 	} catch {
@@ -379,6 +379,14 @@ export function readStateOf(
 		case "failed": {
 			const { outcome, code, error_id } = answer;
 			return { outcome, code, ...(error_id === undefined ? {} : { error_id }) };
+		}
+		case "too_large": {
+			const { limit } = answer;
+			const text = "limitItems" in limit ? `${limit.limitItems} items` : `${limit.limitBytes / (1024 * 1024)} MiB`;
+			throw new FokosValidationError(VALIDATION_CODES.response_too_large, {
+				message: `the read is above the limit of ${text}, use a smaller key range, a limit, a projection, or queryItems`,
+				attributes: limit,
+			});
 		}
 		case "get": {
 			const { row, arrays } = answer;
@@ -435,6 +443,7 @@ export function rowsOf(answer: GraphReadData): ProjectedWireRow[] {
 		case "query":
 			return answer.pieces.flatMap(({ items }) => items.map(({ row }) => row));
 		case "failed":
+		case "too_large":
 			return [];
 	}
 }

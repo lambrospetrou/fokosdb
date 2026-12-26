@@ -46,7 +46,9 @@ export type GraphQueryOp<V> = {
 	projection?: readonly ProjectionExpression[];
 	/**
 	 * The most items of the result: the items that match `filter`. It does not count the items that the
-	 * query scans, so a `filter` that few items match can scan the whole range. A query has no cursor.
+	 * query scans, so a `filter` that few items match can scan the whole range. A query has no cursor. A query is
+	 * `rejected` with `response_too_large` when one partition scans more than 100,000 items or 100 MiB of it,
+	 * or when its answer is above 24 MiB.
 	 */
 	limit?: number;
 };
@@ -124,8 +126,8 @@ export type GraphSkipped = GraphNotRunFields & {
 };
 
 /**
- * The operation gave no result, and a later call can give it. `response_too_large`: its items did not fit in the answer of one
- * partition call. `dependency_unprocessed`: an operation that it reads from is `unprocessed`.
+ * With `onFailure: "collect"`: the operation gave no result, and a later call can give it.
+ * `dependency_unprocessed`: an operation that it reads from is `unprocessed`.
  */
 export type GraphUnprocessed = GraphNotRunFields & {
 	outcome: "unprocessed";
@@ -141,12 +143,15 @@ export type GraphRejected = GraphNotRunFields & {
 	outcome: "rejected";
 	code: string;
 	error_id?: string;
-};
+} & GraphFailureLimit;
+
+/** The limit that the operation is above, when the code is of a limit, for example `response_too_large`. */
+export type GraphFailureLimit = { limitBytes?: number; limitItems?: number };
 
 export type GraphNotRun = GraphSkipped | GraphUnprocessed | GraphRejected;
 
 /** One operation that failed, or one element of a `forEach` at `index`. */
-export type GraphFailure = { op: string; index?: number; outcome: "unprocessed" | "rejected"; code: string };
+export type GraphFailure = { op: string; index?: number; outcome: "unprocessed" | "rejected"; code: string } & GraphFailureLimit;
 
 export type GraphGetResult<T = never> = GraphGetOk<T> | GraphNotRun;
 export type GraphQueryResult<T = never, Item = ReadResultItem<T>> = GraphQueryOk<T, Item> | GraphNotRun;

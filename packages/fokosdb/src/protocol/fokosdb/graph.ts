@@ -95,9 +95,20 @@ export type GraphReadData = { bytes: number } & (
 	  }
 	/** The pieces are disjoint and in the order of the query. */
 	| { kind: "query"; pieces: GraphQueryPiece[] }
-	/** `start` is present for a query: the lower bound of one of its parts. It gives the place of the answer in the query. */
-	| { kind: "failed"; outcome: "unprocessed" | "rejected"; code: string; error_id?: string; start?: KeyBytes }
+	| ({ kind: "failed"; outcome: "unprocessed" | "rejected"; code: string; error_id?: string } & GraphFailedPart)
+	/** The read alone is above a limit of one call. */
+	| ({ kind: "too_large"; limit: GraphReadLimit } & GraphFailedPart)
 );
+
+/**
+ * The part of a query that gave no items. `start` is its lower bound, and it is present for each query.
+ * `before` has the pieces before that part, for a query with a limit. A router that has more parts of the
+ * query can find that the parts before `start` hold the limit. Then the failure has no effect.
+ */
+export type GraphFailedPart = { start?: KeyBytes; before?: GraphQueryPiece[] };
+
+/** The limit that stopped a read: the bytes of the answer or of the stored items, or the number of the items. */
+export type GraphReadLimit = { limitBytes: number } | { limitItems: number };
 
 export type GraphReadAnswer = { readIndex: number } & GraphReadData;
 
@@ -110,8 +121,11 @@ export type GraphReadAnswer = { readIndex: number } & GraphReadData;
 export type GraphLocalAnswer = { node: string; element: number; parent?: { read: number } | { local: number } } & GraphReadData;
 
 /**
- * `reads` has one answer for each read of the request, in the order of `readIndex`. `local` has the reads
+ * `reads` has one answer for each read of the request that is not in `left`, in the order of `readIndex`.
+ * `left` has the `readIndex` of each read that did not fit after the other reads. The caller sends it again.
+ * The read with the lowest `readIndex` is never in it, so each call makes progress. `local` has the reads
  * that a partition continued with, each one after the reads that it depends on. A read of the graph that
- * is not in `local` did not run.
+ * is not in `local` did not run. `local` is empty when `left` is not: a read that runs again can give another
+ * key to the reads after it.
  */
-export type GraphStepResponse = { reads: GraphReadAnswer[]; local: GraphLocalAnswer[]; partitions: WirePartitionMeta[] };
+export type GraphStepResponse = { reads: GraphReadAnswer[]; left: number[]; local: GraphLocalAnswer[]; partitions: WirePartitionMeta[] };

@@ -393,7 +393,7 @@ describe.concurrent("FokosDBStd.graphGetItemsWithRetry", () => {
 		expect(await FokosDBStd.graphGetItemsWithRetry(db, result.retry!)).toMatchObject({ complete: true });
 	});
 
-	it("stops when a read is too large alone, and does not retry a rejected operation", async () => {
+	it("does not retry a read that is too large alone, or another rejected operation", async () => {
 		const db = newDB();
 		const [big, small] = keysInOnePartition(db, 2, "stuck");
 		// 14 items of 2 MiB on the wire are more than 24 MiB.
@@ -413,11 +413,11 @@ describe.concurrent("FokosDBStd.graphGetItemsWithRetry", () => {
 			{ ...oneAttempt, maxAttempts: 10 },
 		);
 		expect(result.failures).toEqual([
+			{ op: "all", outcome: "rejected", code: "response_too_large", limitBytes: 24 * 1024 * 1024 },
+			{ op: "each", outcome: "rejected", code: "dependency_rejected" },
 			{ op: "small", outcome: "rejected", code: "read_graph_item_not_found" },
-			{ op: "all", outcome: "unprocessed", code: "response_too_large" },
-			{ op: "each", outcome: "unprocessed", code: "dependency_unprocessed" },
 		]);
-		// The second call has two operations of the three, and the third one has the same two.
+		// "small" does not fit after "all", so one graph makes two calls.
 		expect((await txCalls(db, [big], "apiGraphGetStep")).length - before).toBe(2);
 	});
 });

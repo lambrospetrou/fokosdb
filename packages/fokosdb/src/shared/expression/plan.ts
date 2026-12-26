@@ -132,7 +132,7 @@ RETURNING v, item_bytes, ttl_epoch_utc_seconds`;
 
 export function composeProjectionStatement(plan: Pick<CompiledProjectionPlan, "valueSql" | "typeSql">): string {
 	const columns = plan.valueSql.flatMap((valueSql, index) => [`${valueSql} AS p${index}`, `${plan.typeSql[index]} AS t${index}`]);
-	return `SELECT i.v, i.ttl_epoch_utc_seconds, ${columns.join(", ")}
+	return `SELECT i.v, i.ttl_epoch_utc_seconds, i.item_bytes, ${columns.join(", ")}
 FROM items AS i
 WHERE i.routing_hash = ?4 AND i.hk = ?2 AND i.sk = ?3
 LIMIT 1`;

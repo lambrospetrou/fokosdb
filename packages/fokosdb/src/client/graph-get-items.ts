@@ -1,7 +1,7 @@
 /**
  * The executor of `graphGetItems`. It sends each read when its keys are known, takes the keys of the next
  * reads from the answer, and starts again. The reads that are ready at one time go out together, in one
- * step for each partition and each level of the graph. A step also carries the operations that depend on its
+ * step for each partition. A step also carries the operations that depend on its
  * reads, and the partition answers the reads of them that it owns. The executor sends the other ones.
  */
 import type { GraphReadData, GraphStepNode, GraphStepRead, GraphStepRequest, GraphStepResponse } from "../protocol/fokosdb/graph.js";
@@ -52,11 +52,14 @@ export type GraphExecutorDeps = {
 	errorWithMeta: (e: unknown, soFar: FokosMeta) => FokosError;
 };
 
-/** The reads of one operation. `left` counts the reads with no answer. `answers` has the answers, at the same index. */
+/**
+ * The reads of one operation. `left` counts the reads with no answer. `answers` has the answers, at the same
+ * index. `depth` is the longest chain of calls that its answers waited for.
+ */
 type OpenOp = { node: GraphReadNode; reads: GraphReadState[]; answers: AnsweredRead[]; left: number; depth: number };
 
-/** One read to send. Its answer goes to `op.reads[index]`. */
-type PendingRead = { op: OpenOp; request: GraphReadRequest; index: number };
+/** One read to send, in the call at `depth` of a chain. Its answer goes to `op.reads[index]`. */
+type PendingRead = { op: OpenOp; request: GraphReadRequest; index: number; depth: number };
 
 /** What a partition gave for one read, with the index in `meta` of each partition of its call. */
 type AnsweredRead = { answer: GraphReadData; indexes: readonly number[]; continued: ContinuedReads };
@@ -82,6 +85,8 @@ class GraphRun {
 	readonly #states = new Map<string, GraphOpState>();
 	/** The longest chain of calls that each completed operation waited for. */
 	readonly #depths = new Map<string, number>();
+	/** The reads that did not fit in the answer of their partition. The next calls send them again. */
+	#resend: PendingRead[] = [];
 	readonly #opened = new Map<string, OpenOp>();
 	readonly #continued: ContinuedReads = new Map();
 	readonly #join = new PartitionMetaJoin();
@@ -129,9 +134,10 @@ class GraphRun {
 		};
 	}
 
-	/** Binds each node whose dependencies completed, and starts the calls of its reads. */
+	/** Binds each node whose dependencies completed, and starts the calls of its reads and of the reads in `#resend`. */
 	#advance(): void {
-		const pending: PendingRead[] = [];
+		const pending = this.#resend;
+		this.#resend = [];
 		const snapshots: Array<{ node: GraphTransactGetNode; items: TransactGetItemKey[]; depth: number }> = [];
 		// A node comes after its dependencies, so a node that needs no call can make a later node of the
 		// same pass ready.
@@ -153,8 +159,9 @@ class GraphRun {
 		const calls = snapshots.map(({ node, items, depth }) => async () => {
 			this.#complete(node, { reads: [await this.#transactGet(node, items)] }, depth);
 		});
-		for (const reads of groupReads(pending)) {
-			calls.push(...this.#steps(indexOf(reads[0].op.node), reads));
+		// The reads of one shard group share the steps.
+		for (const [index, reads] of Map.groupBy(pending, ({ op }) => indexOf(op.node))) {
+			calls.push(...this.#steps(index, reads));
 		}
 		this.#calls += calls.length;
 		for (const call of calls) {
@@ -197,7 +204,7 @@ class GraphRun {
 		const list = listOf(node);
 		const items = list === undefined ? undefined : this.#answersOfItems(this.#opened.get(list)!);
 		// A read to send keeps its place in the list, and its answer replaces it.
-		const op: OpenOp = { node, reads: bound as GraphReadState[], answers: [], left: 0, depth: depth + 1 };
+		const op: OpenOp = { node, reads: bound as GraphReadState[], answers: [], left: 0, depth };
 		this.#opened.set(name, op);
 		for (const [index, read] of bound.entries()) {
 			if ("outcome" in read) {
@@ -207,14 +214,14 @@ class GraphRun {
 				items === undefined ? this.#continued.get(name)?.[index] : items[index].read?.continued.get(name)?.[items[index].row];
 			if (answered === undefined) {
 				op.left++;
-				pending.push({ op, request: read, index });
+				pending.push({ op, request: read, index, depth: depth + 1 });
 			} else {
 				this.#localReads++;
-				op.reads[index] = this.#stateOf({ op, request: read, index }, answered);
+				op.reads[index] = this.#stateOf(op, index, read, answered);
 			}
 		}
 		if (op.left === 0) {
-			this.#complete(node, { reads: op.reads }, depth);
+			this.#complete(node, { reads: op.reads }, op.depth);
 		}
 	}
 
@@ -243,7 +250,12 @@ class GraphRun {
 		if (!this.#collect) {
 			throw err;
 		}
-		return classifyBatchFailure(err, { write: false, local: false });
+		const { limitBytes, limitItems } = err.attributes;
+		return {
+			...classifyBatchFailure(err, { write: false, local: false }),
+			...(typeof limitBytes === "number" ? { limitBytes } : {}),
+			...(typeof limitItems === "number" ? { limitItems } : {}),
+		};
 	}
 
 	/** Joins the `meta` of an answer, and returns the new index of each of its partitions. */
@@ -302,7 +314,11 @@ class GraphRun {
 				for (const read of value.reads) {
 					this.#bytesRead += read.bytes;
 					const pending = reads[read.readIndex];
-					this.#finish(pending, this.#stateOf(pending, { answer: read, indexes, continued: new Map() }));
+					this.#finish(pending, this.#stateOf(pending.op, pending.index, pending.request, { answer: read, indexes, continued: new Map() }));
+				}
+				for (const readIndex of value.left) {
+					const read = reads[readIndex];
+					this.#resend.push({ ...read, depth: read.depth + 1 });
 				}
 				const local: AnsweredRead[] = [];
 				for (const read of value.local) {
@@ -329,14 +345,15 @@ class GraphRun {
 	}
 
 	/** Stores the state of a read that was sent. The last one completes its operation. */
-	#finish({ op, index }: PendingRead, state: GraphReadState): void {
+	#finish({ op, index, depth }: PendingRead, state: GraphReadState): void {
 		op.reads[index] = state;
+		op.depth = Math.max(op.depth, depth);
 		if (--op.left === 0) {
 			this.#complete(op.node, { reads: op.reads }, op.depth);
 		}
 	}
 
-	#stateOf({ op, request, index }: PendingRead, answered: AnsweredRead): GraphReadState {
+	#stateOf(op: OpenOp, index: number, request: GraphReadRequest, answered: AnsweredRead): GraphReadState {
 		const { answer, indexes } = answered;
 		op.answers[index] = answered;
 		try {
@@ -382,25 +399,6 @@ class GraphRun {
 }
 
 const indexOf = ({ read }: GraphReadNode): string | undefined => (read.op === "query" ? read.index : undefined);
-
-/**
- * The reads that can share a step: the reads of one shard group at one level of the graph. An answer has a
- * limit. Reads of more than one level can be ready together after a partition continued, and one answer for
- * all of them could be too large when the reads of each level fit.
- */
-function groupReads(reads: readonly PendingRead[]): Iterable<PendingRead[]> {
-	const groups = new Map<string, PendingRead[]>();
-	for (const read of reads) {
-		const key = `${read.op.node.level}.${indexOf(read.op.node) ?? ""}`;
-		const group = groups.get(key);
-		if (group) {
-			group.push(read);
-		} else {
-			groups.set(key, [read]);
-		}
-	}
-	return groups.values();
-}
 
 function elementIndex(node: GraphNode, index: number): number | undefined {
 	return node.kind === "forEach" ? index : undefined;

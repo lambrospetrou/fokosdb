@@ -25,7 +25,8 @@ export type ConditionEvaluationResult = {
 };
 
 export type ProjectedReadResult = {
-	row?: { projected: ProjectedWireRow; version: number; ttlAt?: number };
+	/** `itemBytes` is the stored size of the item. */
+	row?: { projected: ProjectedWireRow; version: number; ttlAt?: number; itemBytes: number };
 	rowsRead: number;
 	rowsWritten: number;
 };
@@ -123,6 +124,7 @@ export function readProjectedItem(
 				projected: decodeProjectedRow(row, plan.names.length),
 				version: row.v as number,
 				ttlAt: (row.ttl_epoch_utc_seconds as number | null) ?? undefined,
+				itemBytes: row.item_bytes as number,
 			},
 			rowsRead: cursor.rowsRead,
 			rowsWritten: cursor.rowsWritten,

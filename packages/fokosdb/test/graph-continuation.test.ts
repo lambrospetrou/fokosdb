@@ -257,7 +257,7 @@ describe.concurrent("graphGetItems — local continuation", () => {
 		expect(stats.localReads).toBeLessThan(16);
 	});
 
-	it("keeps each level inside its own answer when a partition continued more than one level", async () => {
+	it("reads levels that do not fit in one answer after a partition continued more than one level", async () => {
 		const db = makeDB();
 		const [{ hashKey }] = keysInOnePartition(db, 1, "levels");
 		// Each level is 18 MiB on the wire, and two levels are more than 24 MiB.

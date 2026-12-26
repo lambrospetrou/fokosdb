@@ -4,6 +4,7 @@
  */
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { FokosDB } from "../src/client/db.js";
+import { MAX_PAYLOAD_BYTES_PER_BATCH } from "../src/shared/transaction-limits.js";
 import type {
 	ConditionExpression,
 	ExpressionValue,
@@ -502,7 +503,7 @@ describe.concurrent("graphGetItems", () => {
 		expect(results.at).toMatchObject({ items: [{ kind: "projected", data: { at: "t1" } }] });
 	});
 
-	it("marks a read that does not fit in the answer of its partition, and each operation that depends on it", async () => {
+	it("rejects a read that does not fit alone, and each operation that depends on it", async () => {
 		const db = makeDB();
 		const [big, small] = keysInOnePartition(db, 2, "fit");
 		// 14 items of 2 MiB on the wire are more than 24 MiB.
@@ -510,7 +511,8 @@ describe.concurrent("graphGetItems", () => {
 			await db.putItem({ hashKey: big.hashKey, sortKey: `${String(i).padStart(2, "0")}`, data: "x".repeat(1000 * 1024) });
 		}
 		await db.putItem({ ...small, data: { v: 1 } });
-		const { results } = await db.graphGetItems({
+		const { results, failures, retry } = await db.graphGetItems({
+			onFailure: "collect",
 			ops: {
 				all: { op: "query", hashKey: big.hashKey },
 				small: { op: "get", ...small },
@@ -520,11 +522,31 @@ describe.concurrent("graphGetItems", () => {
 				counted: { op: "query", hashKey: big.hashKey, includeInResult: false },
 			},
 		});
-		expect(results.all).toEqual({ outcome: "unprocessed", code: "response_too_large" });
-		expect(results.each).toEqual({ outcome: "unprocessed", code: "dependency_unprocessed" });
-		expect(results.afterEach).toEqual({ outcome: "unprocessed", code: "dependency_unprocessed" });
+		const limit = { outcome: "rejected", code: "response_too_large", limitBytes: MAX_PAYLOAD_BYTES_PER_BATCH } as const;
+		expect(results.all).toEqual({ ...limit, error_id: expect.any(String) });
+		expect(results.each).toEqual({ outcome: "rejected", code: "dependency_rejected" });
+		expect(results.afterEach).toEqual({ outcome: "rejected", code: "dependency_rejected" });
+		expect(failures[0]).toEqual({ op: "all", ...limit });
+		expect(retry).toBeUndefined();
+		const error = await errorOf(db.graphGetItems({ ops: { small: { op: "get", ...small }, all: { op: "query", hashKey: big.hashKey } } }));
+		expect(error).toMatchObject({
+			code: "response_too_large",
+			attributes: { graphGet: { op: "all" }, limitBytes: MAX_PAYLOAD_BYTES_PER_BATCH },
+		});
 		expect(results.small).toMatchObject({ outcome: "ok", item: { data: { v: 1 } } });
 		expect(results.counted).toEqual({ outcome: "ok", count: 14 });
+	});
+
+	it("sends again the reads that do not fit after the other reads of their call", async () => {
+		const db = makeDB();
+		const [list, item] = keysInOnePartition(db, 2, "again");
+		await db.putItem({ ...list, data: { ids: Array.from({ length: 30 }, () => item.hashKey) } });
+		await db.putItem({ ...item, data: "x".repeat(1000 * 1024) });
+		const each = { op: "forEach", from: "list", path: "$.ids", do: { op: "get", ...item, hashKey: { expr: element() } } } as const;
+		const { results, stats } = await db.graphGetItems({ ops: { list: { op: "get", ...list }, each } });
+		expect(results.each).toMatchObject({ outcome: "ok", count: 30 });
+		// Each answer has 12 items of 2 MiB on the wire at most: the first one with the list, and then 18 items.
+		expect(stats).toMatchObject({ waves: 3, stepRpcs: 3, itemsRead: 31 });
 	});
 
 	it("returns an empty result for a graph with no operation", async () => {
@@ -822,9 +844,14 @@ describe("graphGetItems — repartitions", () => {
 			await db.putItem({ hashKey: "q", sortKey: `b${String(i).padStart(2, "0")}`, data: "x".repeat(1000 * 1024) });
 		}
 		const read = async () =>
-			(await db.graphGetItems({ ops: { first: { op: "query", hashKey: "q", limit: 20 }, all: { op: "query", hashKey: "q" } } })).results;
+			(
+				await db.graphGetItems({
+					ops: { first: { op: "query", hashKey: "q", limit: 20 }, all: { op: "query", hashKey: "q" } },
+					onFailure: "collect",
+				})
+			).results;
 		const before = await read();
-		expect(before).toMatchObject({ first: { outcome: "ok", count: 20 }, all: { outcome: "unprocessed", code: "response_too_large" } });
+		expect(before).toMatchObject({ first: { outcome: "ok", count: 20 }, all: { outcome: "rejected", code: "response_too_large" } });
 
 		await db.admin.repartition({ kind: "key_promotion", hashKey: "q" });
 		await vi.waitFor(async () => {
@@ -836,7 +863,7 @@ describe("graphGetItems — repartitions", () => {
 			const last = await db.admin.repartitionStatus({ hashKey: "q", sortKey: "b27" });
 			expect(last.exists && last.import === null && last.depth > 0).toBe(true);
 		}, TARGET_WAIT);
-		expect(await read()).toEqual(before);
+		expect(await read()).toEqual({ ...before, all: { ...before.all, error_id: expect.any(String) } });
 	});
 });
 
