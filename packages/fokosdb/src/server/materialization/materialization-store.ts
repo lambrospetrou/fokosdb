@@ -9,6 +9,7 @@ import { DATA_KINDS, type DataKind } from "../../protocol/fokosdb/items.js";
 import { KeyCodec } from "../../sharding/key-codec.js";
 import type { FokosCompositeKey, KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import { asRoutingHash } from "../../sharding/hash-primitives.js";
+import { checkSchema } from "../../sharding/sharding-store.js";
 import { exists, one, tryOne } from "../../shared/sql-cursor.js";
 import { itemBytesExpr, JSON_KIND_CODE } from "../../shared/partition/item-bytes.js";
 import {
@@ -43,6 +44,12 @@ const CURSOR_SNAPSHOTS_KV_KEY = "__fokosdb/mat/cursor_snapshots";
  * as an own key.
  */
 type CursorSnapshots = Map<string, Map<string, number>>;
+
+/** The record under `TARGETS_KV_KEY`. */
+type StoredTargets = { schema: 1; targets: readonly FokosTargetDefinition[] };
+
+/** The record under `CURSOR_SNAPSHOTS_KV_KEY`. */
+type StoredCursorSnapshots = { schema: 1; snapshots: CursorSnapshots };
 
 const sqlMigrations: SQLSchemaMigration[] = [
 	{
@@ -472,14 +479,20 @@ export class MaterializationStore implements ItemSource {
 	// ─── targets ──────────────────────────────────────────────────────────────
 
 	/** The stored target list, or undefined before the partition stored one. */
-	storedTargets(): FokosTargetDefinition[] | undefined {
-		return this.#storage.kv.get<FokosTargetDefinition[]>(TARGETS_KV_KEY);
+	storedTargets(): readonly FokosTargetDefinition[] | undefined {
+		const record = this.#storage.kv.get<StoredTargets>(TARGETS_KV_KEY);
+		checkSchema(TARGETS_KV_KEY, record, 1);
+		return record?.targets;
+	}
+
+	#putTargets(targets: readonly FokosTargetDefinition[]): void {
+		this.#storage.kv.put<StoredTargets>(TARGETS_KV_KEY, { schema: 1, targets });
 	}
 
 	/** Stores the target list and a state row for each target, in one transaction. */
 	storeTargets(targets: readonly FokosTargetDefinition[]): void {
 		this.#storage.transactionSync(() => {
-			this.#storage.kv.put(TARGETS_KV_KEY, targets);
+			this.#putTargets(targets);
 			for (const target of targets) {
 				this.#storage.sql.exec(
 					`INSERT INTO materialization_targets (target_id, kind) VALUES (?, ?) ON CONFLICT (target_id) DO NOTHING`,
@@ -549,7 +562,7 @@ export class MaterializationStore implements ItemSource {
 	storeCursorSnapshot(routingHash: RoutingHash): void {
 		const snapshots = this.#cursorSnapshots();
 		snapshots.set(routingHash.toHex(), new Map(this.targetRows().map((row) => [row.targetId, row.cursorSeq])));
-		this.#storage.kv.put(CURSOR_SNAPSHOTS_KV_KEY, snapshots);
+		this.#putCursorSnapshots(snapshots);
 	}
 
 	/** The cursor of each target in the snapshot of the promotion of `routingHash`, or undefined when it has none. */
@@ -563,7 +576,7 @@ export class MaterializationStore implements ItemSource {
 		if (snapshots.size === 0) {
 			this.#storage.kv.delete(CURSOR_SNAPSHOTS_KV_KEY);
 		} else {
-			this.#storage.kv.put(CURSOR_SNAPSHOTS_KV_KEY, snapshots);
+			this.#putCursorSnapshots(snapshots);
 		}
 	}
 
@@ -573,7 +586,13 @@ export class MaterializationStore implements ItemSource {
 	}
 
 	#cursorSnapshots(): CursorSnapshots {
-		return this.#storage.kv.get<CursorSnapshots>(CURSOR_SNAPSHOTS_KV_KEY) ?? new Map();
+		const record = this.#storage.kv.get<StoredCursorSnapshots>(CURSOR_SNAPSHOTS_KV_KEY);
+		checkSchema(CURSOR_SNAPSHOTS_KV_KEY, record, 1);
+		return record?.snapshots ?? new Map();
+	}
+
+	#putCursorSnapshots(snapshots: CursorSnapshots): void {
+		this.#storage.kv.put<StoredCursorSnapshots>(CURSOR_SNAPSHOTS_KV_KEY, { schema: 1, snapshots });
 	}
 
 	// ─── ancestor fences ──────────────────────────────────────────────────────
@@ -1256,7 +1275,7 @@ export class MaterializationStore implements ItemSource {
 		if (state.targetList === undefined) {
 			return;
 		}
-		this.#storage.kv.put(TARGETS_KV_KEY, state.targetList);
+		this.#putTargets(state.targetList);
 		const maxSeq = one(sql.exec<{ m: number | null }>(`SELECT MAX(seq) AS m FROM change_positions`)).m;
 		for (const target of state.targetList) {
 			const cursor = state.cursors.get(target.targetId) ?? 0;
@@ -1353,7 +1372,7 @@ export type MigratedState = {
 	/** The `DurableObjectId` of the source, in hex. */
 	sourceId: string;
 	/** The stored target list of the source, or undefined when it has none. */
-	targetList: FokosTargetDefinition[] | undefined;
+	targetList: readonly FokosTargetDefinition[] | undefined;
 	/** The cursor of each target that the child starts from, by `targetId`. */
 	cursors: ReadonlyMap<string, number>;
 	/** The epoch of each target of the source after its cutover raise, by `targetId`. */

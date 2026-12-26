@@ -41,13 +41,13 @@ import type {
 export const FOKOS_KV_KEYS = {
 	/** `FokosPartitionIdentity`, written once at bootstrap or by the `init` action. */
 	IDENTITY: "__fokos/identity",
-	/** `FokosStoredPolicy`: the mutable part of the last route context this partition received. */
+	/** `FokosStoredPolicyRecord`: the mutable part of the last route context this partition received. */
 	POLICY: "__fokos/policy",
 	/** `FokosImportRecord`: the whole durable import state of a target. */
 	IMPORT: "__fokos/import",
 	/** `true` after the `prepareDestroy` action fences the partition. */
 	DESTROYING: "__fokos/destroying",
-	/** `FokosJobsRecord`: the next run of every job that a request or a pass scheduled. */
+	/** `FokosStoredJobsRecord`: the next run of every job that a request or a pass scheduled. */
 	JOBS: "__fokos/jobs",
 	/** The byte-bounded hash topology cache of a hash router. */
 	HASH_ARENA: "__fokos/cache/hash_arena",
@@ -66,6 +66,15 @@ export const FOKOS_KV_KEYS = {
  * drops the flag, so a successful step makes the durable deadline authoritative again.
  */
 export type FokosJobsRecord = Record<string, { nextRunAt: number; failed?: true }>;
+
+/** The record under `__fokos/jobs`. The jobs have their own field, because a job can have any name. */
+type FokosStoredJobsRecord = { schema: 1; jobs: FokosJobsRecord };
+
+/** The record under `__fokos/policy`. */
+type FokosStoredPolicyRecord<TPolicy> = FokosStoredPolicy<TPolicy> & { schema: 1 };
+
+/** The record under `__fokos/cache/hash_arena`. */
+type FokosStoredHashArena = HashTopologySnapshot & { schema: 1 };
 
 // ---------------------------------------------------------------------------
 // Row and cursor types
@@ -222,7 +231,7 @@ function fromSqlBytes(value: ArrayBuffer | Uint8Array): Uint8Array {
  * `expected`. A newer version of the code can write a record with a higher schema. Older code that
  * reads it, for example after a rollback, must stop and not read the record wrong.
  */
-function checkSchema(key: string, record: { schema: number } | undefined, expected: number): void {
+export function checkSchema(key: string, record: { schema: number } | undefined, expected: number): void {
 	if (record === undefined || record.schema === expected) {
 		return;
 	}
@@ -567,11 +576,13 @@ export class FokosShardingStore {
 	}
 
 	getPolicy<TPolicy>(): FokosStoredPolicy<TPolicy> | undefined {
-		return this.#storage.kv.get<FokosStoredPolicy<TPolicy>>(FOKOS_KV_KEYS.POLICY);
+		const record = this.#storage.kv.get<FokosStoredPolicyRecord<TPolicy>>(FOKOS_KV_KEYS.POLICY);
+		checkSchema(FOKOS_KV_KEYS.POLICY, record, 1);
+		return record;
 	}
 
 	putPolicy<TPolicy>(stored: FokosStoredPolicy<TPolicy>): void {
-		this.#storage.kv.put<FokosStoredPolicy<TPolicy>>(FOKOS_KV_KEYS.POLICY, stored);
+		this.#storage.kv.put<FokosStoredPolicyRecord<TPolicy>>(FOKOS_KV_KEYS.POLICY, { schema: 1, ...stored });
 	}
 
 	// ─── KV: import, plan, destroy fence ────────────────────────────────────
@@ -629,25 +640,32 @@ export class FokosShardingStore {
 	// ─── KV: jobs ───────────────────────────────────────────────────────────
 
 	getJobs(): FokosJobsRecord {
-		return this.#storage.kv.get<FokosJobsRecord>(FOKOS_KV_KEYS.JOBS) ?? {};
+		const record = this.#storage.kv.get<FokosStoredJobsRecord>(FOKOS_KV_KEYS.JOBS);
+		checkSchema(FOKOS_KV_KEYS.JOBS, record, 1);
+		return record?.jobs ?? {};
 	}
 
 	putJobs(record: FokosJobsRecord): void {
 		if (Object.keys(record).length === 0) {
 			this.#storage.kv.delete(FOKOS_KV_KEYS.JOBS);
 		} else {
-			this.#storage.kv.put<FokosJobsRecord>(FOKOS_KV_KEYS.JOBS, record);
+			this.#storage.kv.put<FokosStoredJobsRecord>(FOKOS_KV_KEYS.JOBS, { schema: 1, jobs: record });
 		}
 	}
 
 	// ─── KV: route caches ───────────────────────────────────────────────────
 
+	/**
+	 * The stored hash arena, or undefined when it has a schema that this code does not know. It is a
+	 * cache, so the router starts with an empty arena and learns the routes again.
+	 */
 	getHashArena(): HashTopologySnapshot | undefined {
-		return this.#storage.kv.get<HashTopologySnapshot>(FOKOS_KV_KEYS.HASH_ARENA);
+		const record = this.#storage.kv.get<FokosStoredHashArena>(FOKOS_KV_KEYS.HASH_ARENA);
+		return record?.schema === 1 ? record : undefined;
 	}
 
 	putHashArena(snapshot: HashTopologySnapshot): void {
-		this.#storage.kv.put<HashTopologySnapshot>(FOKOS_KV_KEYS.HASH_ARENA, snapshot);
+		this.#storage.kv.put<FokosStoredHashArena>(FOKOS_KV_KEYS.HASH_ARENA, { schema: 1, ...snapshot });
 	}
 
 	getPromotionBloom(): PartialRangeTopologySnapshot | undefined {
