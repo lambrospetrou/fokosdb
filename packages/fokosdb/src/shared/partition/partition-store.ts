@@ -38,7 +38,6 @@ import {
 	stepGetPlanOf,
 	stepQueryPlanOf,
 	updatePlanOf,
-	type StepQueryExpressions,
 } from "../expression/request-plans.js";
 import { materializedPlanBindings } from "../expression/bindings.js";
 import { decodeProjectedRow } from "../expression/projection.js";
@@ -58,6 +57,7 @@ import { withExpressionErrors } from "../errors-operations.js";
 import { itemBytesExpr, itemDataExpr, JSON_KIND_CODE } from "./item-bytes.js";
 import { factsAggregateSql, factsOfRow, itemFacts, ITEMS_MODEL, type ItemFacts, type ItemFactsRow } from "./item-size.js";
 import { RANGE_BUCKET_MIN_ITEMS, ItemStats, type ItemSource } from "./item-stats.js";
+import type { GraphStepOp } from "../../protocol/fokosdb/graph.js";
 import type { TransactionOperationType } from "../../protocol/fokosdb/transactions.js";
 import type { FokosInspectItem, FokosInspectLock } from "../../protocol/fokosdb/inspect.js";
 import type { FokosStorageInterval } from "../../sharding/runtime-types.js";
@@ -1767,9 +1767,9 @@ export class PartitionStore implements ItemSource {
 	}
 
 	/** The scan of a query of a graph step. It gives each candidate to `consumer` as `scanQueryPage` does, with its columns. */
-	scanQueryColumns(opts: RangeScanBounds & { limit: number; plan: StepQueryExpressions }, consumer: QueryCandidateConsumer): SqlMetrics {
+	scanQueryColumns(op: GraphStepOp, opts: RangeScanBounds & { limit: number }, consumer: QueryCandidateConsumer): SqlMetrics {
 		return withExpressionErrors(() => {
-			const plan = stepQueryPlanOf(opts.plan, this.#gsiSortKey());
+			const plan = stepQueryPlanOf(op, this.#gsiSortKey());
 			const { sql, params } = queryScanStatement({ ...opts, select: "projection", plan });
 			try {
 				return this.#feedCandidates(sql, params, "projection", plan, () => opts.hk, consumer);

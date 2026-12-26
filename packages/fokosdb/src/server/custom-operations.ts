@@ -64,10 +64,11 @@ import {
 import { sortKeyStorageInterval } from "../shared/query/sort-key-interval.js";
 import { SHARDING_INTERNAL_CODES } from "../sharding/errors.js";
 import { compareRoutingHashes } from "../sharding/hash-primitives.js";
-import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { KeyCodec } from "../sharding/key-codec.js";
-import { compareStorageKeys } from "../sharding/storage-position.js";
+import { NO_KEY } from "../sharding/storage-position.js";
 import type { FokosLocalCall, FokosOperation } from "../sharding/runtime-types.js";
+import { ownsInterval } from "./owned-interval.js";
 
 /** The prefix of the registry name of a custom operation, so that it cannot collide with a FokosDB operation. */
 export const CUSTOM_OPERATION_PREFIX = "custom.";
@@ -394,12 +395,9 @@ class CustomOperationCall {
 
 	/** A query must start and end in one slice of the scope, so that its page never hides the rows of another partition. */
 	#assertOwnsInterval(hashKey: KeyBytes, interval: SkInterval): void {
-		const { start, end } = sortKeyStorageInterval(this.#host.routingHashForKey(hashKey), hashKey, interval);
-		const startKey = { hashKey: start.hk ?? hashKey, sortKey: start.sk ?? KeyCodec.encodeOptional(undefined) };
-		this.#assertOwns(startKey.hashKey, startKey.sortKey);
-		const sliceEnd: FokosStoragePosition | null = this.#call.ownedSliceEnd(start);
-		if (sliceEnd !== null && (end === null || compareStorageKeys(end, sliceEnd) > 0)) {
-			throw this.#notOwned(startKey.hashKey, startKey.sortKey);
+		const storageInterval = sortKeyStorageInterval(this.#host.routingHashForKey(hashKey), hashKey, interval);
+		if (!ownsInterval(this.#call, hashKey, storageInterval)) {
+			throw this.#notOwned(hashKey, storageInterval.start.sk ?? NO_KEY);
 		}
 	}
 

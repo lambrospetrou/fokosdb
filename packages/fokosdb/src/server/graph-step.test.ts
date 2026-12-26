@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { kb } from "../../test/partition-do/helpers.js";
-import type { GraphReadAnswer, GraphStepRequest, GraphStepResponse } from "../protocol/fokosdb/graph.js";
+import type { GraphLocalAnswer, GraphReadAnswer, GraphStepRequest, GraphStepResponse } from "../protocol/fokosdb/graph.js";
 import type { FokosPart } from "../sharding/runtime-types.js";
 import { mergeGraphStep } from "./graph-step.js";
 
@@ -21,10 +21,10 @@ describe("mergeGraphStep", () => {
 
 	function join(direction: "asc" | "desc", limit: number | undefined, ...answers: GraphReadAnswer[]): GraphReadAnswer {
 		const request: GraphStepRequest = {
-			ops: [{ columns: [], query: { direction, ...(limit === undefined ? {} : { limit }) } }],
+			ops: [{ name: "q", columns: [], query: { direction, ...(limit === undefined ? {} : { limit }) } }],
 			reads: [{ readIndex: 0, op: 0, hashKey: kb("h"), interval: {} }],
 		};
-		const parts = answers.map((answer) => ({ request, result: { reads: [answer], partitions: [] } }));
+		const parts = answers.map((answer) => ({ request, result: { reads: [answer], local: [], partitions: [] } }));
 		const { reads } = mergeGraphStep(parts as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]);
 		expect(reads).toHaveLength(1);
 		return reads[0];
@@ -70,5 +70,44 @@ describe("mergeGraphStep", () => {
 		expect(merge("desc", 2, join("desc", 2, c, tooLarge("a")), b)).toBe("unprocessed");
 		// The limit ends before the first part of the router.
 		expect(merge("asc", 1, join("asc", 1, b, tooLarge("c")), a)).toEqual({ rows: ["a1"], scanned: 1 });
+	});
+});
+
+describe("mergeGraphStep — the answers of the graph", () => {
+	/** Joins two parts whose local answers are queries with no item and a lower bound of 512 bytes. */
+	function mergeLocal(count: number) {
+		const request: GraphStepRequest = { ops: [], reads: [] };
+		const start = new Uint8Array(512) as ReturnType<typeof kb>;
+		const local = Array.from(
+			{ length: count },
+			(_, i): GraphLocalAnswer => ({
+				node: "n",
+				element: 0,
+				...(i === 0 ? {} : { parent: { local: i - 1 } }),
+				kind: "query",
+				bytes: 0,
+				pieces: [{ start, items: [], scannedCount: 0 }],
+			}),
+		);
+		const parts = [1, 2].map(() => ({ request, result: { reads: [], local, partitions: [] } }));
+		return mergeGraphStep(parts as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]).local;
+	}
+
+	it("moves the parent of each answer with the answers of its part", () => {
+		expect(mergeLocal(3).map(({ parent }) => parent)).toEqual([
+			undefined,
+			{ local: 0 },
+			{ local: 1 },
+			undefined,
+			{ local: 3 },
+			{ local: 4 },
+		]);
+	});
+
+	it("drops the last answers when the fields of the answers are together above the limit", () => {
+		// 60,000 answers have no bytes of values, and 40 MB of fields.
+		const local = mergeLocal(30_000);
+		expect(local.length).toBeGreaterThan(30_000);
+		expect(local.length * (512 + 160)).toBeLessThanOrEqual(24 * 1024 * 1024);
 	});
 });

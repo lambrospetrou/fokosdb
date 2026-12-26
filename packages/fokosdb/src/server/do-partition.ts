@@ -927,9 +927,14 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				whileMigrating: "read_source",
 				readOnly: true,
 				admissionTag: "read",
-				local: (req) => {
-					const { reads, ...counts } = runGraphStep(req, this.#store, (hashKey) => this.fokos.routingHashForKey(hashKey));
-					return { reads, partitions: this.answered(counts) };
+				local: (req, call) => {
+					const { rowsRead, rowsWritten, ...answer } = runGraphStep(req, {
+						store: this.#store,
+						routingHashOf: (hashKey) => this.fokos.routingHashForKey(hashKey),
+						limits: () => this.#keyLimits(),
+						call,
+					});
+					return { ...answer, partitions: this.answered({ rowsRead, rowsWritten }) };
 				},
 			},
 			// The handler checks the size of the partition itself, so a partition above its cap still
@@ -1257,16 +1262,18 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 		};
 	}
 
+	#keyLimits(): FokosDBLimits {
+		const policy = this.fokos.policy();
+		if (this.#limits?.policy !== policy) {
+			this.#limits = { policy, limits: resolveLimits(policy.limits) };
+		}
+		return this.#limits.limits;
+	}
+
 	/** The parts of this partition that a custom operation uses: the transaction of its call, and the local handlers. */
 	#customOperationHost(): CustomOperationHost {
 		return {
-			limits: () => {
-				const policy = this.fokos.policy();
-				if (this.#limits?.policy !== policy) {
-					this.#limits = { policy, limits: resolveLimits(policy.limits) };
-				}
-				return this.#limits.limits;
-			},
+			limits: () => this.#keyLimits(),
 			transactionSync: (fn) => this.#store.transactionSync(fn),
 			routingHashForKey: (hashKey) => this.fokos.routingHashForKey(hashKey),
 			readItem: (req) => this.readItemLocally(req),

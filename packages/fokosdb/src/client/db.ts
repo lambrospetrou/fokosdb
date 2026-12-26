@@ -431,6 +431,13 @@ export type FokosDBOptions = FokosTableOptions & {
 	singlePartitionFastPath?: boolean;
 
 	/**
+	 * Internal. In `graphGetItems`, a partition also runs each read that depends on its reads and whose key
+	 * it owns, in the same call. Defaults to true. It is an execution strategy: when the reads of each level
+	 * of the graph fit in one answer for each partition, both values give the same results.
+	 */
+	graphLocalContinuation?: boolean;
+
+	/**
 	 * The retries of the client. `batchGetItems` and `batchWriteItems` do not retry: they give the keys
 	 * and the items to send again in their result.
 	 */
@@ -832,6 +839,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 			async () =>
 				await executeGraph(opts, {
 					limits: this.#limits,
+					localContinuation: this.#options.graphLocalContinuation ?? true,
 					partitions: (index) => (index === undefined ? this.#partitions : this.#gsiClient(index)),
 					retryPolicy: () => this.#retryPolicy(true),
 					transactGetItems: async (items) => await this.#transactGetItems({ items }),

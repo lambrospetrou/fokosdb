@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-11-27
 **Author:** Lambros Petrou
-**Status:** Milestone 1 is built.
+**Status:** Milestones 1 and 2 are built.
 **Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 References:
@@ -16,6 +16,7 @@ References:
 - `src/client/db.ts`: `#readTransaction`, `#readSnapshotFastPath`, `#retryPolicy`, `withMetaSoFar`
 - `src/server/do-partition.ts`: `apiBatchGetItems`, `txReadSnapshot`, `txReadForTransaction`
 - `src/server/custom-operations.ts`: `#assertOwnsInterval`
+- `src/server/owned-interval.ts`: `ownsInterval`
 - `src/sharding/runtime-types.ts`: `FokosLocalCall.owns`, `FokosLocalCall.ownedSliceEnd`
 - `src/sharding/client.ts`: `FokosShardingClient.plan`, `FokosShardingClient.fanOut`, `itemSpan`
 - `src/sharding/storage-position.ts`: `sortKeysOf`
@@ -129,7 +130,7 @@ it can before the graph makes another hop.
 | step | One `apiGraphGetStep` RPC to one partition. |
 | wave | In milestone 1, the set of steps that the Worker sends together and waits for together. |
 | ready set | The reads whose derived values are all known. |
-| frontier | The dependent reads with resolved keys that a partition returns because the scope of its call does not hold them. |
+| frontier | The dependent reads that a partition did not run, for example because the scope of its call does not hold them. The Worker sends them. |
 | scope of the call | The keys that one handler call can serve (fact 4 of section 1.2). |
 | local continuation | A partition runs a dependent read in the scope of its call in the same handler call (milestone 2). |
 | `L_w`, `L_d` | A round trip from the Worker to a Durable Object, and between two Durable Objects. |
@@ -188,8 +189,8 @@ it can before the graph makes another hop.
    `unprocessed` (section 4.2.15). A failure fails the whole graph (section 4.2.13). The budget of the client bundle
    goes up (section 4.2.10). This milestone delivers the full API with one `L_w` for each level.
 2. **Local continuation (section 4.2.12).** The downstream graph in the step, the scope check for keys and intervals,
-   and the fixpoint. Eager scheduling in the Worker. `stats.localReads`. The `localContinuation` option and its property
-   test. This milestone removes the `L_w` of each level inside one partition.
+   and the fixpoint. Eager scheduling in the Worker. `stats.localReads`. The `graphLocalContinuation` option and its
+   property test. This milestone removes the `L_w` of each level inside one partition.
 3. **Failure handling and resume (section 4.2.14).** `onFailure: "collect"`, the outcomes and their propagation,
    `complete` and `failures`, `retry` and `given`, and `FokosDBStd.graphGetItemsWithRetry`. This milestone keeps the
    results of the branches that did not fail.
@@ -235,8 +236,8 @@ The graph is data, so it travels over RPC. The Worker plans it:
 ```
 
 From milestone 2, the partition does more. When the scope of its call holds a dependent read, it runs that read in the
-same handler call, and repeats until no such read is ready. It returns only the frontier. In the diagram, partition B
-queries the comments in wave 2, in the same handler call as the post, so the graph needs one `L_w` less.
+same handler call, and repeats until no such read is ready. It returns the results of all these reads. In the diagram, partition
+B queries the comments in wave 2, in the same handler call as the post, so the graph needs one `L_w` less.
 
 The partition computes each derived value. Thus the Worker never evaluates an expression, and an item used only to
 find other keys does not cross the network. Each part of the graph that one partition completes in one handler call
@@ -313,7 +314,7 @@ results.author; //       { outcome: "ok", count: 1, partitionIndex: 2, item: { .
 results.related; //      { outcome: "ok", count: 3, elements: [GraphGetResult, ...] }, element i of $.related
 results.moreFromTags; // { outcome: "ok", count: 6, elements: [GraphQueryResult, ...] }, element i of $.tags
 results.nextInSeries; // { outcome: "skipped", reason: "skip_if" } when the post is in no series
-stats; //                { waves: 3, stepRpcs: 7, itemsRead: 34, bytesRead: 41250 }
+stats; //                { waves: 3, stepRpcs: 7, itemsRead: 32, localReads: 1, bytesRead: 41250 }
 ```
 
 The operation types:
@@ -434,7 +435,7 @@ type GraphGetItemsResult<Ops> = {
 		stepRpcs: number; // a retry of a step is one more RPC
 		itemsRead: number;
 		bytesRead: number;
-		localReads?: number; // milestone 2: the reads that a partition ran without a return to the Worker
+		localReads: number; // milestone 2: the reads that a partition ran without a return to the Worker
 	};
 	meta: FokosMeta;
 };
@@ -510,8 +511,9 @@ the item of `from`. When the elements are the keys themselves, the value is `{ e
 
 - The result is positional. `elements[i]` is the result of element `i`, also when the element was skipped. The caller
   can match the results to its array. The reason on each skip shows a wrong path: every element shows `null_key`.
-- Each get of a `forEach` is strongly consistent on its own, as in `batchGetItems`. From milestone 2, when the
-  elements are in one partition, that partition reads them in one handler call. Then they are one snapshot.
+- Each get of a `forEach` is strongly consistent on its own, as in `batchGetItems`. The elements that one
+  partition reads in one handler call are one snapshot. From milestone 2, a partition can read some elements in the
+  step of their parent and the other ones in a later step, so one partition can also give two snapshots.
 - When `path` is absent, or the data of the item is not JSON, the operation is `skipped` with `missing_path`. With
   `onMissing: "fail"`, it fails.
 - When the value at `path` is not an array, the operation fails with `for_each_not_array`.
@@ -704,8 +706,8 @@ set, and the binding of derived values. It does no I/O.
 
 **The client bundle.** The module is part of the client bundle. On 2026-12-25 the bundle is 143.6 kB, and its budget is
 144 kB (`CLIENT_MAX_BYTES` in `packages/fokosdb/tsdown.config.ts`). `pnpm build` fails above the budget. Thus
-milestone 1 raises the budget by the measured size of its client code. The check that the bundle holds no server code
-does not change.
+milestones 1 and 2 raise the budget by the measured size of their client code. The check that the bundle holds no
+server code does not change.
 
 #### 4.2.11 Milestone 1: `apiGraphGetStep` and waves
 
@@ -770,14 +772,35 @@ read that does not fit as `unprocessed` with `response_too_large`, as the `merge
 
 #### 4.2.12 Milestone 2: local continuation
 
-The step request also carries the downstream part of the graph, and the derived values that other partitions already
-returned for it. The partition does these steps in one synchronous handler call:
+The step request also carries the downstream part of the graph. A value that another partition already returned is a
+literal in it. The partition does these steps in one synchronous handler call:
 
 1. The partition runs each read. In the same statement, it computes the derived values of the dependents.
 2. For each dependent read of its own shard group, the partition checks the scope of the call. A read of another shard
    group is never local. The partition runs each dependent read that the scope holds. It repeats until no such read is
    ready (a fixpoint), or until the step answer is full (section 4.2.15).
-3. The partition answers with the results and the frontier.
+3. The partition answers with the results of its local reads. The frontier is each read that has no local answer. The
+   Worker binds the keys of each operation from the returned values with the same function as the partition, uses the
+   local answers, and sends the frontier.
+
+**The graph in the step.** The Worker adds an operation when it is in the shard group of the step, when it is not a
+`transactGet`, and when it depends on a read of the step or on an operation that the Worker already added. Each other
+dependency must be a `get` that completed. The Worker writes the value from its item into the operation as a literal,
+so the step does not carry the item. The Worker does not add the operation when that value skips the operation or is
+not a valid key, or when the elements of a `forEach` come from that item. The operation then waits for the answer of
+the step.
+
+**A part of a `forEach`.** The elements of one `forEach` can be in more than one partition. Each partition continues
+from the elements that it has. A later `forEach` over their items takes each element from one item of one read, so a
+local answer names that read and the position of the item in it. The Worker finds the position in the whole list.
+
+**A part of a query.** A query that a router divides over range partitions is not complete in any one of them. The
+partitions do not continue from it.
+
+**Errors and full answers.** A partition stops the continuation at the first local read that fails or that does not
+fit. The results of the step and the local answers before that point stay valid. The Worker then sends the read
+itself. A failure thus gives the same error as with no continuation, with the position of the element. The reads of the
+step have priority: a local read never makes one of them `unprocessed`.
 
 **The scope check:**
 
@@ -785,7 +808,8 @@ returned for it. The partition does these steps in one synchronous handler call:
 - **A query** is local only when the scope holds its whole interval. A check of one key is not sufficient, because a
   range partition can hold only a part of the sort keys of a promoted hash key. The partition checks that `call.owns`
   is true for the start of the interval, and that the interval ends at or before `call.ownedSliceEnd(start)`. This is
-  the check of `#assertOwnsInterval` in `server/custom-operations.ts`. The two features must share one function.
+  the check of `#assertOwnsInterval` in `server/custom-operations.ts`. The two features share one function,
+  `ownsInterval` in `server/owned-interval.ts`.
 - **A query that the scope holds only in part** goes whole to the frontier. The partition does not read its part of
   the query. The next step plans the query over each range partition of the interval (section 4.2.7).
 
@@ -800,8 +824,16 @@ frontier. A key of a promoted routingHash is outside the slice of a hash child, 
 frontier at once, grouped by partition. It coalesces for one microtask, so that answers that arrive together share
 RPCs. A slow partition then delays only its own dependents. A partition can get more than one step at the same time.
 
-**The option `localContinuation: false`** is internal. It turns the continuation off. It is a kill switch, and the
-property test of section 4.2.18 uses it.
+**One level for each step.** The level of an operation is the length of its longest chain of dependencies. A step has
+the reads of one level only. After a continuation, the reads of more than one level can be ready together, and one
+answer for all of them could be full when each level alone fits. With this rule, a step has no read that the wave of
+milestone 1 does not have in the same step. Thus, when all the reads of each level fit together in one answer for each
+partition, and the routes are the same, the graph gives the same results with and without the continuation. When the
+reads of a level do not fit together, the time of the answers decides which reads share a step, and thus which ones are
+`unprocessed`.
+
+**The option `graphLocalContinuation: false`** of the client is internal. It turns the continuation off. It is a kill
+switch, and the property test of section 4.2.18 uses it.
 
 #### 4.2.13 Errors in milestones 1 and 2
 
@@ -907,7 +939,8 @@ examples. TODO: measure both.
 - **Other local reads:** hash keys that share a leaf continue locally, because the scope check is exact. A promoted hash
   key continues locally while the sort keys stay in the interval of the range partition. The option
   `boundaryRestriction` of a table keeps related sort keys in one range partition more often.
-- **RPC count:** each wave sends at most one step to each partition, without the retries.
+- **RPC count:** the Worker sends at most one step to each partition for the reads of one level that are ready at the
+  same time, without the retries.
 - **Bytes:** a derived value replaces the item that it comes from on the network (section 4.2.4).
 - **Learned routes:** each step answer carries the routing metadata of today. The topology cache then improves the
   grouping of the next step.
@@ -919,14 +952,15 @@ examples. TODO: measure both.
 | The Worker evaluates no expression. | The partition of `from` computes each derived value (section 4.2.2). |
 | A partition continues only the reads in the scope of its call. | `call.owns` for a key, and also `call.ownedSliceEnd` for a query, for its own shard group only. |
 | A step during an import reads only rows that the source holds. | `read_source` runs the step on the source, and the scope is the slice of the partition that imports. |
-| A wave sends at most one step to each partition. | The Worker groups the ready set of the wave with `FokosShardingClient.plan`. |
+| The reads of one level that are ready at the same time make at most one step for each partition. | The Worker groups them with `FokosShardingClient.plan`. |
+| When the reads of each level fit in one answer for each partition, the result is the same with and without the continuation. | One function binds the keys in the partition and in the Worker. The Worker uses a local answer only for a read that it binds itself. A step has the reads of one level. |
 | One step answer stays under the RPC limit. | A read that does not fit is `unprocessed` (section 4.2.15). |
 | A query in a result is complete. | A query that does not fit is `unprocessed` as a whole (section 4.2.7). |
 | The graph is read-only. | `apiGraphGetStep` is `readOnly: true` with the `read` admission tag. |
 
 #### 4.2.18 Testing
 
-- A property test compares the results with `localContinuation: false` and with the continuation on. The results
+- A property test compares the results with `graphLocalContinuation: false` and with the continuation on. The results
   must be the same.
 - Each milestone writes its own tests with its implementation. The tests cover the graph during a split, a
   promotion, and an import.

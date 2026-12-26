@@ -22,6 +22,7 @@ import type {
 	StepColumn,
 	UpdateExpression,
 } from "../../protocol/fokosdb/expressions.js";
+import type { GraphStepOp } from "../../protocol/fokosdb/graph.js";
 
 // Each function compiles the expression tree of a request, and refuses a request that carries a
 // compiled plan.
@@ -53,7 +54,7 @@ export function projectionPlanOf(projection: readonly ProjectionExpression[]): C
 // to one partition only, so a kept query plan has one `gsiSortKey`.
 const stepGetPlans = new WeakMap<readonly StepColumn[], CompiledProjectionPlan>();
 const stepArrayPlans = new WeakMap<StepArray, CompiledElementsPlan>();
-const stepQueryPlans = new WeakMap<StepQueryExpressions, CompiledQueryPlan>();
+const stepQueryPlans = new WeakMap<GraphStepOp, CompiledQueryPlan>();
 
 export function stepGetPlanOf(columns: readonly StepColumn[]): CompiledProjectionPlan {
 	let plan = stepGetPlans.get(columns);
@@ -73,14 +74,11 @@ export function stepArrayPlanOf(array: StepArray): CompiledElementsPlan {
 	return plan;
 }
 
-/** The filter and the columns of a graph step query. */
-export type StepQueryExpressions = { filter?: ConditionExpression; columns: readonly StepColumn[] };
-
-export function stepQueryPlanOf(query: StepQueryExpressions, gsiSortKey: boolean): CompiledQueryPlan {
-	let plan = stepQueryPlans.get(query);
+export function stepQueryPlanOf(op: GraphStepOp, gsiSortKey: boolean): CompiledQueryPlan {
+	let plan = stepQueryPlans.get(op);
 	if (plan === undefined) {
-		plan = compileQueryExpression(query, { gsiSortKey });
-		stepQueryPlans.set(query, plan);
+		plan = compileQueryExpression({ filter: op.query?.filter, columns: op.columns }, { gsiSortKey });
+		stepQueryPlans.set(op, plan);
 	}
 	return plan;
 }

@@ -129,12 +129,12 @@ export type {
 	GraphQueryResult,
 	GraphResultOf,
 	GraphSkipped,
-	GraphSortKeyCondition,
 	GraphTransactGetOk,
 	GraphTransactGetOp,
 	GraphUnprocessed,
 	ItemGraphReader,
 } from "../shared/graph/types.js";
+export type { GraphSortKeyCondition } from "../protocol/fokosdb/graph.js";
 
 // ─── Custom partition operations ──────────────────────────────────────────────
 
