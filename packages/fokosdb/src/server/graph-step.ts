@@ -242,35 +242,36 @@ function joinAnswers(answers: readonly GraphReadAnswer[], requests: readonly Gra
  * Joins the answers of one query, in the order of the query, and cuts the items at its limit. Each part
  * read up to the full limit, so the cut also removes the items that one scan of the interval does not
  * read from `scannedCount`. A part that is `unprocessed` after the cut has no effect. A query never gives
- * a part of its items, so before the cut it makes the whole query `unprocessed`.
+ * a part of its items, so before the cut it makes the whole query `unprocessed`. That answer starts at the
+ * first part: another router can have a part between these parts, and must not cut the query after it.
  */
 function joinQuery(parts: readonly GraphReadAnswer[], query: GraphStepOp["query"]): GraphReadAnswer {
 	invariant(query, "fokos/partition.apiGraphGetStep: only a query has more than one answer");
 	const order = query.direction === "asc" ? 1 : -1;
 	const sorted = parts
-		.flatMap((answer): Array<{ start: KeyBytes; answer: GraphReadAnswer; piece?: GraphQueryPiece }> => {
+		.flatMap((answer): Array<GraphQueryPiece | (GraphReadAnswer & { kind: "unprocessed"; start: KeyBytes })> => {
 			if (answer.kind === "query") {
-				return answer.pieces.map((piece) => ({ start: piece.start, answer, piece }));
+				return answer.pieces;
 			}
 			invariant(answer.kind === "unprocessed" && answer.start, "fokos/partition.apiGraphGetStep: a part of a query has a start");
-			return [{ start: answer.start, answer }];
+			return [{ ...answer, start: answer.start }];
 		})
 		.sort((x, y) => order * KeyCodec.compare(x.start, y.start));
 	let remaining = query.limit ?? Infinity;
 	let bytes = 0;
 	const pieces: GraphQueryPiece[] = [];
-	for (const { start, answer, piece } of sorted) {
+	for (const part of sorted) {
 		if (remaining === 0) {
 			break;
 		}
-		if (piece === undefined) {
-			return answer;
+		if ("kind" in part) {
+			return { ...part, start: sorted[0].start };
 		}
-		const items = piece.items.length <= remaining ? piece.items : piece.items.slice(0, remaining);
-		const scannedCount = items.length < remaining ? piece.scannedCount : (items.at(-1)?.scanned ?? items.length);
+		const items = part.items.length <= remaining ? part.items : part.items.slice(0, remaining);
+		const scannedCount = items.length < remaining ? part.scannedCount : (items.at(-1)?.scanned ?? items.length);
 		remaining -= items.length;
 		bytes += items.reduce((sum, item) => sum + itemBytes(item), 0);
-		pieces.push({ start, items, scannedCount });
+		pieces.push({ start: part.start, items, scannedCount });
 	}
 	return { kind: "query", readIndex: parts[0].readIndex, bytes, pieces };
 }

@@ -19,7 +19,7 @@ describe("mergeGraphStep", () => {
 		start: kb(start),
 	});
 
-	function merge(direction: "asc" | "desc", limit: number | undefined, ...answers: GraphReadAnswer[]) {
+	function join(direction: "asc" | "desc", limit: number | undefined, ...answers: GraphReadAnswer[]): GraphReadAnswer {
 		const request: GraphStepRequest = {
 			ops: [{ columns: [], query: { direction, ...(limit === undefined ? {} : { limit }) } }],
 			reads: [{ readIndex: 0, op: 0, hashKey: kb("h"), interval: {} }],
@@ -27,7 +27,11 @@ describe("mergeGraphStep", () => {
 		const parts = answers.map((answer) => ({ request, result: { reads: [answer], partitions: [] } }));
 		const { reads } = mergeGraphStep(parts as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]);
 		expect(reads).toHaveLength(1);
-		const [answer] = reads;
+		return reads[0];
+	}
+
+	function merge(...args: Parameters<typeof join>) {
+		const answer = join(...args);
 		return answer.kind === "query"
 			? {
 					rows: answer.pieces.flatMap(({ items }) => items.map(({ row }) => row[0])),
@@ -57,5 +61,14 @@ describe("mergeGraphStep", () => {
 		expect(merge("asc", 3, a, tooLarge("b"))).toBe("unprocessed");
 		expect(merge("asc", undefined, a, tooLarge("b"))).toBe("unprocessed");
 		expect(merge("asc", 2, tooLarge("a"), query(piece("b", ["b1", "b2"])))).toBe("unprocessed");
+	});
+
+	it("never loses the items of a part that another router joined with a part that does not fit", () => {
+		// One router has the first and the last part, and the router above it has the part between them. That part fills the limit.
+		const [a, b, c] = [query(piece("a", ["a1"])), query(piece("b", ["b1", "b2"])), query(piece("c", ["c1"]))];
+		expect(merge("asc", 2, join("asc", 2, a, tooLarge("c")), b)).toBe("unprocessed");
+		expect(merge("desc", 2, join("desc", 2, c, tooLarge("a")), b)).toBe("unprocessed");
+		// The limit ends before the first part of the router.
+		expect(merge("asc", 1, join("asc", 1, b, tooLarge("c")), a)).toEqual({ rows: ["a1"], scanned: 1 });
 	});
 });

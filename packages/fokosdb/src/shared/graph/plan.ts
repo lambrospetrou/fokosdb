@@ -304,6 +304,11 @@ class GraphPlanner {
 		if (filter !== undefined) {
 			withExpressionErrors(() => validateConditionExpression(filter, "filter"));
 		}
+		const boundOf = (value: unknown): GraphValue =>
+			// An empty prefix is not a key. It reads every sort key.
+			sortKeyCondition!.op === "begins_with" && (value as ArrayLike<unknown> | null)?.length === 0
+				? { literal: value as SortKey }
+				: this.#value("bound", value, source);
 		return {
 			op: "query",
 			step: {
@@ -318,9 +323,7 @@ class GraphPlanner {
 			output,
 			hashKey,
 			...(index === undefined ? {} : { index }),
-			...(sortKeyCondition === undefined
-				? {}
-				: { sortKeyCondition: mapSortKeyCondition<unknown, GraphValue>(sortKeyCondition, (value) => this.#value("bound", value, source)) }),
+			...(sortKeyCondition === undefined ? {} : { sortKeyCondition: mapSortKeyCondition<unknown, GraphValue>(sortKeyCondition, boundOf) }),
 		};
 	}
 

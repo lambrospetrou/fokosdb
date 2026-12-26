@@ -617,6 +617,10 @@ request runs on the partition during that call. Milestones 1 to 3 set no limit o
   (section 4.2.15). When one part of a query is `unprocessed`, the `merge` marks the whole query `unprocessed`, but
   not when the parts before it already hold `limit` items. A split of the hash key adds such a part, and it must not
   stop a query that gave a result before. A query never returns a part of its items.
+- A router can join parts that are not adjacent, because another router can have a part between them. A query that
+  the inner `merge` marks `unprocessed` thus takes the place of the first of its parts, and the outer `merge` never
+  cuts the query after a part that has lost its items. In this case the query can be `unprocessed` when one join of all
+  the parts gives a result.
 
 #### 4.2.8 `transactGet`
 

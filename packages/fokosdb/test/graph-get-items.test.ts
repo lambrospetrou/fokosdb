@@ -750,6 +750,8 @@ describe("graphGetItems — repartitions", () => {
 			{ op: "gte", value: "sk#12" },
 			{ op: "between", lower: "sk#03", upper: "sk#20" },
 			{ op: "begins_with", prefix: "sk#1" },
+			{ op: "begins_with", prefix: "" },
+			{ op: "begins_with", prefix: new Uint8Array(0) },
 			{ op: "range", lower: { value: "sk#05", inclusive: false }, upper: { value: "sk#18", inclusive: false } },
 		];
 		const read = async () => {
