@@ -128,11 +128,34 @@ export const publicItem = (item: QueryModelItem) => ({
 	version: item.version,
 });
 
+/** Whether one stored sort key is strictly after the start key of a query, in its read direction. */
+function isAfterStartKey(sortKey: Uint8Array, query: Query): boolean {
+	if (query.exclusiveStartKey === undefined) {
+		return true;
+	}
+	const cmp = compareBytes(sortKey, encodeKey(query.exclusiveStartKey.sortKey));
+	return query.scanIndexForward === false ? cmp < 0 : cmp > 0;
+}
+
+/**
+ * Adds a start key to about half the queries of `arbQuery`. A query refuses a start key outside its
+ * sort-key condition, so a key that does not match the condition is not added.
+ */
+export const arbWithStartKey = (arbQuery: fc.Arbitrary<Query>, arbStartKey: fc.Arbitrary<OptionalQueryKey>): fc.Arbitrary<Query> =>
+	fc
+		.tuple(arbQuery, fc.boolean(), arbStartKey)
+		.map(([query, add, sortKey]) =>
+			add && matchesSortKeyCondition(encodeKey(sortKey), query.sortKeyCondition) ? { ...query, exclusiveStartKey: { sortKey } } : query,
+		);
+
 /** The items of one sub-query, in the order the page must return them. */
 export function expectedItems(model: QueryModel, query: Query): QueryModelItem[] {
 	const hashKeyBytes = encodeKey(query.hashKey);
 	const matched = [...model.values()].filter(
-		(item) => compareBytes(item.hashKeyBytes, hashKeyBytes) === 0 && matchesSortKeyCondition(item.sortKeyBytes, query.sortKeyCondition),
+		(item) =>
+			compareBytes(item.hashKeyBytes, hashKeyBytes) === 0 &&
+			matchesSortKeyCondition(item.sortKeyBytes, query.sortKeyCondition) &&
+			isAfterStartKey(item.sortKeyBytes, query),
 	);
 	matched.sort((a, b) => compareBytes(a.sortKeyBytes, b.sortKeyBytes));
 	if (query.scanIndexForward === false) {
@@ -563,7 +586,7 @@ export function makeArbRequest(fixture: Fixture, extraBounds: readonly QueryKey[
 	});
 
 	return fc.record({
-		queries: fc.array(arbQuery, { minLength: 1, maxLength: 2 }),
+		queries: fc.array(arbWithStartKey(arbQuery, fc.option(arbBound, { nil: undefined, freq: 10 })), { minLength: 1, maxLength: 2 }),
 		budget: fc.nat({ max: 5 }),
 	});
 }

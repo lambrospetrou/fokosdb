@@ -242,13 +242,23 @@ export interface ItemQuerier {
 
 // The field names what the list contains: `queries` here, `items` on the two transaction methods.
 export type QueryItemsOptions = {
-	queries: Array<{ hashKey: HashKey; sortKeyCondition?: SortKeyCondition; scanIndexForward?: boolean }>;
+	queries: Array<{
+		hashKey: HashKey;
+		sortKeyCondition?: SortKeyCondition;
+		scanIndexForward?: boolean;
+		/**
+		 * The query starts strictly after this key, in its read direction. The key can name an item that does
+		 * not exist, but it must not be outside `sortKeyCondition`. An absent `sortKey` is the key of the item
+		 * with no sort key, which sorts before every other item of the hash key.
+		 */
+		exclusiveStartKey?: { sortKey?: SortKey };
+	}>;
 	/** Evaluated items per page. Defaults to DEFAULT_EVALUATED_ITEMS_PER_PAGE, clamped to MAX_EVALUATED_ITEMS_PER_PAGE. */
 	limit?: number;
 	/** Materialized item bytes per page. Defaults to DEFAULT_RESPONSE_BYTES_PER_PAGE, clamped to MAX_RESPONSE_BYTES_PER_PAGE. */
 	maxResponseBytes?: number;
 	/**
-	 * The `cursor` of the previous page, sent back unchanged with the same `queries`. `limit`,
+	 * The `cursor` of the previous page, sent back unchanged with the same `queries` and start keys. `limit`,
 	 * `maxResponseBytes`, `select`, `filter`, and `projection` can change between pages.
 	 */
 	cursor?: string;
@@ -267,6 +277,24 @@ export type QueryItemsOptions = {
 
 /** A `queryItems` request that carries a projection. The projected overload resolves on this type. */
 export type QueryItemsProjectedOptions = QueryItemsOptions & {
+	projection: readonly ProjectionExpression[];
+	select?: "projection";
+};
+
+/**
+ * The options of `db.gsi(indexName).queryItems`. Entries can have the same GSI keys, so a start key names
+ * one entry with its base keys. Copy each key field of the returned entry: an absent `baseSortKey` is the
+ * base item with no sort key. A projected entry has no base keys. To continue a page, send its `cursor`.
+ */
+export type GsiQueryItemsOptions = Omit<QueryItemsOptions, "queries"> & {
+	queries: Array<
+		Omit<QueryItemsOptions["queries"][number], "exclusiveStartKey"> & {
+			exclusiveStartKey?: { sortKey?: SortKey; baseHashKey: HashKey; baseSortKey?: SortKey };
+		}
+	>;
+};
+
+export type GsiQueryItemsProjectedOptions = GsiQueryItemsOptions & {
 	projection: readonly ProjectionExpression[];
 	select?: "projection";
 };
@@ -310,9 +338,9 @@ export type GsiQueryItemsResult<T = never> = QueryItemsPage<GsiReadItem<T>>;
 
 /** The read view of one GSI of a table. */
 export interface FokosGsi {
-	queryItems<T = never>(opts: QueryItemsProjectedOptions): Promise<QueryItemsProjectedResult<T>>;
-	queryItems<T = never>(opts: QueryItemsOptions & { projection?: undefined }): Promise<GsiQueryItemsResult<T>>;
-	queryItems<T = never>(opts: QueryItemsOptions): Promise<GsiQueryItemsResult<T> | QueryItemsProjectedResult<T>>;
+	queryItems<T = never>(opts: GsiQueryItemsProjectedOptions): Promise<QueryItemsProjectedResult<T>>;
+	queryItems<T = never>(opts: GsiQueryItemsOptions & { projection?: undefined }): Promise<GsiQueryItemsResult<T>>;
+	queryItems<T = never>(opts: GsiQueryItemsOptions): Promise<GsiQueryItemsResult<T> | QueryItemsProjectedResult<T>>;
 	scanItems<T = never>(opts: GsiScanItemsProjectedOptions): Promise<QueryItemsProjectedResult<T>>;
 	scanItems<T = never>(opts: GsiScanItemsOptions & { projection?: undefined }): Promise<GsiQueryItemsResult<T>>;
 	scanItems<T = never>(opts: GsiScanItemsOptions): Promise<GsiQueryItemsResult<T> | QueryItemsProjectedResult<T>>;

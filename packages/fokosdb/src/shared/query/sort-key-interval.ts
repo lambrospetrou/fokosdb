@@ -2,6 +2,7 @@ import { KeyCodec } from "../../sharding/key-codec.js";
 import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import type { SkInterval } from "../../protocol/fokosdb/items.js";
 import type { SortKeyCondition } from "../types.js";
+import { FokosValidationError, VALIDATION_CODES } from "../errors.js";
 import { hashKeyInterval } from "../../sharding/storage-position.js";
 import type { FokosStorageInterval } from "../../sharding/runtime-types.js";
 
@@ -59,15 +60,39 @@ export function normalizeSkInterval(sort: SortKeyCondition | undefined, encode: 
 }
 
 /**
- * The storage interval of the sort keys of `hashKey` inside `interval`. An inclusive bound becomes a
- * half-open bound with `KeyCodec.after`: no key is between `k` and `after(k)`.
+ * The part of `interval` strictly after `key` in the read direction. It can be empty. Throws when `key` is
+ * outside `interval`. A key that is equal to an exclusive bound is not outside.
  */
-export function sortKeyStorageInterval(routingHash: RoutingHash, hashKey: KeyBytes, interval: SkInterval): FokosStorageInterval {
+export function skIntervalAfter(interval: SkInterval, key: KeyBytes, direction: "asc" | "desc"): SkInterval {
 	const { lower, upper } = interval;
-	return hashKeyInterval(
-		routingHash,
-		hashKey,
-		lower === undefined ? undefined : lower.inclusive ? lower.value : KeyCodec.after(lower.value),
-		upper === undefined ? undefined : upper.inclusive ? KeyCodec.after(upper.value) : upper.value,
-	);
+	if ((lower && KeyCodec.compare(key, lower.value) < 0) || (upper && KeyCodec.compare(key, upper.value) > 0)) {
+		throw new FokosValidationError(VALIDATION_CODES.query_start_key_outside_query, {
+			message: "exclusiveStartKey is outside the sortKeyCondition of its query",
+		});
+	}
+	const bound = { value: key, inclusive: false };
+	return direction === "asc" ? { lower: bound, upper } : { lower, upper: bound };
+}
+
+/**
+ * The bounds of `interval` as `[start, end)`. An inclusive bound becomes a half-open bound with
+ * `KeyCodec.after`: no key is between `k` and `after(k)`. An absent bound is open.
+ */
+function halfOpenBounds({ lower, upper }: SkInterval): { start?: KeyBytes; end?: KeyBytes } {
+	return {
+		start: lower && (lower.inclusive ? lower.value : KeyCodec.after(lower.value)),
+		end: upper && (upper.inclusive ? KeyCodec.after(upper.value) : upper.value),
+	};
+}
+
+/** True when no sort key can be inside `interval`. A partition does not accept such an interval. */
+export function isEmptySkInterval(interval: SkInterval): boolean {
+	const { start = KeyCodec.encodeOptional(undefined), end } = halfOpenBounds(interval);
+	return end !== undefined && KeyCodec.compare(start, end) >= 0;
+}
+
+/** The storage interval of the sort keys of `hashKey` inside `interval`. */
+export function sortKeyStorageInterval(routingHash: RoutingHash, hashKey: KeyBytes, interval: SkInterval): FokosStorageInterval {
+	const { start, end } = halfOpenBounds(interval);
+	return hashKeyInterval(routingHash, hashKey, start, end);
 }

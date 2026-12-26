@@ -17,6 +17,8 @@ import {
 	type DeleteItemOptions,
 	type EncodedItemData,
 	type GetItemOptions,
+	type GsiQueryItemsOptions,
+	type GsiScanItemsOptions,
 	type ItemKey,
 	type ProjectedReadItem,
 	type PutItemOptions,
@@ -83,7 +85,15 @@ import {
 	wireBytes,
 } from "./transaction-limits.js";
 import type { FokosDBLimits } from "../protocol/fokosdb/policy.js";
-import { CORE_INTERNAL_CODES, FokosError, FokosInternalError, FokosValidationError, INTERNAL_CODES, VALIDATION_CODES } from "./errors.js";
+import {
+	CORE_INTERNAL_CODES,
+	FokosError,
+	FokosInternalError,
+	FokosValidationError,
+	INTERNAL_CODES,
+	VALIDATION_CODES,
+	type FokosCodeDef,
+} from "./errors.js";
 import { CONDITION_CHECK_CODES, FokosConditionCheckError, withExpressionErrors } from "./errors-operations.js";
 import invariant from "./invariant.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
@@ -102,9 +112,9 @@ import {
 	MAX_RESPONSE_BYTES_PER_PAGE,
 	QueryPageBudget,
 } from "./query/page-budget.js";
-import { normalizeSkInterval } from "./query/sort-key-interval.js";
+import { isEmptySkInterval, normalizeSkInterval, skIntervalAfter } from "./query/sort-key-interval.js";
 import { gsiSkInterval } from "./gsi/query.js";
-import { decodeGsiSortKey } from "./gsi/sort-key.js";
+import { decodeGsiSortKey, gsiItemSortKey } from "./gsi/sort-key.js";
 import { validateConditionExpression, validateProjectionExpression, validateUpdateExpression } from "./expression/semantic.js";
 import type { ConditionExpression, ProjectedWireRow, ProjectionExpression } from "../protocol/fokosdb/expressions.js";
 import { projectedItemFromWireRow } from "./expression/projection.js";
@@ -347,6 +357,38 @@ function gsiKeys(physicalSk: KeyBytes): { sortKey?: SortKey; baseHashKey: HashKe
 		baseHashKey: KeyCodec.decode(baseHK),
 		...(baseSK.length === 0 ? {} : { baseSortKey: KeyCodec.decode(baseSK) }),
 	};
+}
+
+type StartKey = NonNullable<GsiScanItemsOptions["exclusiveStartKey"]>;
+
+/**
+ * The encoded key of an `exclusiveStartKey` of a query or a scan. A GSI start key names its position in
+ * the GSI: the stored GSI sort key. `invalidCode` is the code of a key with fields that are not valid
+ * together.
+ */
+export function encodeStartKey(
+	key: StartKey,
+	limits: FokosDBLimits,
+	gsi: boolean,
+	invalidCode: FokosCodeDef<"FokosValidationError">,
+): { hk: KeyBytes; sk: KeyBytes } {
+	validateItemKeys(key.hashKey, key.sortKey);
+	const hk = encodeHashKey(key.hashKey, limits);
+	const sk = encodeSortKey(key.sortKey, limits);
+	if (!gsi) {
+		if (key.baseHashKey !== undefined || key.baseSortKey !== undefined) {
+			throw new FokosValidationError(invalidCode, { message: "exclusiveStartKey of a table has no baseHashKey or baseSortKey" });
+		}
+		return { hk, sk };
+	}
+	if (key.baseSortKey !== undefined && key.baseHashKey === undefined) {
+		throw new FokosValidationError(invalidCode, { message: "baseSortKey of exclusiveStartKey needs baseHashKey" });
+	}
+	if (key.baseHashKey !== undefined) {
+		validateItemKeys(key.baseHashKey, key.baseSortKey);
+	}
+	const baseHk = key.baseHashKey === undefined ? KeyCodec.encodeOptional(undefined) : encodeHashKey(key.baseHashKey, limits);
+	return { hk, sk: gsiItemSortKey(sk, baseHk, encodeSortKey(key.baseSortKey, limits)) };
 }
 
 /**
@@ -737,7 +779,7 @@ export type QueryItemsPage = {
  * ```
  */
 export function* queryItemsSteps(
-	opts: QueryItemsOptions,
+	opts: QueryItemsOptions | GsiQueryItemsOptions,
 	limits: FokosDBLimits,
 	gsi: boolean,
 ): Generator<QueryItemsStep, QueryItemsPage, QueryItemsRpcResponse> {
@@ -752,11 +794,23 @@ export function* queryItemsSteps(
 		// written cannot be queried either. Sort-key BOUNDS get only the content rules: they are not
 		// item keys, and `begins_with: ""` is a legitimate "everything" query.
 		validateItemKeys(q.hashKey);
-		return {
-			hashKey: encodeHashKey(q.hashKey, limits),
-			interval: (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits)),
-			direction,
-		};
+		const hashKey = encodeHashKey(q.hashKey, limits);
+		let interval = (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits));
+		if (q.exclusiveStartKey !== undefined) {
+			const startKey: StartKey = { ...q.exclusiveStartKey, hashKey: q.hashKey };
+			// Without its base keys, a start key is before all the entries with its GSI keys. A descending
+			// query would then skip all of them, and an ascending query would return all of them.
+			if (gsi && startKey.baseHashKey === undefined) {
+				throw new FokosValidationError(VALIDATION_CODES.query_start_key_invalid, {
+					message: "exclusiveStartKey of a GSI query needs baseHashKey",
+				});
+			}
+			const { sk } = encodeStartKey(startKey, limits, gsi, VALIDATION_CODES.query_start_key_invalid);
+			// The start key narrows the interval, and it is not the cursor of the partition call: the cursor
+			// replaces a bound of the interval, and the start keys of later queries must stay in each page.
+			interval = interval && skIntervalAfter(interval, sk, direction);
+		}
+		return { hashKey, interval: interval && isEmptySkInterval(interval) ? null : interval, direction };
 	});
 	const fingerprint = computeCursorFingerprint(normalizedQueries);
 

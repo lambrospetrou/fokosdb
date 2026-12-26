@@ -476,6 +476,8 @@ export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 40
 	query_max_response_bytes_invalid: "xytewt",
 	query_select_invalid: "k6wmvn",
 	query_projection_with_count: "xyz9jz",
+	query_start_key_invalid: "nakvq5",
+	query_start_key_outside_query: "9q9f3b",
 	cursor_malformed: "pndxkq",
 	cursor_version_unknown: "s62ybe",
 	cursor_query_index_out_of_range: "sevnxx",

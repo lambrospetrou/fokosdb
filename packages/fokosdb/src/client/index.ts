@@ -42,6 +42,8 @@ export type {
 	QueryItemsProjectedResult,
 	QueryItemsResult,
 	FokosGsi,
+	GsiQueryItemsOptions,
+	GsiQueryItemsProjectedOptions,
 	GsiQueryItemsResult,
 	GsiReadItem,
 	GsiScanItemsOptions,

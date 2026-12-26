@@ -84,6 +84,9 @@ describe("http-api example worker", () => {
 		expect(body.count).toBe(3);
 		expect(body.scannedCount).toBe(3);
 		expect(body.items[0]).toMatchObject({ sortKey: "s1", data: "v-s1", dataEncoding: "utf8" });
+
+		const rest = await rpc(table, "queryItems", { queries: [{ hashKey: "qi", exclusiveStartKey: { sortKey: "s1" } }] });
+		expect(await rest.json()).toMatchObject({ items: [{ sortKey: "s2" }, { sortKey: "s3" }] });
 	});
 
 	it("queryItems returns projected records and serializes a bytes cell", async () => {

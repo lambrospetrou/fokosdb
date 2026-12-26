@@ -15,6 +15,7 @@ import {
 	QueryItemsResult,
 	FokosGsi,
 	GsiQueryItemsResult,
+	GsiQueryItemsOptions,
 	GsiScanItemsOptions,
 	ScanItemsOptions,
 	ScanItemsProjectedOptions,
@@ -34,14 +35,13 @@ import {
 	txCoordinatorStubByName,
 	type DataNamespaceKey,
 } from "../shared/do-stubs.js";
-import { gsiItemSortKey } from "../shared/gsi/sort-key.js";
 import type { CoordinatorOps, MaterializationOps } from "../protocol/fokosdb/operations.js";
 import { topologyCacheFor } from "../shared/topology-hooks.js";
 import type { FokosTopologyCacheOptions } from "../sharding/topology-cache.js";
 import { FOKOS_HASH_PARTITIONS_MAX } from "../sharding/route-context.js";
 import type { FokosPartitionRef } from "../protocol/sharding/route-context.js";
 import { asRoutingHash, type RoutingHashSeedResolver } from "../sharding/hash-primitives.js";
-import type { FokosStoragePosition, KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
+import type { FokosStoragePosition, RoutingHash } from "../protocol/sharding/keys.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
 import { callFokosRpc, FokosShardingClient, dropCallCost, type FokosCallResult, type FokosRetryPolicy } from "../sharding/client.js";
 import { compareStorageKeys, itemSpan, positionAfter } from "../sharding/storage-position.js";
@@ -70,6 +70,7 @@ import {
 	getItemRequest,
 	parseOptionsAndPrepareBudget,
 	putItemRequest,
+	encodeStartKey,
 	queryItemsSteps,
 	updateItemRequest,
 	validateCondition,
@@ -692,7 +693,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 	gsi(indexName: string): FokosGsi {
 		validateGsiIndexName(indexName);
 		return {
-			queryItems: (async (opts: QueryItemsOptions) =>
+			queryItems: (async (opts: GsiQueryItemsOptions) =>
 				await withFokosErrors(async () => await this.#queryItems(opts, this.#gsiClient(indexName)))) as FokosGsi["queryItems"],
 			scanItems: (async (opts: GsiScanItemsOptions) =>
 				await withFokosErrors(async () => await this.#scanItems(opts, this.#gsiClient(indexName)))) as FokosGsi["scanItems"],
@@ -1334,7 +1335,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 
 	/** `gsi` is the client of a GSI table, or undefined for the base table. */
 	async #queryItems(
-		opts: QueryItemsOptions,
+		opts: QueryItemsOptions | GsiQueryItemsOptions,
 		gsi?: FokosShardingClient<FokosDBPolicy, PartitionOps>,
 	): Promise<QueryItemsResult | GsiQueryItemsResult | QueryItemsProjectedResult> {
 		const partitions = gsi ?? this.#partitions;
@@ -1395,7 +1396,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		if (opts.cursor !== undefined) {
 			resume = decodeScanCursor(opts.cursor, fingerprint, bounds);
 		} else if (opts.exclusiveStartKey !== undefined) {
-			const key = this.#scanStartKey(opts.exclusiveStartKey, gsi !== undefined);
+			const key = encodeStartKey(opts.exclusiveStartKey, this.#limits, gsi !== undefined, VALIDATION_CODES.scan_start_key_invalid);
 			const routingHash = partitions.routingHashOf(key.hk);
 			if (!inSegment(routingHash, bounds)) {
 				throw new FokosValidationError(VALIDATION_CODES.scan_start_key_outside_segment, {
@@ -1472,31 +1473,6 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 				: encodeScanCursor(fingerprint, { pos: { ...next, routingHash: asRoutingHash(next.routingHash) }, inclusive: true });
 		const meta: QueryItemsResult["meta"] = { forwardCount, partitions: pageMeta, rowsReturned };
 		return { items, count, scannedCount, cursor, meta } as ScanItemsResult | QueryItemsProjectedResult;
-	}
-
-	/** The encoded key of a start key. A GSI start key names its position in the GSI: the stored GSI sort key. */
-	#scanStartKey(key: NonNullable<GsiScanItemsOptions["exclusiveStartKey"]>, gsi: boolean): { hk: KeyBytes; sk: KeyBytes } {
-		validateItemKeys(key.hashKey, key.sortKey);
-		const hk = encodeHashKey(key.hashKey, this.#limits);
-		const sk = encodeSortKey(key.sortKey, this.#limits);
-		if (!gsi) {
-			if (key.baseHashKey !== undefined || key.baseSortKey !== undefined) {
-				throw new FokosValidationError(VALIDATION_CODES.scan_start_key_invalid, {
-					message: "exclusiveStartKey of a table scan has no baseHashKey or baseSortKey",
-				});
-			}
-			return { hk, sk };
-		}
-		if (key.baseSortKey !== undefined && key.baseHashKey === undefined) {
-			throw new FokosValidationError(VALIDATION_CODES.scan_start_key_invalid, {
-				message: "baseSortKey of exclusiveStartKey needs baseHashKey",
-			});
-		}
-		if (key.baseHashKey !== undefined) {
-			validateItemKeys(key.baseHashKey, key.baseSortKey);
-		}
-		const baseHk = key.baseHashKey === undefined ? KeyCodec.encodeOptional(undefined) : encodeHashKey(key.baseHashKey, this.#limits);
-		return { hk, sk: gsiItemSortKey(sk, baseHk, encodeSortKey(key.baseSortKey, this.#limits)) };
 	}
 
 	/**

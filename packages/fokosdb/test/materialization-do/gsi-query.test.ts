@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { FokosDB } from "../../src/client/db.js";
+import { FokosDBStd } from "../../src/client/fokos-std.js";
+import type { GsiQueryItemsOptions } from "../../src/shared/types.js";
 import { materializationStubByName, partitionStubByName } from "../../src/shared/do-stubs.js";
 import { gsiItemSortKey } from "../../src/shared/gsi/sort-key.js";
 import { createTableConfig, gsiTableConfig, materializationTableConfig } from "../../src/shared/partition-context.js";
@@ -234,5 +236,49 @@ describe("db.gsi(indexName).queryItems — sort key encodings", () => {
 			} while (cursor !== undefined);
 			expect(seen).toEqual(scanIndexForward ? ["1", "2", "3", "4"] : ["4", "3", "2", "1"]);
 		}
+	});
+
+	it("starts after one entry of a GSI sort key, in each direction", async () => {
+		const gsi = await seeded([
+			{ gsiHK: "h", gsiSK: "a", baseHK: "1" },
+			{ gsiHK: "h", gsiSK: "b", baseHK: "2" },
+			{ gsiHK: "h", gsiSK: "b", baseHK: "3" },
+			{ gsiHK: "h", gsiSK: "b", baseHK: "4" },
+			{ gsiHK: "h", gsiSK: "c", baseHK: "5" },
+			{ gsiHK: "g", baseHK: "6" },
+			{ gsiHK: "g", baseHK: "7" },
+		]);
+		type Query = GsiQueryItemsOptions["queries"][number];
+		const drain = async (query: Query) => {
+			const seen: unknown[] = [];
+			let cursor: string | undefined;
+			do {
+				const page = await gsi.queryItems({ queries: [query], limit: 1, cursor });
+				seen.push(...page.items.map((i) => i.baseHashKey));
+				cursor = page.cursor;
+			} while (cursor !== undefined);
+			return seen;
+		};
+		const after3 = { hashKey: "h", exclusiveStartKey: { sortKey: "b", baseHashKey: "3" } };
+		const eqB = { op: "eq", value: "b" } as const;
+		expect(await drain(after3)).toEqual(["4", "5"]);
+		expect(await drain({ ...after3, scanIndexForward: false })).toEqual(["2", "1"]);
+		expect(await drain({ ...after3, sortKeyCondition: eqB })).toEqual(["4"]);
+		expect(await drain({ ...after3, sortKeyCondition: eqB, scanIndexForward: false })).toEqual(["2"]);
+		// The entries of a GSI with no sort key.
+		expect(await drain({ hashKey: "g", exclusiveStartKey: { baseHashKey: "6" } })).toEqual(["7"]);
+
+		const codeOf = (query: Query) =>
+			gsi.queryItems({ queries: [query] }).then(
+				() => undefined,
+				(e: { code: string }) => e.code,
+			);
+		// The entries of an exclusive bound are outside the condition.
+		expect(await codeOf({ ...after3, sortKeyCondition: { op: "gt", value: "b" } })).toBe("query_start_key_outside_query");
+		// @ts-expect-error a start key of a GSI needs the base hash key
+		expect(await codeOf({ hashKey: "h", exclusiveStartKey: { sortKey: "b" } })).toBe("query_start_key_invalid");
+		// The queries of a FokosDBStd helper are valid for a GSI too.
+		const notB = await gsi.queryItems({ queries: FokosDBStd.notBeginsWith("h", "b") });
+		expect(notB.items.map((i) => i.baseHashKey)).toEqual(["1", "5"]);
 	});
 });

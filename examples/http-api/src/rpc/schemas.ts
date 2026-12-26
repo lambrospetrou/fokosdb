@@ -221,7 +221,12 @@ const PositiveIntSchema = v.pipe(v.number(), v.integer(), v.minValue(1));
 
 export const QueryItemsBodySchema = v.object({
 	queries: v.array(
-		v.object({ hashKey: v.string(), sortKeyCondition: v.optional(SortKeyConditionSchema), scanIndexForward: v.optional(v.boolean()) }),
+		v.object({
+			hashKey: v.string(),
+			sortKeyCondition: v.optional(SortKeyConditionSchema),
+			scanIndexForward: v.optional(v.boolean()),
+			exclusiveStartKey: v.optional(v.object({ sortKey: v.optional(v.string()) })),
+		}),
 	),
 	limit: v.optional(PositiveIntSchema),
 	maxResponseBytes: v.optional(PositiveIntSchema),
