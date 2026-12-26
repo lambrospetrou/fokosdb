@@ -30,7 +30,7 @@ import { describe, expect, it } from "vitest";
 import { FokosError, FokosUnavailableError, UNAVAILABLE_CODES } from "../../src/shared/errors.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../../src/sharding/errors.js";
 import type { PutItemResult, QueryItemsOptions } from "../../src/shared/types.js";
-import { propertyRuns, sleep, untilAvailable } from "./harness.js";
+import { expectEndState, propertyRuns, sleep, untilAvailable } from "./harness.js";
 import {
 	budgetFor,
 	buildSplittingFixture,
@@ -250,6 +250,8 @@ async function assertOnSplittingTrees(
 			fc.asyncProperty(makeArbRequest(tree.fixture, tree.churn.bounds()), (request) => run(tree, request)),
 			{ numRuns: Math.min(RUNS_PER_TREE, numRuns - done) },
 		);
+		// Each split target calculates its item facts again while the churn writes to the tree.
+		await expectEndState(tree.fixture.db);
 	}
 }
 

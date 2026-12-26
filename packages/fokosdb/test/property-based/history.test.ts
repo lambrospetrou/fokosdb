@@ -12,20 +12,23 @@
 // The seed sets the calls and not their timing, so a replay can pass. A failure thus prints the history, and
 // the property does not shrink: a smaller input has a different timing.
 //
+// At the end of each run, each transaction must be complete, and no lock can stay.
+//
 // history-harness.ts holds the calls and the recorder.
 import { env } from "cloudflare:workers";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import { FokosDB } from "../../src/client/db.js";
+import type { FokosDB } from "../../src/client/db.js";
 import { recordedTxCalls } from "../controlled-partition-do.js";
-import { seededDefectTableName, type SeededDefect } from "../seeded-defect-partition-do.js";
-import { testNamespaces } from "../namespaces.js";
 import { testControlledPartitionStub } from "../stub-helpers.js";
 import {
+	expectEndState,
 	keyId,
+	makeDefectDB,
 	makeTestDB,
 	placedPoolKeys,
 	propertyRuns,
+	propertyTimeout,
 	rootPartitionOf,
 	toTransactWriteItem,
 	useShortRecoveryTimes,
@@ -40,7 +43,7 @@ const LOST_CALL_RUNS = 15;
 const CLIENTS = 6;
 const CALLS_PER_CLIENT = 8;
 // A run takes about 0.1 s alone, and 0.3 s when calls are lost. This allows for the load of the full suite.
-const timeoutFor = (defaultRuns: number) => propertyRuns(defaultRuns) * 6_000;
+const timeoutFor = (defaultRuns: number) => propertyTimeout(propertyRuns(defaultRuns), 6_000);
 const WAIT = { timeout: 30_000, interval: 20 };
 
 /**
@@ -66,6 +69,7 @@ async function assertExplained(db: FokosDB, defaultRuns: number, withLostCalls: 
 				outcomes.set(name, (outcomes.get(name) ?? 0) + count);
 			}
 			recorder.expectExplained();
+			await expectEndState(db);
 		}),
 		{ numRuns, endOnFailure: true },
 	);
@@ -241,12 +245,6 @@ describe("the recorder", () => {
 // Each test sends a fixed sequence of calls, so it does not depend on the timing. With the defect, the
 // checker must fail. The same sequence with no defect must pass.
 describe("the seeded defects of the history check", () => {
-	function makeDefectDB(defect: SeededDefect | "none"): FokosDB {
-		return new FokosDB({
-			table: { name: seededDefectTableName(defect), rootTreesN: 3, hashSplitN: 2, coordinatorRootsN: 1 },
-			namespaces: testNamespaces("SEEDED_DEFECT_PARTITION_DO"),
-		});
-	}
 	const partitionOf = (db: FokosDB, key: ItemKey) => env.SEEDED_DEFECT_PARTITION_DO.getByName(rootPartitionOf(db, key));
 	const put = (key: ItemKey, by: string): TxOp => ({ key, operation: "put", data: { by } });
 	/** The names of the searches that found no order. The property fails in the same way. */

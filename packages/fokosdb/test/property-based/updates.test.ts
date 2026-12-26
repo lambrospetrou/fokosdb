@@ -20,6 +20,7 @@ import {
 	keyId,
 	makeTestDB,
 	propertyRuns,
+	propertyTimeout,
 	PutItem,
 	runCommands,
 	TransactGet,
@@ -31,7 +32,7 @@ import {
 
 const PROPERTY_RUNS = propertyRuns(30);
 // 4s roughly per run should be more than enough.
-const PROPERTY_TIMEOUT_MS = PROPERTY_RUNS * 4_000;
+const PROPERTY_TIMEOUT_MS = propertyTimeout(PROPERTY_RUNS, 4_000);
 
 // Two keys hold a document the updates change, one holds text and one an array, so an inapplicable
 // update is as common as an applied one. The last pool key stays absent, which is the pre-image an

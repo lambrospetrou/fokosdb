@@ -13,10 +13,12 @@ import {
 	arbLargeOrSmallData,
 	arbRun,
 	commandArbitraries,
+	expectEndState,
 	expectSeedIntact,
 	HASH_SPLIT_MAX_SIZE_MB,
 	makeTestDB,
 	propertyRuns,
+	propertyTimeout,
 	runCommands,
 	seedSplitTable,
 } from "./harness.js";
@@ -26,7 +28,7 @@ const SEED_TIMEOUT_MS = 600_000;
 const PROPERTY_RUNS = propertyRuns(25);
 // A run takes about 0.2 s alone. This allows for the load of the full suite and for a run that
 // waits for a partition that splits.
-const PROPERTY_TIMEOUT_MS = PROPERTY_RUNS * 5_000;
+const PROPERTY_TIMEOUT_MS = propertyTimeout(PROPERTY_RUNS, 5_000);
 
 describe("FokosDB transactions over splitting partitions — model-based property", () => {
 	const db = makeTestDB({ hashSplitMaxSizeMb: HASH_SPLIT_MAX_SIZE_MB });
@@ -51,6 +53,7 @@ describe("FokosDB transactions over splitting partitions — model-based propert
 			);
 
 			expect(await expectSeedIntact(db)).toBeGreaterThanOrEqual(1);
+			await expectEndState(db);
 		},
 	);
 });

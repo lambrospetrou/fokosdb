@@ -14,8 +14,10 @@ import type { FokosDBRouteContext } from "../src/protocol/fokosdb/policy.js";
  *   both callers that answer. A write that completes between the two calls is missing from the second one.
  * - `dirty-read`: `txReadForTransaction` does not report the lock of a transaction that writes an item, so
  *   `transactGetItems` can return a part of that transaction.
+ * - `lost-cancel`: `txCancel` does its work, and then always answers an error. The locks are gone, but the
+ *   coordinator never gets an answer, so the transaction stays `CANCELLING`.
  */
-export type SeededDefect = "joined-read" | "dirty-read";
+export type SeededDefect = "joined-read" | "dirty-read" | "lost-cancel";
 
 /** The name of a new table, whose partitions have `defect`. With `none`, they have no defect. */
 export function seededDefectTableName(defect: SeededDefect | "none"): string {
@@ -55,5 +57,13 @@ export class SeededDefectPartitionDO extends ControlledPartitionDO {
 		}
 		const items = response.value.items.map((item) => ({ ...item, hasPendingWrite: false }));
 		return { ...response, value: { ...response.value, items } };
+	}
+
+	override async txCancel(ctx: FokosDBRouteContext, req: TxRequest<"txCancel">) {
+		const response = await super.txCancel(ctx, req);
+		if (this.#has("lost-cancel")) {
+			throw new Error("the answer of the cancel is lost");
+		}
+		return response;
 	}
 }

@@ -25,6 +25,7 @@ import {
 	placedCommandArbitraries,
 	placedPoolKeys,
 	propertyRuns,
+	propertyTimeout,
 	runCommands,
 	TRANSACTION_PATHS,
 	type ItemData,
@@ -33,7 +34,7 @@ import {
 
 const PROPERTY_RUNS = propertyRuns(30);
 // 4s roughly per run should be more than enough.
-const PROPERTY_TIMEOUT_MS = PROPERTY_RUNS * 4_000;
+const PROPERTY_TIMEOUT_MS = propertyTimeout(PROPERTY_RUNS, 4_000);
 
 // The start state of the pool in the json-only property: an object for every seeded key.
 const JSON_SEED_DATA: readonly ItemData[] = [{ alpha: 1, beta: "two" }, { gamma: null }, {}];

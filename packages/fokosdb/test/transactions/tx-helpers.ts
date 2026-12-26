@@ -9,7 +9,7 @@ import { FokosDB, type FokosDBRetryOptions } from "../../src/client/db.js";
 import type { FokosDBPartitionDO } from "../../src/server/do-partition.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
 import { coordinatorShardGroup, createTableConfig } from "../../src/shared/partition-context.js";
-import type { FokosDBLimitOverrides, FokosDBPolicy, FokosDBRouteContext } from "../../src/protocol/fokosdb/policy.js";
+import type { FokosDBLimitOverrides, FokosDBPolicy, FokosDBRouteContext, FokosDBTableConfig } from "../../src/protocol/fokosdb/policy.js";
 import { txOrderTimestampNow } from "../../src/shared/transaction-limits.js";
 import { testNamespaces } from "../namespaces.js";
 import type { TransactionItem } from "../../src/protocol/fokosdb/transactions.js";
@@ -269,18 +269,17 @@ export async function txCalls<Op extends TxOp>(db: FokosDB, keys: Key[], op: Op)
 	return (await Promise.all([...partitions.values()].map((p) => recordedTxCalls(p, op)))).flat();
 }
 
-/** The router of the coordinator group of a table, built as FokosDB builds it: `fokos.tc.<tableName>.<fp>`. */
+/** The configuration of the coordinator group of a table, built as FokosDB builds it: `fokos.tc.<tableName>.<fp>`. */
+export function coordinatorTableConfig(db: FokosDB): FokosDBTableConfig {
+	const table = createTableConfig(db.options());
+	const shardGroup = coordinatorShardGroup(table.topology, table.policy.nsFp);
+	return { ...table, topology: { ...table.topology, shardGroup, rootTreesN: db.options().table.coordinatorRootsN } };
+}
+
+/** The router of the coordinator group of a table. */
 export function coordinatorRouter(db: FokosDB): FokosRouter<FokosDBPolicy> {
-	const { coordinatorRootsN } = db.options().table;
-	const { topology, rangeConfig, policy } = createTableConfig(db.options());
-	const shardGroup = coordinatorShardGroup(topology, policy.nsFp);
-	return new FokosRouter(
-		{ ...topology, shardGroup, rootTreesN: coordinatorRootsN },
-		rangeConfig,
-		policy,
-		undefined,
-		testRoutingHashSeedResolver,
-	);
+	const { topology, rangeConfig, policy } = coordinatorTableConfig(db);
+	return new FokosRouter(topology, rangeConfig, policy, undefined, testRoutingHashSeedResolver);
 }
 
 /** The test controls of the one root coordinator of a `controlled` table. */

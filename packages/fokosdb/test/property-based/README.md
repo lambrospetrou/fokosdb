@@ -1,6 +1,6 @@
 # Property-based suites
 
-The suites in this directory use [fast-check](https://fast-check.dev/). Each suite says at its top what it covers. `harness.ts` holds the model, the commands and the shared tables, and `query-harness.ts` holds the model of `queryItems`. `history-checker.ts` checks the record of concurrent operations. It is a pure module, and its tests use no database. `history-harness.ts` makes that record from the calls of concurrent clients.
+The suites in this directory use [fast-check](https://fast-check.dev/). Each suite says at its top what it covers. `harness.ts` holds the model, the commands and the shared tables, and `query-harness.ts` holds the model of `queryItems`. `history-checker.ts` checks the record of concurrent operations. It is a pure module, and its tests use no database. `history-harness.ts` makes that record from the calls of concurrent clients. `end-state.ts` has the rules of the state that a table has after its last transaction.
 
 Run every command on this page from `packages/fokosdb`.
 

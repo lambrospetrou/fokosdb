@@ -16,7 +16,7 @@
 import fc from "fast-check";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { QueryItemsOptions, QueryItemsResult } from "../../src/shared/types.js";
-import { propertyRuns } from "./harness.js";
+import { expectEndState, propertyRuns } from "./harness.js";
 import {
 	budgetFor,
 	buildFixture,
@@ -72,6 +72,7 @@ describe("FokosDB queryItems over a range tree — model-based properties", () =
 		// already covers, and it reports a silent success.
 		expect(new Set(fixture.leaves).size, "the hot key must be spread over several range leaves").toBeGreaterThanOrEqual(4);
 		expect(fixture.boundaries).toHaveLength(new Set(fixture.leaves).size - 1);
+		await expectEndState(fixture.db);
 	}, SEED_TIMEOUT_MS);
 
 	/** Drains one request and checks every page of it against the cursor rule above. */

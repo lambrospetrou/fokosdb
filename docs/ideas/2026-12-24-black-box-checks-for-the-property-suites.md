@@ -3,7 +3,7 @@
 **State:** Under-review
 **Date:** 2026-12-24
 **Author:** Lambros Petrou
-**Status:** M1 to M3 are built. M4 to M6 are not built. A prototype outside the repository gave the measurements of
+**Status:** M1 to M4 are built. M5 and M6 are not built. A prototype outside the repository gave the measurements of
 Appendix A.
 
 ## Table of contents
@@ -85,7 +85,7 @@ Each milestone merges alone.
 | M1 (DONE) | The search of the history checker, as a pure module, with unit tests over written histories. | — |
 | M2 (DONE) | `history.test.ts` with no faults, and the seeded defects `joined-read` and `dirty-read`. | M1 |
 | M3 (DONE) | Faults in `history.test.ts`: lost requests and lost answers. | M2 |
-| M4 | The end-state check in the suites that write transactions, and the seeded defect `lost-cancel`. | — |
+| M4 (DONE) | The end-state check in the suites that write transactions, and the seeded defect `lost-cancel`. | — |
 | M5 | `differential.test.ts`, and the seeded defect `ttl-loss`. | — |
 | M6 | `gsi-convergence.test.ts`, and the seeded defect `gsi-delete-loss`. | — |
 
@@ -205,20 +205,32 @@ tables, so the model suites stay.
 **Algorithm.** `FokosShardingClient.walk()` yields each partition, also in the promoted range trees, and each
 coordinator. The helper `expectEndState(db)` reads each one with `fokosInspect`, and repeats until these rules hold:
 
-1. A partition with the role `owner` has no lock. A router can keep copies until its cleanup, so the rule skips it.
-2. Each transaction is `COMMITTED` or `CANCELLED`.
+1. A partition with the role `owner` has no lock.
+2. Each transaction of a coordinator with the role `owner` is `COMMITTED` or `CANCELLED`.
 3. `selfCheck` has no violation.
+4. No import is in progress. Until the import ends, a lock or a transaction can be only in the source, which is a router.
 
-After 10 s, the helper fails with each broken rule and the name of its Durable Object.
+A router can keep copies of locks and transactions until its cleanup, so rules 1 and 2 skip it. The helper fails after
+40 s, with each broken rule and the name of its Durable Object. Two recovery attempts of one transaction can be 30 s
+apart.
 
-**Cost.** One check of 4 objects needs about 30 ms, and one of 63 objects needs about 0.5 s.
+**Cost.** One check of a table that does not split needs about 25 ms, and one of a split table needs about 0.25 s.
 
 **Suites.** Each suite that writes transactions. A suite with a table that does not split runs the check at the end of
 each run, because a recovery waits for half the age of its transaction. A suite that shares a split table runs it one
 time at the end of each property.
 
+The two suites that split a range tree, `query-items-split.test.ts` and `query-items-active-split.test.ts`, write no
+transactions. They also run the check, because no suite with transactions promotes a key.
+
+After a failure, the wrong state stays in the table, so the later runs on that table do nothing. Thus `fast-check`
+reports the input that failed and not a smaller one. A check at the end of a property has no seed in its report.
+
 **Defects that we miss today.** A transaction that never becomes terminal. A lock on a key that no probe touches. A
 wrong size bucket in a promoted range tree.
+
+**Defects that we still miss.** A split that loses or keeps a lock that it moves. No suite holds a lock on a partition
+while the partition splits.
 
 #### 4.2.4 The end state of the GSIs
 
@@ -257,7 +269,7 @@ Each defect has one test that expects the check to fail. The same test on a tabl
 
 The two history tests send a fixed sequence of calls, so they do not depend on the timing. For `joined-read`, a write
 completes between the start of the first read and the start of the second. For `dirty-read`, the commit call to one
-participant fails until `transactGetItems` answers. The end-state tests use a deadline of 2 s, because each find waits
+participant fails until `transactGetItems` answers. The end-state tests use a deadline of 0.5 s, because each find waits
 for the full deadline.
 
 #### 4.2.6 Seed replay
@@ -277,9 +289,9 @@ timing.
 | --- | --- |
 | History: 30 runs with no faults, 15 runs with faults, 2 seeded defects | 11 s |
 | Differential: 10 runs, 1 seeded defect | 10 s |
-| End state of the protocol, 1 seeded defect | 4 s |
+| End state of the protocol, 1 seeded defect | 10 s |
 | End state of the GSIs: 8 runs, 1 seeded defect | 8 s |
-| **Total** | **33 s** |
+| **Total** | **39 s** |
 
 The total is below 1 minute, also when no two files run at the same time.
 
@@ -316,7 +328,7 @@ committed. Section 4.2.6 of the DST spec permits this.
 value is unique. A read of that value has no explanation, so the check of that key fails.
 
 **Why does the end-state check not replace the lock probe?** The probe shows that a client can write to the key soon
-after the transaction. The end-state check waits up to 10 s.
+after the transaction. The end-state check waits up to 40 s.
 
 ## 7. References
 

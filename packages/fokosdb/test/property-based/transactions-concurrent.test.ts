@@ -30,11 +30,13 @@ import {
 	arbRun,
 	commandArbitraries,
 	describeTransactionStats,
+	expectEndState,
 	expectSeedIntact,
 	HASH_SPLIT_MAX_SIZE_MB,
 	makeTestDB,
 	newTransactionStats,
 	propertyRuns,
+	propertyTimeout,
 	runCommands,
 	seedSplitTable,
 } from "./harness.js";
@@ -45,8 +47,8 @@ const CONCURRENT_RUNS = propertyRuns(15);
 const CONTENDING_RUNS = propertyRuns(10);
 // A run takes about 0.5 s alone. This allows for the load of the full suite and for a batch that
 // waits for a partition that splits or for a lock to clear.
-const CONCURRENT_TIMEOUT_MS = CONCURRENT_RUNS * 10_000;
-const CONTENDING_TIMEOUT_MS = CONTENDING_RUNS * 10_000;
+const CONCURRENT_TIMEOUT_MS = propertyTimeout(CONCURRENT_RUNS, 10_000);
+const CONTENDING_TIMEOUT_MS = propertyTimeout(CONTENDING_RUNS, 10_000);
 // A batch is heavier than a single command, so a run holds fewer of them.
 const MAX_COMMANDS = 12;
 // A contending batch does more per command: it reads the pool back, replays one transaction, and
@@ -99,6 +101,7 @@ describe("FokosDB concurrent transactions over splitting partitions — model-ba
 			expect(stats.committed, `too few transactions committed — ${summary}`).toBeGreaterThanOrEqual(stats.started * MIN_COMMITTED_FRACTION);
 			expect(stats.lockProbes, `no batch probed the locks it released — ${summary}`).toBeGreaterThan(0);
 			expect(await expectSeedIntact(db)).toBeGreaterThanOrEqual(1);
+			await expectEndState(db);
 		},
 	);
 
@@ -129,5 +132,6 @@ describe("FokosDB concurrent transactions over splitting partitions — model-ba
 		);
 		expect(stats.lockProbes, `no batch probed the locks it released — ${summary}`).toBeGreaterThan(0);
 		expect(await expectSeedIntact(db)).toBeGreaterThanOrEqual(1);
+		await expectEndState(db);
 	});
 });
