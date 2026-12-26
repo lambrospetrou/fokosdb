@@ -160,7 +160,7 @@ it can before the graph makes another hop.
 - A query must be complete in its step. The graph returns no cursor.
 - A transient fault of a step must not fail the graph before the retries of the client run out.
 - In milestones 1 and 2, the first failed read must fail the whole graph. The error must name the operation.
-- A read that does not fit in the step answer must be `unprocessed`. It must not be dropped.
+- A read that does not fit in the step answer must have an outcome. It must not be dropped.
 - Milestone 3 must not break the callers of milestones 1 and 2.
 - One step answer must stay under the RPC limit.
 - The graph module must do no I/O.
@@ -194,9 +194,9 @@ it can before the graph makes another hop.
 3. **Failure handling and resume (section 4.2.14).** `onFailure: "collect"`, the outcomes and their propagation,
    `complete` and `failures`, the `retry` graph with literal keys, and `FokosDBStd.graphGetItemsWithRetry`. This
    milestone keeps the results of the branches that did not fail.
-4. **Limits (section 4.2.15).** Uniform limits for all steps, from the accumulated item count and the accumulated
-   size of the graph. Limits on the items that a query scans and on the elements of a `forEach`, with a rule to
-   continue a graph that stopped at a limit.
+4. **Limits (section 4.2.15).** One limit on the items and the bytes that a partition reads in one call. The Worker
+   sends a read again when it did not fit only because of other reads. A read that is too large alone is `rejected`
+   with `response_too_large`, and `retry` never has it.
 
 ## 4. Proposed Solution
 
@@ -604,7 +604,7 @@ its dependents run.
 `limit` counts the items in the result, after the `filter`. This is not the `limit` of `queryItems`, which counts the
 items that the query scans and then gives a cursor. A graph has no cursor, so a `limit` on the scanned items could
 hide matches. With a `filter` that few items match, a query can scan its whole range in one handler call. No other
-request runs on the partition during that call. Milestones 1 to 3 set no limit on the scan (section 4.2.15).
+request runs on the partition during that call. Milestone 4 sets a limit on the scan (section 4.2.15).
 
 - The partition reads a query in the same synchronous handler call as the other reads of the step. Every operation
   of a step is local and synchronous in its partition.
@@ -876,6 +876,8 @@ operation, and each element of a `forEach`, has one outcome:
 | `unprocessed`, with a `code` | It did not run, or a transient error stopped it: a transport error, `partition_migrating`, `read_conflict`, `response_too_large`, `dependency_unprocessed`. | Yes |
 | `rejected`, with a `code`, and an `error_id` except for `dependency_rejected` | The same request fails the same way again: a projection that is not valid, `read_graph_item_not_found`, `read_graph_key_type_invalid`, `dependency_rejected`. | No |
 
+In milestone 4, `response_too_large` moves from `unprocessed` to `rejected` (section 4.2.15).
+
 `classifyBatchFailure` in `shared/batch-failure.ts` gives the outcome of an error, as for a read of `batchGetItems`.
 A `forEach` that ran is `ok`, also when some of its elements failed.
 
@@ -991,15 +993,61 @@ dependents take from it are at most 48 together (`EXPRESSION_LIMITS.projectionEn
 - The caller sends the graph again, or a smaller graph, for the `unprocessed` reads. From milestone 3, `retry` is that
   graph.
 
-Milestones 1 to 3 have no limit on these two numbers:
+This rule has a defect. A read that is too large alone is `unprocessed` each time, so a caller that sends `retry` in a
+loop never ends. Also, no limit applies to the items that a query scans or to the elements that a partition reads in
+one call.
 
-- **The items that a query scans.** A query with a `filter` can scan its whole range in one handler call (section
-  4.2.7). A page of `queryItems` stops at 100,000 scanned items or at 100 MiB of scanned items.
-- **The elements of a `forEach`.** A `batchGetItems` call has at most 1,000 keys.
+**Milestone 4 has one rule: a size limit gives `rejected`, and only a transient fault gives `unprocessed`.** Thus
+`retry` never has an operation that its size stopped.
 
-Milestone 4 adds these two limits, and uniform limits for all steps, from the accumulated item count and the
-accumulated size of the graph. A limit that stops a query or a `forEach` in the middle needs a rule to continue the
-graph from that point. The result types of today cannot express such a stop. TODO: the values, and the rule.
+**The limit of one partition call.** The limit applies to all the reads of one handler call together, with the reads of
+the local continuation. It has no separate number for a `forEach`: each element counts as the read that it makes.
+
+| Number | Value | What counts |
+| --- | --- | --- |
+| Answer bytes | 24 MiB (`MAX_PAYLOAD_BYTES_PER_BATCH`) | The answer, as today. |
+| Scanned items | 100,000 (`MAX_EVALUATED_ITEMS_PER_PAGE`) | One for a `get`. For a query, each item that it scans, also when the `filter` does not match. |
+| Scanned bytes | 100 MiB (`MAX_EVALUATED_BYTES_PER_PAGE`) | The stored bytes of these items. |
+
+- A partition runs its reads in their order, and stops at the first read that goes above the limit. The reads after it
+  do not run. They are `unprocessed` in the step answer.
+- When the read that stops the call is the first read, it had the whole limit, so it is too large alone. It is
+  `rejected`. Otherwise it is `unprocessed` in the step answer.
+- The `merge` of a router uses the same rule for the answer bytes: a read whose own answer is above the limit is
+  `rejected`, and a read that does not fit after the others is `unprocessed`.
+- **The Worker sends each `unprocessed` read of a step answer again,** in the next step to its partition. The caller
+  never sees this outcome. Each step makes progress, because its first read gets a result or is `rejected`. For
+  example, a `forEach` with 50 MiB of items in one partition needs three steps.
+- The limit protects one handler call, so it applies to each range partition of a query. A query that is `rejected` can
+  thus succeed after its range partition splits.
+- The local continuation stops at the limit with no outcome. The Worker sends the reads that are left
+  (section 4.2.12).
+
+**The whole graph has no limit.** The results of a graph are in the memory of the Worker, which has 128 MB for all its
+work. The other work of the Worker uses the same memory, so a limit of the graph cannot prevent an out-of-memory
+error. The caller keeps the graph small with `limit`, `projection`, and `includeInResult: false`. A limit is a
+follow-up (Appendix A.2).
+
+**What the caller gets.** Each case has the code that FokosDB already uses for a read that is too large, and the limit
+that stopped it:
+
+```ts
+{ outcome: "rejected", code: "response_too_large", error_id, limitBytes: 25_165_824 }
+{ outcome: "rejected", code: "response_too_large", error_id, limitItems: 100_000 }
+```
+
+- `GraphRejected` and the entries of `failures` get the optional fields `limitBytes` and `limitItems`. `limitBytes` is
+  the name in the error `transact_response_too_large`. An operation has one of the two fields.
+- The dependents are `rejected` with `dependency_rejected`.
+- With `"throw"`, the graph throws a `FokosValidationError` with this code. Its attributes have the same field, and
+  `graphGet` with the name of the operation. Its message tells the caller to use a smaller key range, a `limit`, a
+  projection, or `queryItems`. With `"throw"`, no result is `unprocessed` after this milestone.
+- A `transactGet` keeps its own limit and its own error, `transact_response_too_large`.
+- `response_too_large` keeps its meaning in `batchGetItems`: there it is `unprocessed`, and the next page has the item.
+  In both methods, `outcome` tells the caller if a new call can succeed.
+
+**`FokosDBStd.graphGetItemsWithRetry`** no longer examines `response_too_large`. It ends when nothing is `unprocessed`
+or when the attempts run out.
 
 #### 4.2.16 Performance
 
@@ -1034,8 +1082,9 @@ examples. TODO: measure both.
 | A step during an import reads only rows that the source holds. | `read_source` runs the step on the source, and the scope is the slice of the partition that imports. |
 | The reads of one level that are ready at the same time make at most one step for each partition. | The Worker groups them with `FokosShardingClient.plan`. |
 | When the reads of each level fit in one answer for each partition, the result is the same with and without the continuation. | One function binds the keys in the partition and in the Worker. The Worker uses a local answer only for a read that it binds itself. A step has the reads of one level. |
-| One step answer stays under the RPC limit. | A read that does not fit is `unprocessed` (section 4.2.15). |
-| A query in a result is complete. | A query that does not fit is `unprocessed` as a whole (section 4.2.7). |
+| One step answer stays under the RPC limit. | A read that does not fit is not in the answer (section 4.2.15). |
+| From milestone 4, a retry cannot fail only because of a size. | A size limit gives `rejected`, and `retry` has only `unprocessed` operations (section 4.2.15). |
+| A query in a result is complete. | A query that does not fit gives no items (section 4.2.7). |
 | The graph is read-only. | `apiGraphGetStep` is `readOnly: true` with the `read` admission tag. |
 
 #### 4.2.18 Testing
@@ -1049,6 +1098,10 @@ examples. TODO: measure both.
 - The tests of milestone 2 have a query of a promoted hash key whose interval crosses a range boundary. The results
   must hold the items of both range partitions.
 - A test makes a step fail one time with a transient fault. The graph must succeed.
+- The tests of milestone 4 have, for each number of the call limit, a read that is too large alone and reads that are
+  too large only together. The first one is `rejected`. The other ones give the results of a graph with no limit.
+- A property test with small limits compares the results with the results of a graph with no limit, with and without
+  the continuation. No result is `unprocessed` when no call fails.
 
 #### 4.2.19 The wire format
 
@@ -1061,7 +1114,8 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
 - **After the first stable release,** each milestone that changes the step raises the level, and the reader comes
   first. For milestone 1, a release adds `apiGraphGetStep` to the partition, and the next release adds
   `graphGetItems` to the client. Milestone 2 adds the downstream graph to the request. Milestone 3 adds the
-  field `collect` to the request, and the errors of the reads to the answer. Each needs the same two releases.
+  field `collect` to the request, and the errors of the reads to the answer. Milestone 4 adds `limitBytes` and
+  `limitItems` to these errors. Each needs the same two releases.
 
 ## 5. Alternative Options
 
@@ -1083,6 +1137,9 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
   values that a dependent needs. A projection can omit them, and `includeInResult: false` returns only a count. The
   Worker cannot compute them, because it evaluates no expression. A retry that also carries the internal state of the
   graph solves this, but it is large and opaque. The literal keys of section 4.2.14 are small and visible.
+
+- **A rule to continue a query or a `forEach` that stopped at a limit.** It needs a cursor for each query, and a rule
+  for the dependents of a part of a list. `queryItems` already gives pages. Section 4.2.15 rejects the operation.
 
 - **A callback API with automatic batching** (`db.readFlow(async (r) => { ... })`, a DataLoader). The executor groups
   the reads that the callback starts in one microtask. A closure cannot travel over RPC. Thus each level costs one
@@ -1171,6 +1228,7 @@ The limits:
   of keys.
 - **Batching in the Worker.** The Worker can hold a ready read for partition A when an answer from partition B can
   give more reads for A. Then A gets one step, not two.
+- **A limit on the items and the bytes of a whole graph** (section 4.2.15). TODO: a follow-up.
 - **Dedup of keys inside a step.** TODO: a follow-up.
 - **Topology in the partition.** A partition can get the topology from the topology cache, as the Worker does, and
   route a frontier read deeper. It is an optimization: the forwarding of today is already correct.
