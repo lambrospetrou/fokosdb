@@ -38,7 +38,8 @@ async function step(partition: TestPartition, ops: GraphStepOp[], reads: Read[])
 		const base = { readIndex, op: read.op, hashKey: kb(read.hashKey) };
 		return "sortKey" in read ? { ...base, sortKey: kb(read.sortKey) } : { ...base, interval: intervalOf(read.where) };
 	});
-	return (await partition.stub.apiGraphGetStep(partition.ctx, { ops, reads: wire })) as unknown as FokosEnvelope<GraphStepResponse>;
+	const named = ops.map((op, i) => ({ ...op, name: `op${i}` }));
+	return (await partition.stub.apiGraphGetStep(partition.ctx, { ops: named, reads: wire })) as unknown as FokosEnvelope<GraphStepResponse>;
 }
 
 const intervalOf = (where?: SortKeyCondition): SkInterval => normalizeSkInterval(where, (k) => KeyCodec.encode(k) as KeyBytes)!;

@@ -1,6 +1,6 @@
 /**
  * `graphGetItems` through the client: the values that one operation takes from another, the skip rules, the
- * waves, the errors, and the retries.
+ * errors, and the retries.
  */
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { FokosDB } from "../src/client/db.js";
@@ -530,7 +530,7 @@ describe.concurrent("graphGetItems", () => {
 	it("returns an empty result for a graph with no operation", async () => {
 		await expect(makeDB().graphGetItems({ ops: {} })).resolves.toEqual({
 			results: {},
-			stats: { waves: 0, stepRpcs: 0, itemsRead: 0, bytesRead: 0 },
+			stats: { waves: 0, stepRpcs: 0, itemsRead: 0, localReads: 0, bytesRead: 0 },
 			meta: { forwardCount: 0, partitions: [] },
 		});
 	});

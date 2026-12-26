@@ -4,7 +4,7 @@
  * another operation takes from its item. This module does no I/O.
  */
 import type { ConditionExpression, ProjectionExpression, StepArray, StepColumn } from "../../protocol/fokosdb/expressions.js";
-import type { GraphStepOp } from "../../protocol/fokosdb/graph.js";
+import type { GraphSortKeyCondition, GraphStepNode, GraphStepReadPlan, GraphValue } from "../../protocol/fokosdb/graph.js";
 import type { HashKey, SortKey } from "../../protocol/fokosdb/items.js";
 import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import type { FokosDBLimits } from "../../protocol/fokosdb/policy.js";
@@ -14,7 +14,7 @@ import { validateConditionExpression, validateProjectionExpression, validateStep
 import { validateQueryLimit } from "../item-api.js";
 import { validateGsiIndexName } from "../partition-context.js";
 import { encodeHashKey, encodeSortBound, encodeSortKey, validateItemKeys, validateTransactGetItemCount } from "../transaction-limits.js";
-import type { GraphOp, GraphSortKeyCondition, GraphTransactGetOp } from "./types.js";
+import type { GraphOp, GraphTransactGetOp } from "./types.js";
 
 /** The checks and the encoding of a key or of a sort-key operand. */
 export const GRAPH_KEY_ENCODERS = {
@@ -30,42 +30,32 @@ export const GRAPH_KEY_ENCODERS = {
 	bound: encodeSortBound,
 };
 
-/**
- * A value of an operation: a literal, or the cell `column` of a row. The row is the item of `from`, or
- * the current element when `from` is absent. `absent` is the skip reason of an absent cell.
- */
-export type GraphValue = { literal: HashKey } | GraphCell;
-export type GraphCell = { from?: string; column: number; absent: "missing_path" | "null_key" };
-
 /** The columns of the items in the result. Undefined when the result has no items. */
 export type GraphOutput =
 	| { kind: "projected"; names: readonly string[]; columns: number[] }
 	| { kind: "complete"; data: number; version: number; ttlAt: number }
 	| undefined;
 
-/** One kind of read: a `get`, a `query`, or the `do` of a `forEach`. `step` is what each partition gets for it. */
-export type GraphReadPlan = {
-	step: GraphStepOp;
+/** One kind of read: a `get`, a `query`, or the `do` of a `forEach`. */
+export type GraphReadPlan = GraphStepReadPlan & {
 	output: GraphOutput;
-	hashKey: GraphValue;
-} & (
-	| { op: "get"; sortKey?: GraphValue; mustExist: boolean }
-	| { op: "query"; sortKeyCondition?: GraphSortKeyCondition<GraphValue>; index?: string }
-);
+	/** Of a get: the graph fails when the item does not exist. */
+	mustExist?: boolean;
+};
 
-export type GraphNode = {
-	name: string;
-	/** The names of the operations that it takes a value or its elements from, with no name twice. */
-	deps: string[];
-	/** The column of the item of `from` that holds the result of the `skipIf` condition. */
-	skipIf?: { from: string; column: number };
+type GraphNodeFields = {
 	included: boolean;
 	failOnMissing: boolean;
-} & (
-	| { kind: "read"; read: GraphReadPlan }
-	| { kind: "forEach"; read: GraphReadPlan; from: string; array?: { index: number; typeColumn: number }; skipElement?: number }
-	| { kind: "transactGet"; items: { hashKey: GraphValue; sortKey?: GraphValue; projection?: readonly ProjectionExpression[] }[] }
-);
+	/** The length of the longest chain of its dependencies. */
+	level: number;
+};
+export type GraphReadNode = GraphStepNode & GraphNodeFields & { read: GraphReadPlan };
+export type GraphTransactGetNode = Pick<GraphStepNode, "name" | "deps" | "skipIf"> &
+	GraphNodeFields & {
+		kind: "transactGet";
+		items: { hashKey: GraphValue; sortKey?: GraphValue; projection?: readonly ProjectionExpression[] }[];
+	};
+export type GraphNode = GraphReadNode | GraphTransactGetNode;
 
 /** Gives `e` the name of the operation, and the position of the element in a `forEach`. An error that has a name keeps it. */
 export function nameGraphOp(e: unknown, op: string, index?: number): FokosError {
@@ -106,8 +96,10 @@ export function planGraph(ops: Readonly<Record<string, GraphOp>>, limits: FokosD
 			throw nameGraphOp(invalid("the operations of a graph must not depend on each other in a cycle"), node.name);
 		}
 		visiting.add(node.name);
-		for (const dep of node.deps) {
-			visit(nodes.get(dep)!);
+		for (const name of node.deps) {
+			const dep = nodes.get(name)!;
+			visit(dep);
+			node.level = Math.max(node.level, dep.level + 1);
 		}
 		ordered.add(node);
 	};
@@ -209,6 +201,7 @@ class GraphPlanner {
 			name,
 			included: op.includeInResult !== false,
 			failOnMissing: op.onMissing === "fail",
+			level: 0,
 			...(skipIf === undefined
 				? {}
 				: { skipIf: { from: skipIf.from, column: this.#itemOf(skipIf.from, deps).item.add({ when: skipIf.condition }) } }),

@@ -4,6 +4,7 @@
  * describes the wire: `protocol/fokosdb/graph.ts` has the step of a partition.
  */
 import type { ConditionExpression, ExpressionValue, ProjectionExpression } from "../../protocol/fokosdb/expressions.js";
+import type { GraphSortKeyCondition } from "../../protocol/fokosdb/graph.js";
 import type { HashKey, SortKey } from "../../protocol/fokosdb/items.js";
 import type { FokosMeta } from "../../protocol/fokosdb/meta.js";
 import type { TransactGetItemResult } from "../transaction-api-types.js";
@@ -22,13 +23,6 @@ export type FromValue =
  * the item of `forEach.from` (`data`, `hashKey`, `sortKey`, `version`, `ttlAt`).
  */
 export type ElementValue = { expr: ExpressionValue };
-
-/** `SortKeyCondition`, with each sort-key operand also as a value of kind `V`. */
-export type GraphSortKeyCondition<V> =
-	| { op: "eq" | "lt" | "lte" | "gt" | "gte"; value: SortKey | V }
-	| { op: "between"; lower: SortKey | V; upper: SortKey | V }
-	| { op: "begins_with"; prefix: SortKey | V }
-	| { op: "range"; lower?: { value: SortKey | V; inclusive: boolean }; upper?: { value: SortKey | V; inclusive: boolean } };
 
 export type GraphGetOp<V> = {
 	op: "get";
@@ -164,12 +158,14 @@ export type GraphResultOf<Op> =
 export type GraphGetItemsResult<Ops extends Record<string, GraphOp> = Record<string, GraphOp>> = {
 	results: { [K in keyof Ops]: GraphResultOf<Ops[K]> };
 	stats: {
-		/** The rounds of reads. The reads of one round run in parallel, and each round waits for the round before it. */
+		/** The longest chain of partition calls that waited for each other. A `transactGet` is one call of a chain. */
 		waves: number;
 		/** The partition calls that the client sent for `get`, `query`, and `forEach`. A retry is one more call. */
 		stepRpcs: number;
 		/** The items that all the operations found. */
 		itemsRead: number;
+		/** The reads that a partition ran in the call of a read that they depend on, with no call of their own. */
+		localReads: number;
 		/** The estimated bytes that the partitions returned for `get`, `query`, and `forEach`. */
 		bytesRead: number;
 	};
