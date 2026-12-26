@@ -659,6 +659,8 @@ const sqlMigrations: SQLSchemaMigration[] = [
 		// - `idx_items_item_id` makes the ids unique. Migration copies `item_id` without change, and a
 		//   copied item whose id another item holds fails the insert. A child partition receives items
 		//   only from its parent, where the ids are unique, and it raises its mark above each copied id.
+		// - Keep this index, although no statement reads through it. A table that links to an item by
+		//   `item_id` needs it to find the item, and the creation of an index on a large partition can fail.
 		// - Do NOT send `item_id` through the API, in cursors, or in transaction rows.
 		//
 		// Column `item_bytes`:
