@@ -225,7 +225,7 @@ export const QueryItemsBodySchema = v.object({
 			hashKey: v.string(),
 			sortKeyCondition: v.optional(SortKeyConditionSchema),
 			scanIndexForward: v.optional(v.boolean()),
-			exclusiveStartKey: v.optional(v.object({ sortKey: v.optional(v.string()) })),
+			exclusiveStartKey: v.optional(v.strictObject({ sortKey: v.optional(v.string()) })),
 		}),
 	),
 	limit: v.optional(PositiveIntSchema),

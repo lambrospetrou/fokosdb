@@ -138,8 +138,8 @@ function isAfterStartKey(sortKey: Uint8Array, query: Query): boolean {
 }
 
 /**
- * Adds a start key to about half the queries of `arbQuery`. A query refuses a start key outside its
- * sort-key condition, so a key that does not match the condition is not added.
+ * Adds a start key to some queries of `arbQuery`. A query refuses a start key outside its sort-key
+ * condition, so a key that does not match the condition is not added.
  */
 export const arbWithStartKey = (arbQuery: fc.Arbitrary<Query>, arbStartKey: fc.Arbitrary<OptionalQueryKey>): fc.Arbitrary<Query> =>
 	fc

@@ -85,15 +85,7 @@ import {
 	wireBytes,
 } from "./transaction-limits.js";
 import type { FokosDBLimits } from "../protocol/fokosdb/policy.js";
-import {
-	CORE_INTERNAL_CODES,
-	FokosError,
-	FokosInternalError,
-	FokosValidationError,
-	INTERNAL_CODES,
-	VALIDATION_CODES,
-	type FokosCodeDef,
-} from "./errors.js";
+import { CORE_INTERNAL_CODES, FokosError, FokosInternalError, FokosValidationError, INTERNAL_CODES, VALIDATION_CODES } from "./errors.js";
 import { CONDITION_CHECK_CODES, FokosConditionCheckError, withExpressionErrors } from "./errors-operations.js";
 import invariant from "./invariant.js";
 import { SHARDING_UNAVAILABLE_CODES } from "../sharding/errors.js";
@@ -362,33 +354,28 @@ function gsiKeys(physicalSk: KeyBytes): { sortKey?: SortKey; baseHashKey: HashKe
 type StartKey = NonNullable<GsiScanItemsOptions["exclusiveStartKey"]>;
 
 /**
- * The encoded key of an `exclusiveStartKey` of a query or a scan. A GSI start key names its position in
- * the GSI: the stored GSI sort key. `invalidCode` is the code of a key with fields that are not valid
- * together.
+ * The encoded key of an `exclusiveStartKey`. A GSI start key names its position in the GSI: the stored
+ * GSI sort key. Without its base keys, that position is before all the entries with its GSI keys. A
+ * descending query would then skip all of them, so a query needs the base keys. A scan is ascending only.
  */
-export function encodeStartKey(
-	key: StartKey,
-	limits: FokosDBLimits,
-	gsi: boolean,
-	invalidCode: FokosCodeDef<"FokosValidationError">,
-): { hk: KeyBytes; sk: KeyBytes } {
-	validateItemKeys(key.hashKey, key.sortKey);
-	const hk = encodeHashKey(key.hashKey, limits);
-	const sk = encodeSortKey(key.sortKey, limits);
+export function encodeStartKey(key: StartKey, limits: FokosDBLimits, gsi: boolean, op: "query" | "scan"): { hk: KeyBytes; sk: KeyBytes } {
+	const { hashKey, sortKey, baseHashKey, baseSortKey } = key;
+	if (gsi ? baseHashKey === undefined && (op === "query" || baseSortKey !== undefined) : (baseHashKey ?? baseSortKey) !== undefined) {
+		throw new FokosValidationError(VALIDATION_CODES[`${op}_start_key_invalid`], {
+			message: gsi ? "exclusiveStartKey needs baseHashKey" : "exclusiveStartKey of a table has no baseHashKey or baseSortKey",
+		});
+	}
+	validateItemKeys(hashKey, sortKey);
+	const hk = encodeHashKey(hashKey, limits);
+	const sk = encodeSortKey(sortKey, limits);
 	if (!gsi) {
-		if (key.baseHashKey !== undefined || key.baseSortKey !== undefined) {
-			throw new FokosValidationError(invalidCode, { message: "exclusiveStartKey of a table has no baseHashKey or baseSortKey" });
-		}
 		return { hk, sk };
 	}
-	if (key.baseSortKey !== undefined && key.baseHashKey === undefined) {
-		throw new FokosValidationError(invalidCode, { message: "baseSortKey of exclusiveStartKey needs baseHashKey" });
+	if (baseHashKey !== undefined) {
+		validateItemKeys(baseHashKey, baseSortKey);
 	}
-	if (key.baseHashKey !== undefined) {
-		validateItemKeys(key.baseHashKey, key.baseSortKey);
-	}
-	const baseHk = key.baseHashKey === undefined ? KeyCodec.encodeOptional(undefined) : encodeHashKey(key.baseHashKey, limits);
-	return { hk, sk: gsiItemSortKey(sk, baseHk, encodeSortKey(key.baseSortKey, limits)) };
+	const baseHk = baseHashKey === undefined ? KeyCodec.encodeOptional(undefined) : encodeHashKey(baseHashKey, limits);
+	return { hk, sk: gsiItemSortKey(sk, baseHk, encodeSortKey(baseSortKey, limits)) };
 }
 
 /**
@@ -796,21 +783,22 @@ export function* queryItemsSteps(
 		validateItemKeys(q.hashKey);
 		const hashKey = encodeHashKey(q.hashKey, limits);
 		let interval = (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits));
-		if (q.exclusiveStartKey !== undefined) {
-			const startKey: StartKey = { ...q.exclusiveStartKey, hashKey: q.hashKey };
-			// Without its base keys, a start key is before all the entries with its GSI keys. A descending
-			// query would then skip all of them, and an ascending query would return all of them.
-			if (gsi && startKey.baseHashKey === undefined) {
+		const startKey: Partial<StartKey> | undefined = q.exclusiveStartKey;
+		if (startKey !== undefined) {
+			// A caller can give a returned item as the start key, so the key can have a hash key too. A spread
+			// of a value that is not an object gives no key fields, which is a valid start key.
+			const valid = typeof startKey === "object" && startKey !== null;
+			const start = valid && encodeStartKey({ hashKey: q.hashKey, ...startKey }, limits, gsi, "query");
+			if (!start || KeyCodec.compare(start.hk, hashKey) !== 0) {
 				throw new FokosValidationError(VALIDATION_CODES.query_start_key_invalid, {
-					message: "exclusiveStartKey of a GSI query needs baseHashKey",
+					message: "exclusiveStartKey must be a key with the hashKey of its query",
 				});
 			}
-			const { sk } = encodeStartKey(startKey, limits, gsi, VALIDATION_CODES.query_start_key_invalid);
 			// The start key narrows the interval, and it is not the cursor of the partition call: the cursor
 			// replaces a bound of the interval, and the start keys of later queries must stay in each page.
-			interval = interval && skIntervalAfter(interval, sk, direction);
+			interval = skIntervalAfter(interval, start.sk, direction);
 		}
-		return { hashKey, interval: interval && isEmptySkInterval(interval) ? null : interval, direction };
+		return { hashKey, interval: isEmptySkInterval(interval) ? null : interval, direction };
 	});
 	const fingerprint = computeCursorFingerprint(normalizedQueries);
 

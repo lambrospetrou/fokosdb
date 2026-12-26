@@ -20,8 +20,8 @@ function withSuffix(key: KeyBytes, last: number): KeyBytes {
 const start = (key: KeyBytes) => withSuffix(key, 0x00);
 const end = (key: KeyBytes) => withSuffix(key, 0x01);
 
-/** The physical interval of a GSI query, or null when no key matches. `encode` validates and encodes each bound. */
-export function gsiSkInterval(sort: SortKeyCondition | undefined, encode: (k: string | Uint8Array) => KeyBytes): SkInterval | null {
+/** The physical interval of a GSI query, which can be empty. `encode` validates and encodes each bound. */
+export function gsiSkInterval(sort: SortKeyCondition | undefined, encode: (k: string | Uint8Array) => KeyBytes): SkInterval {
 	if (sort === undefined) {
 		return { lower: { value: KeyCodec.encodeOptional(undefined), inclusive: true } };
 	}
@@ -38,14 +38,11 @@ export function gsiSkInterval(sort: SortKeyCondition | undefined, encode: (k: st
 			return { upper: { value: end(encode(sort.value)), inclusive: false } };
 		case "lt":
 			return { upper: { value: start(encode(sort.value)), inclusive: false } };
-		case "between": {
-			const lo = encode(sort.lower);
-			const hi = encode(sort.upper);
-			if (KeyCodec.compare(lo, hi) > 0) {
-				return null;
-			}
-			return { lower: { value: start(lo), inclusive: true }, upper: { value: end(hi), inclusive: false } };
-		}
+		case "between":
+			return {
+				lower: { value: start(encode(sort.lower)), inclusive: true },
+				upper: { value: end(encode(sort.upper)), inclusive: false },
+			};
 		case "begins_with": {
 			const prefix = sort.prefix;
 			if ((typeof prefix === "string" && prefix.length === 0) || (prefix instanceof Uint8Array && prefix.byteLength === 0)) {
@@ -61,12 +58,6 @@ export function gsiSkInterval(sort: SortKeyCondition | undefined, encode: (k: st
 		case "range": {
 			const lo = sort.lower && encode(sort.lower.value);
 			const hi = sort.upper && encode(sort.upper.value);
-			if (lo && hi) {
-				const cmp = KeyCodec.compare(lo, hi);
-				if (cmp > 0 || (cmp === 0 && (!sort.lower!.inclusive || !sort.upper!.inclusive))) {
-					return null;
-				}
-			}
 			return {
 				...(lo ? { lower: { value: sort.lower!.inclusive ? start(lo) : end(lo), inclusive: true } } : {}),
 				...(hi ? { upper: { value: sort.upper!.inclusive ? end(hi) : start(hi), inclusive: false } } : {}),

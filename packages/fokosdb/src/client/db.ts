@@ -1396,7 +1396,7 @@ export class FokosDB<Ops extends FokosCustomOperationSpec = Record<never, never>
 		if (opts.cursor !== undefined) {
 			resume = decodeScanCursor(opts.cursor, fingerprint, bounds);
 		} else if (opts.exclusiveStartKey !== undefined) {
-			const key = encodeStartKey(opts.exclusiveStartKey, this.#limits, gsi !== undefined, VALIDATION_CODES.scan_start_key_invalid);
+			const key = encodeStartKey(opts.exclusiveStartKey, this.#limits, gsi !== undefined, "scan");
 			const routingHash = partitions.routingHashOf(key.hk);
 			if (!inSegment(routingHash, bounds)) {
 				throw new FokosValidationError(VALIDATION_CODES.scan_start_key_outside_segment, {

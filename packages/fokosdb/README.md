@@ -537,8 +537,9 @@ query of a GSI can miss a recent write.
    });
    ```
 
-4. Write to the table, and query each GSI with `db.gsi(targetId).queryItems`. It takes the same
-   options as `db.queryItems`, and the key conditions apply to the GSI keys:
+4. Write to the table, and query each GSI with `db.gsi(targetId).queryItems`. It takes the
+   options of `db.queryItems`, and the key conditions apply to the GSI keys. An `exclusiveStartKey` also needs the
+   `baseHashKey` of the entry, and its `baseSortKey` when it has one:
 
    ```ts
    await db.putItem({

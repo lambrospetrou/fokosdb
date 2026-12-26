@@ -102,7 +102,8 @@ exclusiveStartKey?: { sortKey?: SortKey };
 exclusiveStartKey?: { sortKey?: SortKey; baseHashKey: HashKey; baseSortKey?: SortKey };
 ```
 
-- The hash key of the start key is the `hashKey` of the query.
+- The hash key of the start key is the `hashKey` of the query. A returned item is a valid start key, so the start key can
+  also hold this hash key. The client refuses another hash key.
 - The key can name an item that does not exist.
 - An absent `sortKey` is the key of the item with no sort key. That item sorts before every other item of its hash key.
 - An absent `baseSortKey` is the key of a base item with no sort key. The client cannot find out that a caller forgot it.
@@ -127,15 +128,17 @@ the same fingerprint as before, which holds R2.
 interval in the SQL of the leaf. Also, a start key of a later query must apply on the page that reaches that query.
 
 **Empty intervals.** A start key at the far bound leaves no key. The page skips a query with an empty interval and calls
-no partition for it. `isEmptySkInterval` compares the two bounds in half-open form, so it also finds an interval such as
-`(0x01, 0x01 0x00)`, whose two bounds are different and which holds no key. A partition fails with `invariant_failed` for
-such an interval. Before this change, a `range` condition with these bounds had this failure.
+no partition for it. `isEmptySkInterval` is the only check for this, for a condition and for a start key. It compares the
+two bounds in half-open form, so it also finds an interval such as `(0x01, 0x01 0x00)`, whose two bounds are different and
+which holds no key. A partition fails with `invariant_failed` for such an interval. Before this change, a `range`
+condition with these bounds had this failure. Its fingerprint changes, which is the one exception to R2.
 
 #### 4.2.3 Validation
 
 | Case | Code |
 | --- | --- |
 | A key part breaks a rule of an item key | the code of the item key, for example `sort_key_empty` |
+| The start key is not an object, or its `hashKey` is not the `hashKey` of the query | `query_start_key_invalid` |
 | A GSI start key has no `baseHashKey` | `query_start_key_invalid` |
 | A table start key has `baseHashKey` or `baseSortKey` | `query_start_key_invalid` |
 | The start key is outside the `sortKeyCondition` | `query_start_key_outside_query` |
@@ -143,7 +146,7 @@ such an interval. Before this change, a `range` condition with these bounds had 
 - A start key that is equal to a bound is accepted, also when the bound is exclusive.
 - On a GSI, a bound is before or after all the entries with its sort key. So with `gt: "t2"`, a start key at an entry of
   `t2` is outside the condition.
-- When the condition itself matches no key, the query is empty. The client then does not compare the start key with it.
+- When no key can match the condition, for example `between` with `lower` above `upper`, each start key is outside.
 
 **`baseHashKey` is mandatory on a GSI query.** Without it, the position is before all the entries with the GSI keys. An
 ascending query then returns all of them, and a descending query skips all of them. A `sortKeyCondition` already gives
