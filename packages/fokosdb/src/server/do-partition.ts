@@ -920,7 +920,7 @@ export class FokosDBPartitionDO extends DurableObject implements PartitionRpc {
 				local: (req) => this.batchGetLocal(req),
 			},
 			// A get is an item span, and a query is the interval of its sort keys. An owner gets all its reads
-			// in one sub-request. The first read that fails stops the step.
+			// in one sub-request. The first read that fails stops the step, except with `collect`.
 			apiGraphGetStep: {
 				footprint: (req) => graphStepSpans(req, (hashKey) => this.fokos.routingHashForKey(hashKey)),
 				execution: { kind: "fan_out", failurePolicy: "fail_fast", split: splitGraphStep, merge: mergeGraphStep },

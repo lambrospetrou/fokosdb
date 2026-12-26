@@ -68,6 +68,8 @@ export type GraphStepRequest = {
 	/** The operations of `reads`. `graph` refers to an operation by its `name`. */
 	ops: ReadonlyArray<GraphStepOp & { name: string }>;
 	reads: readonly GraphStepRead[];
+	/** True: a read that fails gives a `failed` answer, and the other reads run. Else the first failure fails the step. */
+	collect?: boolean;
 	/**
 	 * The operations that a partition can continue with after its reads, all of its own shard group. Each one
 	 * comes after its dependencies, and each dependency is in `ops` or in this list.
@@ -94,7 +96,7 @@ export type GraphReadData = { bytes: number } & (
 	/** The pieces are disjoint and in the order of the query. */
 	| { kind: "query"; pieces: GraphQueryPiece[] }
 	/** `start` is present for a query: the lower bound of one of its parts. It gives the place of the answer in the query. */
-	| { kind: "unprocessed"; code: string; start?: KeyBytes }
+	| { kind: "failed"; outcome: "unprocessed" | "rejected"; code: string; error_id?: string; start?: KeyBytes }
 );
 
 export type GraphReadAnswer = { readIndex: number } & GraphReadData;

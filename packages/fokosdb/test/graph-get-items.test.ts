@@ -530,6 +530,8 @@ describe.concurrent("graphGetItems", () => {
 	it("returns an empty result for a graph with no operation", async () => {
 		await expect(makeDB().graphGetItems({ ops: {} })).resolves.toEqual({
 			results: {},
+			complete: true,
+			failures: [],
 			stats: { waves: 0, stepRpcs: 0, itemsRead: 0, localReads: 0, bytesRead: 0 },
 			meta: { forwardCount: 0, partitions: [] },
 		});
@@ -727,6 +729,7 @@ describe("graphGetItems — steps", () => {
 		const error = await errorOf(db.graphGetItems({ ops: { a: { op: "get", ...key } } }));
 		expect(error).toEqual(fokosErrorWith("foreign_error" as never, { graphGet: { op: "a" } }));
 		expect(error).not.toHaveProperty("clientRpcs");
+		expect(error.attributes).not.toHaveProperty("clientRpcs");
 	});
 });
 

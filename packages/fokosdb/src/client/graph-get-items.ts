@@ -8,7 +8,14 @@ import type { GraphReadData, GraphStepNode, GraphStepRead, GraphStepRequest, Gra
 import type { FokosMeta } from "../protocol/fokosdb/meta.js";
 import type { FokosDBLimits, FokosDBPolicy } from "../protocol/fokosdb/policy.js";
 import type { PartitionOps } from "../server/do-partition.js";
-import type { FokosCallResult, FokosRetryPolicy, FokosShardingClient } from "../sharding/client.js";
+import {
+	dropCallCost,
+	type FokosCallCost,
+	type FokosCallResult,
+	type FokosRetryPolicy,
+	type FokosShardingClient,
+} from "../sharding/client.js";
+import { classifyBatchFailure } from "../shared/batch-failure.js";
 import { FokosError } from "../shared/errors.js";
 import {
 	bindGraphNode,
@@ -24,7 +31,8 @@ import {
 	type GraphReadState,
 } from "../shared/graph/bind.js";
 import { nameGraphOp, planGraph, type GraphNode, type GraphReadNode, type GraphTransactGetNode } from "../shared/graph/plan.js";
-import type { GraphGetItemsOptions, GraphGetItemsResult } from "../shared/graph/types.js";
+import { graphFailures, retryGraphOf } from "../shared/graph/retry.js";
+import type { GraphGetItemsOptions, GraphGetItemsResult, GraphNotRun } from "../shared/graph/types.js";
 import invariant from "../shared/invariant.js";
 import { answerMeta, PartitionMetaJoin } from "../shared/partition-meta.js";
 import type { TransactGetItemKey, TransactGetItemsResult } from "../shared/transaction-api-types.js";
@@ -60,11 +68,13 @@ type AnsweredRead = { answer: GraphReadData; indexes: readonly number[]; continu
 type ContinuedReads = Map<string, AnsweredRead[]>;
 
 export async function executeGraph(opts: GraphGetItemsOptions, deps: GraphExecutorDeps): Promise<GraphGetItemsResult> {
-	return await new GraphRun(planGraph(opts.ops, deps.limits), deps).run();
+	return await new GraphRun(opts, deps).run();
 }
 
 class GraphRun {
+	readonly #opts: GraphGetItemsOptions;
 	readonly #deps: GraphExecutorDeps;
+	readonly #collect: boolean;
 	/** Each node comes after its dependencies. */
 	readonly #nodes: readonly GraphNode[];
 	/** The nodes that wait for a dependency, in the same order. */
@@ -82,13 +92,15 @@ class GraphRun {
 	#bytesRead = 0;
 	#calls = 0;
 	#scheduled = false;
-	/** True after the first failure. It ends the graph: no new call starts, and no step retries. */
+	/** True after an error that ends the graph: no new call starts, and no step retries. */
 	#failed = false;
 
-	constructor(nodes: readonly GraphNode[], deps: GraphExecutorDeps) {
-		this.#nodes = nodes;
-		this.#waiting = nodes;
+	constructor(opts: GraphGetItemsOptions, deps: GraphExecutorDeps) {
+		this.#opts = opts;
 		this.#deps = deps;
+		this.#collect = opts.onFailure === "collect";
+		this.#nodes = planGraph(opts.ops, deps.limits);
+		this.#waiting = this.#nodes;
 	}
 
 	async run(): Promise<GraphGetItemsResult> {
@@ -99,8 +111,13 @@ class GraphRun {
 			itemsRead += "reads" in state ? countOf(state.reads) : 0;
 		}
 		const results = Object.fromEntries(this.#nodes.map((node) => [node.name, graphResultOf(node, this.#states.get(node.name)!)]));
+		const failures = graphFailures(this.#nodes, this.#states);
+		const retry = retryGraphOf(this.#opts, this.#nodes, this.#states, failures);
 		return {
 			results: results as GraphGetItemsResult["results"],
+			complete: failures.length === 0,
+			failures,
+			...(retry === undefined ? {} : { retry }),
 			stats: {
 				waves: Math.max(0, ...this.#depths.values()),
 				stepRpcs: this.#stepRpcs,
@@ -123,7 +140,7 @@ class GraphRun {
 				return true;
 			}
 			const depth = Math.max(0, ...node.deps.map((dep) => this.#depths.get(dep)!));
-			const binding = this.#withMeta(() => bindGraphNode(node, this.#states, this.#deps.limits));
+			const binding = bindGraphNode(node, this.#states, this.#deps.limits, (e, index) => this.#fail(e, node, index));
 			if ("outcome" in binding) {
 				this.#complete(node, binding, depth);
 			} else if (binding.kind === "transactGet") {
@@ -193,7 +210,7 @@ class GraphRun {
 				pending.push({ op, request: read, index });
 			} else {
 				this.#localReads++;
-				this.#settle({ op, request: read, index }, answered);
+				op.reads[index] = this.#stateOf({ op, request: read, index }, answered);
 			}
 		}
 		if (op.left === 0) {
@@ -217,13 +234,16 @@ class GraphRun {
 		return { forwardCount: this.#forwardCount, partitions: [...this.#join.partitions] };
 	}
 
-	/** Gives an error of `fn` the `meta` of the answers so far. */
-	#withMeta<T>(fn: () => T): T {
-		try {
-			return fn();
-		} catch (e) {
-			throw this.#deps.errorWithMeta(e, this.#meta());
+	/**
+	 * What `e` does: it gives the outcome of the operation or of the element at `index`, or it throws and ends
+	 * the graph. The error has the name of the operation and the `meta` of the answers so far.
+	 */
+	#fail(e: unknown, node: GraphNode, index?: number): GraphNotRun {
+		const err = nameGraphOp(this.#deps.errorWithMeta(e, this.#meta()), node.name, index);
+		if (!this.#collect) {
+			throw err;
 		}
+		return classifyBatchFailure(err, { write: false, local: false });
 	}
 
 	/** Joins the `meta` of an answer, and returns the new index of each of its partitions. */
@@ -242,7 +262,7 @@ class GraphRun {
 			if (own !== undefined) {
 				this.#joinMeta(own);
 			}
-			throw nameGraphOp(this.#deps.errorWithMeta(e, this.#meta()), node.name);
+			return this.#fail(e, node);
 		}
 		const indexes = this.#joinMeta(answer.meta);
 		const results = answer.items.map((item) => ({ ...item, partitionIndex: indexes[item.partitionIndex] }));
@@ -263,7 +283,18 @@ class GraphRun {
 					// Each step has its own retry policy, so the faults of one partition do not use the attempts of another.
 					answer = await partitions.send("apiGraphGetStep", ctx, request, { retry: this.#retryPolicy() });
 				} catch (e) {
-					throw this.#stepError(e, reads, request);
+					// The partition names the read that failed. An error of the whole call gets the name of its first read.
+					this.#stepRpcs += (e as Partial<FokosCallCost> | null)?.clientRpcs ?? 0;
+					dropCallCost(e);
+					const err = FokosError.wrap(e);
+					const { readIndex } = err.attributes;
+					delete err.attributes.readIndex;
+					const { op, index } = reads[typeof readIndex === "number" ? readIndex : request.reads[0].readIndex];
+					const failure = this.#fail(err, op.node, elementIndex(op.node, index));
+					for (const { readIndex } of request.reads) {
+						this.#finish(reads[readIndex], failure);
+					}
+					return;
 				}
 				const { value, routing, clientRpcs } = answer;
 				this.#stepRpcs += clientRpcs;
@@ -271,11 +302,7 @@ class GraphRun {
 				for (const read of value.reads) {
 					this.#bytesRead += read.bytes;
 					const pending = reads[read.readIndex];
-					this.#settle(pending, { answer: read, indexes, continued: new Map() });
-					const { op } = pending;
-					if (--op.left === 0) {
-						this.#complete(op.node, { reads: op.reads }, op.depth);
-					}
+					this.#finish(pending, this.#stateOf(pending, { answer: read, indexes, continued: new Map() }));
 				}
 				const local: AnsweredRead[] = [];
 				for (const read of value.local) {
@@ -301,23 +328,22 @@ class GraphRun {
 		return { ...policy, shouldRetry: (err, nextAttempt) => !this.#failed && policy.shouldRetry(err, nextAttempt) };
 	}
 
-	#settle({ op, request, index }: PendingRead, answered: AnsweredRead): void {
-		const { answer, indexes } = answered;
-		op.answers[index] = answered;
-		try {
-			op.reads[index] = readStateOf(op.node.read, request, answer, (i) => indexes[i]);
-		} catch (e) {
-			throw this.#deps.errorWithMeta(nameGraphOp(e, op.node.name, elementIndex(op.node, index)), this.#meta());
+	/** Stores the state of a read that was sent. The last one completes its operation. */
+	#finish({ op, index }: PendingRead, state: GraphReadState): void {
+		op.reads[index] = state;
+		if (--op.left === 0) {
+			this.#complete(op.node, { reads: op.reads }, op.depth);
 		}
 	}
 
-	/** The error of a step names the operation of the read that failed. An error of the whole call names its first read. */
-	#stepError(e: unknown, reads: readonly PendingRead[], request: GraphStepRequest): FokosError {
-		const err = this.#deps.errorWithMeta(e, this.#meta());
-		const { readIndex } = err.attributes;
-		delete err.attributes.readIndex;
-		const { op, index } = reads[typeof readIndex === "number" ? readIndex : request.reads[0].readIndex];
-		return nameGraphOp(err, op.node.name, elementIndex(op.node, index));
+	#stateOf({ op, request, index }: PendingRead, answered: AnsweredRead): GraphReadState {
+		const { answer, indexes } = answered;
+		op.answers[index] = answered;
+		try {
+			return readStateOf(op.node.read, request, answer, (i) => indexes[i]);
+		} catch (e) {
+			return this.#fail(e, op.node, elementIndex(op.node, index));
+		}
 	}
 
 	/** The step of one partition: its reads, the operations of those reads, and the graph after them. */
@@ -335,7 +361,7 @@ class GraphRun {
 			return { readIndex, op: opIndex, ...request.keys };
 		});
 		const graph = this.#deps.localContinuation ? this.#continuation(index, new Set(used.keys())) : [];
-		return { ops, reads: stepReads, ...(graph.length === 0 ? {} : { graph }) };
+		return { ops, reads: stepReads, ...(this.#collect ? { collect: true } : {}), ...(graph.length === 0 ? {} : { graph }) };
 	}
 
 	/** The waiting operations that a partition can bind from the reads of a step. `inStep` has the names of the operations of the step. */

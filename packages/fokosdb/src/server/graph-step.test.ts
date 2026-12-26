@@ -12,7 +12,8 @@ describe("mergeGraphStep", () => {
 	});
 	const query = (...pieces: ReturnType<typeof piece>[]): GraphReadAnswer => ({ kind: "query", readIndex: 0, bytes: 1, pieces });
 	const tooLarge = (start: string): GraphReadAnswer => ({
-		kind: "unprocessed",
+		kind: "failed",
+		outcome: "unprocessed",
 		readIndex: 0,
 		bytes: 0,
 		code: "response_too_large",
@@ -37,7 +38,7 @@ describe("mergeGraphStep", () => {
 					rows: answer.pieces.flatMap(({ items }) => items.map(({ row }) => row[0])),
 					scanned: answer.pieces.reduce((sum, { scannedCount }) => sum + scannedCount, 0),
 				}
-			: answer.kind;
+			: answer.kind === "failed" && answer.outcome;
 	}
 
 	it("puts the parts in the order of the query, and cuts them at its limit", () => {

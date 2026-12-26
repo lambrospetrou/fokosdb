@@ -9,6 +9,7 @@ import type { HashKey, SortKey } from "../../protocol/fokosdb/items.js";
 import type { KeyBytes } from "../../protocol/sharding/keys.js";
 import type { FokosDBLimits } from "../../protocol/fokosdb/policy.js";
 import { FokosError, FokosValidationError, VALIDATION_CODES } from "../errors.js";
+import { NO_KEY } from "../../sharding/storage-position.js";
 import { withExpressionErrors } from "../errors-operations.js";
 import { validateConditionExpression, validateProjectionExpression, validateStepColumns } from "../expression/semantic.js";
 import { validateQueryLimit } from "../item-api.js";
@@ -28,6 +29,8 @@ export const GRAPH_KEY_ENCODERS = {
 		return encodeSortKey(key, limits);
 	},
 	bound: encodeSortBound,
+	/** An empty prefix is not a key. It reads every sort key. */
+	prefix: (key: SortKey, limits: FokosDBLimits): KeyBytes => (key.length === 0 ? NO_KEY : encodeSortBound(key, limits)),
 };
 
 /** The columns of the items in the result. Undefined when the result has no items. */
@@ -297,11 +300,6 @@ class GraphPlanner {
 		if (filter !== undefined) {
 			withExpressionErrors(() => validateConditionExpression(filter, "filter"));
 		}
-		const boundOf = (value: unknown): GraphValue =>
-			// An empty prefix is not a key. It reads every sort key.
-			sortKeyCondition!.op === "begins_with" && (value as ArrayLike<unknown> | null)?.length === 0
-				? { literal: value as SortKey }
-				: this.#value("bound", value, source);
 		return {
 			op: "query",
 			step: {
@@ -316,7 +314,11 @@ class GraphPlanner {
 			output,
 			hashKey,
 			...(index === undefined ? {} : { index }),
-			...(sortKeyCondition === undefined ? {} : { sortKeyCondition: mapSortKeyCondition<unknown, GraphValue>(sortKeyCondition, boundOf) }),
+			...(sortKeyCondition === undefined
+				? {}
+				: {
+						sortKeyCondition: mapSortKeyCondition<unknown, GraphValue>(sortKeyCondition, (value, role) => this.#value(role, value, source)),
+					}),
 		};
 	}
 
@@ -408,25 +410,44 @@ function projectionNames(projection: readonly ProjectionExpression[]): readonly 
 	return withExpressionErrors(() => validateProjectionExpression(projection)).names;
 }
 
+/** Applies `fn` to each value of a read, always in the same order. */
+export function mapKeys<V, R extends { hashKey: V; sortKey?: V; sortKeyCondition?: GraphSortKeyCondition<V> }>(
+	read: R,
+	fn: (value: V, role: keyof typeof GRAPH_KEY_ENCODERS) => V,
+): R {
+	const { hashKey, sortKey, sortKeyCondition } = read;
+	return {
+		...read,
+		hashKey: fn(hashKey, "hashKey"),
+		...(sortKey === undefined ? {} : { sortKey: fn(sortKey, "sortKey") }),
+		...(sortKeyCondition === undefined
+			? {}
+			: { sortKeyCondition: mapSortKeyCondition(sortKeyCondition, (value, role) => fn(value as V, role)) }),
+	};
+}
+
 /** Applies `fn` to each sort-key operand. */
-export function mapSortKeyCondition<A, B>(condition: GraphSortKeyCondition<A>, fn: (value: SortKey | A) => B): GraphSortKeyCondition<B> {
+export function mapSortKeyCondition<A, B>(
+	condition: GraphSortKeyCondition<A>,
+	fn: (value: SortKey | A, role: "bound" | "prefix") => B,
+): GraphSortKeyCondition<B> {
 	switch (condition.op) {
 		case "eq":
 		case "lt":
 		case "lte":
 		case "gt":
 		case "gte":
-			return { op: condition.op, value: fn(condition.value) };
+			return { op: condition.op, value: fn(condition.value, "bound") };
 		case "between":
-			return { op: "between", lower: fn(condition.lower), upper: fn(condition.upper) };
+			return { op: "between", lower: fn(condition.lower, "bound"), upper: fn(condition.upper, "bound") };
 		case "begins_with":
-			return { op: "begins_with", prefix: fn(condition.prefix) };
+			return { op: "begins_with", prefix: fn(condition.prefix, "prefix") };
 		case "range": {
 			const { lower, upper } = condition;
 			return {
 				op: "range",
-				...(lower === undefined ? {} : { lower: { value: fn(lower.value), inclusive: lower.inclusive } }),
-				...(upper === undefined ? {} : { upper: { value: fn(upper.value), inclusive: upper.inclusive } }),
+				...(lower === undefined ? {} : { lower: { value: fn(lower.value, "bound"), inclusive: lower.inclusive } }),
+				...(upper === undefined ? {} : { upper: { value: fn(upper.value, "bound"), inclusive: upper.inclusive } }),
 			};
 		}
 		default:

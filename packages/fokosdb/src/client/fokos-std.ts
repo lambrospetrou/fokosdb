@@ -13,6 +13,7 @@ import type {
 	ItemBatcher,
 } from "../shared/batch-api-types.js";
 import { PartitionMetaJoin } from "../shared/partition-meta.js";
+import type { GraphFailure, GraphGetItemsOptions, GraphGetItemsResult, GraphOp, ItemGraphReader } from "../shared/graph/types.js";
 import { validateKeyContent } from "../shared/transaction-limits.js";
 import type { QueryItemsOptions } from "../shared/types.js";
 import type { FokosMeta } from "../protocol/fokosdb/meta.js";
@@ -23,7 +24,7 @@ type QuerySpec = QueryItemsOptions["queries"][number];
 
 /**
  * Client-side helpers for `FokosDB`. The request builders send no RPC. The retry helpers send requests
- * only through the `ItemBatcher` they get.
+ * only through the `ItemBatcher` or the `ItemGraphReader` they get.
  */
 export class FokosDBStd {
 	private constructor() {}
@@ -101,6 +102,38 @@ export class FokosDBStd {
 	}
 
 	/**
+	 * Calls `db.graphGetItems` with `onFailure: "collect"`, then again with the `retry` of the answer, until
+	 * nothing is `unprocessed` or the attempts run out. Each retry waits, with the backoff of `retry`. It also
+	 * stops when only `response_too_large` stops the same operations again: a read that is too large has the
+	 * same answer each time.
+	 *
+	 * `results` has the last answer of each operation, and `stats` is the sum of all the calls. An operation
+	 * that is `ok` stays `ok` when a later call cannot read it again. A `retry` in the result reads what is
+	 * still `unprocessed`.
+	 */
+	static async graphGetItemsWithRetry<Ops extends Record<string, GraphOp>>(
+		db: ItemGraphReader,
+		opts: Omit<GraphGetItemsOptions<Ops>, "onFailure">,
+		retry?: FokosDBRetryOptions,
+	): Promise<GraphGetItemsResult<Ops>> {
+		const policy = resolveRetryOptions(retry ?? db.retry);
+		const platform = db.platform ?? systemPlatform;
+		let graph: GraphGetItemsOptions = { ops: opts.ops, onFailure: "collect" };
+		let total: GraphGetItemsResult | undefined;
+		for (let attempt = 0; ; attempt++) {
+			const answer: GraphGetItemsResult = await db.graphGetItems(graph);
+			total = total === undefined ? answer : joinGraphResults(total, graph, answer);
+			const next = total.retry;
+			if (next === undefined || attempt + 1 >= policy.maxAttempts || isStuck(graph, next, answer.failures)) {
+				// The graph has the operations of `Ops`, so its results have their types.
+				return total as GraphGetItemsResult<Ops>;
+			}
+			await platform.wait(jitterBackoff(attempt, policy.baseDelayMs, policy.maxDelayMs, platform));
+			graph = next;
+		}
+	}
+
+	/**
 	 * The least sort key that sorts after every sort key that begins with `prefix`, in the same key
 	 * type as `prefix`, so the result is always a valid query bound. `KeyCodec.publicSuccessor` holds
 	 * the rules; the key-content validation of a sort-key bound applies to `prefix` here.
@@ -138,6 +171,65 @@ export class FokosDBStd {
 		const above: QuerySpec = { hashKey, sortKeyCondition: { op: "gte", value: successor }, scanIndexForward };
 		return scanIndexForward ? [below, above] : [above, below];
 	}
+}
+
+/** True when `next` reads all of `graph` again, and only the size of the answers stopped it. */
+function isStuck(graph: GraphGetItemsOptions, next: GraphGetItemsOptions, failures: readonly GraphFailure[]): boolean {
+	return (
+		Object.keys(next.ops).length === Object.keys(graph.ops).length &&
+		failures.every(({ outcome, code }) => outcome === "rejected" || code === "response_too_large" || code === "dependency_unprocessed")
+	);
+}
+
+/** Joins the answer of the retry `graph` with the results before it. */
+function joinGraphResults(before: GraphGetItemsResult, graph: GraphGetItemsOptions, answer: GraphGetItemsResult): GraphGetItemsResult {
+	const join = new PartitionMetaJoin();
+	for (const entry of before.meta.partitions) {
+		join.add(entry);
+	}
+	const indexes = answer.meta.partitions.map((entry) => join.add(entry));
+	const results = { ...before.results };
+	// A later answer that is `unprocessed` does not replace an `ok`. The positions in a `forEach` refer to the
+	// items of its `from`, so the results of the two come from one call.
+	const isReplaced = (name: string): boolean => {
+		const op = graph.ops[name];
+		return (
+			op !== undefined &&
+			(answer.results[name].outcome !== "unprocessed" ||
+				before.results[name].outcome !== "ok" ||
+				(op.op === "forEach" && isReplaced(op.from)))
+		);
+	};
+	for (const name of Object.keys(graph.ops).filter(isReplaced)) {
+		results[name] = withPartitionIndexes(answer.results[name], indexes);
+	}
+	const failures = [...before.failures.filter(({ op }) => !isReplaced(op)), ...answer.failures.filter(({ op }) => isReplaced(op))];
+	return {
+		results,
+		complete: failures.length === 0,
+		failures,
+		// The answer can have a retry only for operations that are `ok` before it.
+		...(failures.some(({ outcome }) => outcome === "unprocessed") ? { retry: answer.retry } : {}),
+		stats: {
+			waves: before.stats.waves + answer.stats.waves,
+			stepRpcs: before.stats.stepRpcs + answer.stats.stepRpcs,
+			itemsRead: before.stats.itemsRead + answer.stats.itemsRead,
+			localReads: before.stats.localReads + answer.stats.localReads,
+			bytesRead: before.stats.bytesRead + answer.stats.bytesRead,
+		},
+		meta: { forwardCount: before.meta.forwardCount + answer.meta.forwardCount, partitions: join.partitions },
+	};
+}
+
+/** The result of an operation with each `partitionIndex` as the index in the joined `meta`. */
+function withPartitionIndexes<R extends object>(result: R, indexes: readonly number[]): R {
+	const { partitionIndex, items, elements } = result as { partitionIndex?: number; items?: object[]; elements?: object[] };
+	return {
+		...result,
+		...(partitionIndex === undefined ? {} : { partitionIndex: indexes[partitionIndex] }),
+		...(items === undefined ? {} : { items: items.map((item) => withPartitionIndexes(item, indexes)) }),
+		...(elements === undefined ? {} : { elements: elements.map((element) => withPartitionIndexes(element, indexes)) }),
+	};
 }
 
 /**

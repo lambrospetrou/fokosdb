@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { FokosDBStd } from "./fokos-std.js";
 import type { BatchGetItemKey, BatchGetItemResult, BatchWriteItem, BatchWriteItemResult, ItemBatcher } from "../shared/batch-api-types.js";
 import { systemPlatform, type FokosPlatform } from "../shared/platform.js";
+import type { GraphGetItemsOptions, GraphGetItemsResult, ItemGraphReader } from "../shared/graph/types.js";
 import type { FokosDBRetryOptions } from "./db.js";
 import { fokosErrorWith } from "../../test/errors-matchers.js";
 
@@ -195,5 +196,64 @@ describe("FokosDBStd.batchGetItemsWithRetry — pages and attempts", () => {
 		await FokosDBStd.batchGetItemsWithRetry(batcher, { items: keys });
 
 		expect(calls).toHaveLength(2);
+	});
+});
+
+describe("FokosDBStd.graphGetItemsWithRetry — the join of a retry", () => {
+	const get = { op: "get", hashKey: "k" } as const;
+	const each = { op: "forEach", from: "a", path: "$.x", do: get } as const;
+	const ok = (count: number) => ({ outcome: "ok", count }) as never;
+	const lost = { outcome: "unprocessed", code: "lost" } as const;
+
+	/** Answers each call with the next results. The failures and the retry are those of the results. */
+	async function run(...answers: Array<{ results: GraphGetItemsResult["results"]; retry?: GraphGetItemsOptions["ops"] }>) {
+		let calls = 0;
+		const reader = {
+			graphGetItems: () => {
+				const { results, retry } = answers[calls++];
+				const failures = Object.entries(results).flatMap(([op, result]) =>
+					result.outcome === "unprocessed" ? [{ op, outcome: result.outcome, code: result.code }] : [],
+				);
+				const stats = { waves: 1, stepRpcs: 1, itemsRead: 0, localReads: 0, bytesRead: 0 };
+				const meta = { forwardCount: 0, partitions: [] };
+				return Promise.resolve({
+					results,
+					complete: failures.length === 0,
+					failures,
+					stats,
+					meta,
+					...(retry ? { retry: { ops: retry } } : {}),
+				});
+			},
+		} as unknown as ItemGraphReader;
+		const result = await FokosDBStd.graphGetItemsWithRetry(
+			reader,
+			{ ops: { a: get, s: get, each } },
+			{ ...SHORT_RETRY, maxAttempts: answers.length },
+		);
+		return { calls, result };
+	}
+
+	it("takes a forEach and its from out of one call", async () => {
+		const all = { a: get, s: get, each };
+		const { result } = await run(
+			{ results: { a: ok(1), s: lost, each: ok(1) }, retry: all },
+			{ results: { a: ok(2), s: lost, each: lost }, retry: { s: get, each, a: get } },
+		);
+		// The elements of the first call belong to the first read of `a`.
+		expect(result.results).toEqual({ a: ok(2), s: lost, each: lost });
+		expect(result.failures.map(({ op }) => op)).toEqual(["s", "each"]);
+	});
+
+	it("ends when each operation has a result, also when the last call could not read one again", async () => {
+		const skipped = { outcome: "skipped", reason: "skip_if" } as const;
+		const { calls, result } = await run(
+			{ results: { a: ok(1), s: lost, each: lost }, retry: { a: get, s: get, each } },
+			{ results: { a: lost, s: ok(1), each: skipped }, retry: { a: get } },
+			{ results: { a: ok(1) } },
+		);
+		expect(calls).toBe(2);
+		expect(result).toMatchObject({ complete: true, failures: [], results: { a: ok(1), s: ok(1), each: skipped } });
+		expect(result).not.toHaveProperty("retry");
 	});
 });

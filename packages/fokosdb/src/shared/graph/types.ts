@@ -7,6 +7,7 @@ import type { ConditionExpression, ExpressionValue, ProjectionExpression } from 
 import type { GraphSortKeyCondition } from "../../protocol/fokosdb/graph.js";
 import type { HashKey, SortKey } from "../../protocol/fokosdb/items.js";
 import type { FokosMeta } from "../../protocol/fokosdb/meta.js";
+import type { ItemBatcher } from "../batch-api-types.js";
 import type { TransactGetItemResult } from "../transaction-api-types.js";
 import type { GsiReadItem, ProjectedReadItem, ReadResultItem } from "../types.js";
 
@@ -29,7 +30,7 @@ export type GraphGetOp<V> = {
 	hashKey: HashKey | V;
 	sortKey?: SortKey | V;
 	projection?: readonly ProjectionExpression[];
-	/** "fail" fails the graph with `read_graph_item_not_found` when the item does not exist. The default is "skip": its dependents are skipped. */
+	/** "fail" fails the operation with `read_graph_item_not_found` when the item does not exist. The default is "skip": its dependents are skipped. */
 	onNotFound?: "skip" | "fail";
 };
 
@@ -74,13 +75,21 @@ export type GraphOpCommon = {
 	skipIf?: { from: string; condition: ConditionExpression };
 	/** False: the result has only the `count` of the operation. The default is true. */
 	includeInResult?: boolean;
-	/** "fail" fails the graph with `read_graph_missing_path` when a `path` is absent. The default is "skip". */
+	/** "fail" fails the operation with `read_graph_missing_path` when a `path` is absent. The default is "skip". */
 	onMissing?: "skip" | "fail";
 };
 
 export type GraphOp = (GraphGetOp<FromValue> | GraphQueryOp<FromValue> | GraphTransactGetOp | GraphForEachOp) & GraphOpCommon;
 
-export type GraphGetItemsOptions<Ops extends Record<string, GraphOp> = Record<string, GraphOp>> = { ops: Ops };
+export type GraphGetItemsOptions<Ops extends Record<string, GraphOp> = Record<string, GraphOp>> = {
+	ops: Ops;
+	/**
+	 * What a failed read does. "throw", the default: the method throws the error of the first read that fails.
+	 * "collect": it fails only the operations that depend on it, and each operation has its own outcome. The
+	 * method then throws only for a graph that is not valid.
+	 */
+	onFailure?: "throw" | "collect";
+};
 
 // ─── The results ──────────────────────────────────────────────────────────────
 
@@ -115,7 +124,7 @@ export type GraphSkipped = GraphNotRunFields & {
 };
 
 /**
- * The operation gave no result. `response_too_large`: its items did not fit in the answer of one
+ * The operation gave no result, and a later call can give it. `response_too_large`: its items did not fit in the answer of one
  * partition call. `dependency_unprocessed`: an operation that it reads from is `unprocessed`.
  */
 export type GraphUnprocessed = GraphNotRunFields & {
@@ -124,7 +133,20 @@ export type GraphUnprocessed = GraphNotRunFields & {
 	error_id?: string;
 };
 
-export type GraphNotRun = GraphSkipped | GraphUnprocessed;
+/**
+ * With `onFailure: "collect"`: the same request fails the same way again. `dependency_rejected`: an
+ * operation that it reads from is `rejected`. Only this code has no `error_id`.
+ */
+export type GraphRejected = GraphNotRunFields & {
+	outcome: "rejected";
+	code: string;
+	error_id?: string;
+};
+
+export type GraphNotRun = GraphSkipped | GraphUnprocessed | GraphRejected;
+
+/** One operation that failed, or one element of a `forEach` at `index`. */
+export type GraphFailure = { op: string; index?: number; outcome: "unprocessed" | "rejected"; code: string };
 
 export type GraphGetResult<T = never> = GraphGetOk<T> | GraphNotRun;
 export type GraphQueryResult<T = never, Item = ReadResultItem<T>> = GraphQueryOk<T, Item> | GraphNotRun;
@@ -157,6 +179,15 @@ export type GraphResultOf<Op> =
 
 export type GraphGetItemsResult<Ops extends Record<string, GraphOp> = Record<string, GraphOp>> = {
 	results: { [K in keyof Ops]: GraphResultOf<Ops[K]> };
+	/** True when `failures` is empty. */
+	complete: boolean;
+	failures: GraphFailure[];
+	/**
+	 * The graph that reads what is `unprocessed`. Absent when nothing is. A value from an
+	 * operation that is not in it is a literal. A `forEach` and its `from` are always in it together, also
+	 * when one of them is `ok`.
+	 */
+	retry?: GraphGetItemsOptions;
 	stats: {
 		/** The longest chain of partition calls that waited for each other. A `transactGet` is one call of a chain. */
 		waves: number;
@@ -172,6 +203,6 @@ export type GraphGetItemsResult<Ops extends Record<string, GraphOp> = Record<str
 	meta: FokosMeta;
 };
 
-export interface ItemGraphReader {
+export interface ItemGraphReader extends Pick<ItemBatcher, "platform" | "retry"> {
 	graphGetItems<Ops extends Record<string, GraphOp>>(opts: GraphGetItemsOptions<Ops>): Promise<GraphGetItemsResult<Ops>>;
 }

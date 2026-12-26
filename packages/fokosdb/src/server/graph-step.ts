@@ -1,7 +1,8 @@
 /**
  * The operation `apiGraphGetStep`: the sub-request of one owner, the reads of one partition, and the
  * join of the parts. Each answer stays inside `MAX_PAYLOAD_BYTES_PER_BATCH`. A read that does not fit is
- * `unprocessed`, and it does not stop a smaller read after it.
+ * `unprocessed`, and it does not stop a smaller read after it. With `collect`, a read that fails also does
+ * not stop the other reads.
  *
  * After its reads, a partition continues with the operations of `GraphStepRequest.graph`: it runs each of
  * their reads that the scope of its call holds. The caller sends every other read.
@@ -30,6 +31,7 @@ import { FokosError } from "../shared/errors.js";
 import { bindGraphNode, elementOrigins, graphReadSpan, listOf, rowsOf } from "../shared/graph/bind.js";
 import type { GraphNotRun } from "../shared/graph/types.js";
 import invariant from "../shared/invariant.js";
+import { classifyBatchFailure } from "../shared/batch-failure.js";
 import { withOffset } from "../shared/batch-merge.js";
 import { estimateProjectedRowBytes } from "../shared/partition/item-wire-bytes.js";
 import type { PartitionStore } from "../shared/partition/partition-store.js";
@@ -146,6 +148,11 @@ export function runGraphStep(req: GraphStepRequest, host: GraphStepHost): SqlMet
 				answers.push(answer);
 			}
 		} catch (e) {
+			if (req.collect === true) {
+				const start = "interval" in read ? { start: startOf(read) } : {};
+				answers.push({ kind: "failed", readIndex, bytes: 0, ...classifyBatchFailure(e, { write: false, local: true }), ...start });
+				continue;
+			}
 			// The caller knows the operation of the read.
 			const err = FokosError.wrap(e);
 			err.attributes.readIndex = readIndex;
@@ -159,7 +166,7 @@ export function runGraphStep(req: GraphStepRequest, host: GraphStepHost): SqlMet
 
 /** A read that ran here, with the items that it found and the place of its answer. */
 type RanRead = {
-	outcome: "ok" | "unprocessed";
+	outcome: "ok" | "unprocessed" | "rejected";
 	rows: readonly ProjectedWireRow[];
 	arrays?: readonly ProjectedWireRow[][];
 	at: GraphLocalAnswer["parent"];
@@ -208,7 +215,7 @@ function continueGraph(
 			if (!node.deps.every((dep) => states.has(dep))) {
 				continue;
 			}
-			const binding = bindGraphNode(node, states, host.limits());
+			const binding = bindGraphNode(node, states, host.limits(), rethrow);
 			if ("outcome" in binding) {
 				states.set(node.name, binding);
 				continue;
@@ -247,9 +254,13 @@ function continueGraph(
 	return local;
 }
 
+const rethrow = (e: unknown): never => {
+	throw e;
+};
+
 function ranRead(answer: GraphReadData, at: GraphLocalAnswer["parent"]): RanRead {
 	return {
-		outcome: answer.kind === "unprocessed" ? "unprocessed" : "ok",
+		outcome: answer.kind === "failed" ? answer.outcome : "ok",
 		rows: rowsOf(answer),
 		...(answer.kind === "get" ? { arrays: answer.arrays } : {}),
 		at,
@@ -294,18 +305,22 @@ function runGet(
 	return { kind: "get", bytes, partitionIndex: 0, row: row.projected, arrays };
 }
 
+/** The lower bound of a query. It gives the place of its answer among the parts of the query. */
+const startOf = ({ interval: { lower } }: Extract<GraphReadKeys, { interval: unknown }>): KeyBytes => lower?.value ?? NO_KEY;
+
 /** The items of one interval, up to the limit of the query. It stops when its bytes are above `maxBytes`. */
 function runQuery(
 	store: PartitionStore,
 	routingHash: RoutingHash,
-	{ hashKey, interval: { lower, upper } }: Extract<GraphReadKeys, { interval: unknown }>,
+	read: Extract<GraphReadKeys, { interval: unknown }>,
 	op: GraphStepOp,
 	maxBytes: number,
 	metrics: SqlMetrics,
 ): GraphReadData {
 	const { query } = op;
 	invariant(query, "fokos/partition.apiGraphGetStep: the operation of an interval read is a query");
-	const start = lower?.value ?? NO_KEY;
+	const { lower, upper } = read.interval;
+	const start = startOf(read);
 	const limit = query.limit ?? NO_SCAN_LIMIT;
 	const piece: GraphQueryPiece = { start, items: [], scannedCount: 0 };
 	let bytes = 0;
@@ -313,7 +328,7 @@ function runQuery(
 		op,
 		{
 			routingHash,
-			hk: hashKey,
+			hk: read.hashKey,
 			lower: start,
 			lowerInclusive: lower?.inclusive ?? true,
 			upper: upper?.value ?? null,
@@ -379,19 +394,19 @@ function joinAnswers(answers: readonly GraphReadAnswer[], requests: readonly Gra
 /**
  * Joins the answers of one query, in the order of the query, and cuts the items at its limit. Each part
  * read up to the full limit, so the cut also removes the items that one scan of the interval does not
- * read from `scannedCount`. A part that is `unprocessed` after the cut has no effect. A query never gives
- * a part of its items, so before the cut it makes the whole query `unprocessed`. That answer starts at the
- * first part: another router can have a part between these parts, and must not cut the query after it.
+ * read from `scannedCount`. A part that failed after the cut has no effect. A query never gives a part of
+ * its items, so before the cut it makes the whole query fail. That answer starts at the first part: another
+ * router can have a part between these parts, and must not cut the query after it.
  */
 function joinQuery(parts: readonly GraphReadAnswer[], query: GraphStepOp["query"]): GraphReadAnswer {
 	invariant(query, "fokos/partition.apiGraphGetStep: only a query has more than one answer");
 	const order = query.direction === "asc" ? 1 : -1;
 	const sorted = parts
-		.flatMap((answer): Array<GraphQueryPiece | (GraphReadAnswer & { kind: "unprocessed"; start: KeyBytes })> => {
+		.flatMap((answer): Array<GraphQueryPiece | (GraphReadAnswer & { kind: "failed"; start: KeyBytes })> => {
 			if (answer.kind === "query") {
 				return answer.pieces;
 			}
-			invariant(answer.kind === "unprocessed" && answer.start, "fokos/partition.apiGraphGetStep: a part of a query has a start");
+			invariant(answer.kind === "failed" && answer.start, "fokos/partition.apiGraphGetStep: a part of a query has a start");
 			return [{ ...answer, start: answer.start }];
 		})
 		.sort((x, y) => order * KeyCodec.compare(x.start, y.start));
@@ -422,7 +437,8 @@ function itemBytes({ sk, row }: GraphQueryItem): number {
 function tooLarge(answer: GraphReadAnswer): GraphReadAnswer {
 	const { readIndex } = answer;
 	return {
-		kind: "unprocessed",
+		kind: "failed",
+		outcome: "unprocessed",
 		readIndex,
 		bytes: 0,
 		code: "response_too_large",
