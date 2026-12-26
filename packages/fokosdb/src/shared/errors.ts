@@ -450,6 +450,7 @@ export const FOKOS_ERROR_CATEGORIES: ReadonlyMap<string, new (code: FokosCodeDef
 export const VALIDATION_CODES = defineCodes("FokosValidationError", "caller", 400, {
 	hash_key_empty: "2fzzq9",
 	sort_key_empty: "2gjvju",
+	key_type_invalid: "x52tvd",
 	key_contains_nul: "42r8z7",
 	hash_key_too_large: "4v2p4p",
 	sort_key_too_large: "58daxm",
