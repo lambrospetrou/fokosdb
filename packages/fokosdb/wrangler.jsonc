@@ -57,10 +57,6 @@
 			"new_sqlite_classes": ["BenchRawWriteDO", "GroupCommitPartitionDO"],
 			"tag": "v8",
 		},
-		{
-			"new_sqlite_classes": ["SeededDefectPartitionDO"],
-			"tag": "v9",
-		},
 	],
 	"durable_objects": {
 		"bindings": [
@@ -147,10 +143,6 @@
 			{
 				"class_name": "GroupCommitPartitionDO",
 				"name": "GROUP_COMMIT_PARTITION_DO",
-			},
-			{
-				"class_name": "SeededDefectPartitionDO",
-				"name": "SEEDED_DEFECT_PARTITION_DO",
 			},
 		],
 	},

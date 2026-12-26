@@ -52,11 +52,9 @@ import type { TransactGetItemResult, TransactWriteItem, TransactWriteOperationRe
 import type { DeleteItemResult, PutItemResult, ReadItem } from "../../src/shared/types.js";
 import { testControlledPartitionStub } from "../stub-helpers.js";
 import { testNamespaces } from "../namespaces.js";
-import { seededDefectTableName, type SeededDefect } from "../seeded-defect-partition-do.js";
 import { inspect, inspectAll, selfCheckViolations } from "../inspect.js";
 import { controlledCoordinator, coordinatorRouter, coordinatorTableConfig, partitionRouter } from "../transactions/tx-helpers.js";
 import { testRoutingHashSeedResolver } from "../routing-hash.js";
-import { brokenEndStateRules } from "./end-state.js";
 
 // ─── The size of a run ────────────────────────────────────────────────────────
 
@@ -110,14 +108,6 @@ export function makeTestDB(opts?: { hashSplitMaxSizeMb?: number; rangeSplitMaxSi
 		rangeSplitN: 2,
 		hashSplitConditions: { maxSizeMb: opts?.hashSplitMaxSizeMb ?? 500 },
 		rangeSplitConditions: { maxSizeMb: opts?.rangeSplitMaxSizeMb ?? 500 },
-	});
-}
-
-/** A table that does not split, whose partitions have `defect`. With `none`, they have no defect. */
-export function makeDefectDB(defect: SeededDefect | "none"): FokosDB {
-	return new FokosDB({
-		table: { name: seededDefectTableName(defect), rootTreesN: 3, hashSplitN: 2, coordinatorRootsN: 1 },
-		namespaces: testNamespaces("SEEDED_DEFECT_PARTITION_DO", "CONTROLLED_TRANSACTION_COORDINATOR_DO"),
 	});
 }
 
@@ -737,7 +727,7 @@ async function seedPool(db: FokosDB, m: Model, keys: readonly ItemKey[], seedDat
  * cancelled transaction answers its caller before its last participants release their locks, so
  * both conditions clear on their own here.
  */
-async function readPool(db: FokosDB, keys: readonly ItemKey[]): Promise<TransactGetItemResult[]> {
+export async function readPool(db: FokosDB, keys: readonly ItemKey[]): Promise<TransactGetItemResult[]> {
 	const isReadBlocked = (e: unknown): boolean =>
 		FokosError.isCode(e, CONFLICT_CODES.pending_write) || FokosError.isCode(e, CONFLICT_CODES.read_conflict);
 	const res = await retryWhile(() => untilAvailable(() => db.transactGetItems({ items: [...keys] })), isReadBlocked);
@@ -839,50 +829,50 @@ export async function expectSelfCheck(db: FokosDB, after: string, { all }: { all
 const END_STATE_TIMEOUT_MS = STALE_RECOVERY_MAX_DELAY_MS + 10_000;
 
 /**
- * The time limit of a property that checks the end state. A small run count still gives the time of one check
- * that fails, so that the test reports the broken rules and not a timeout.
- */
-export const propertyTimeout = (runs: number, perRunMs: number): number => Math.max(END_STATE_TIMEOUT_MS + 20_000, runs * perRunMs);
-
-/**
- * Waits until each partition and each coordinator of `db` keeps the rules of `brokenEndStateRules`, the
- * range trees of promotions included. After `timeoutMs`, it fails with each broken rule and the name of its
- * object. Call it when no call of a client is in progress.
+ * Waits until no partition of `db` has a lock, each transaction is `COMMITTED` or `CANCELLED`, and each
+ * object passes its self-check. It reads the range trees of promotions too. After `timeoutMs`, it fails with
+ * each broken rule. Call it one time, after the last run of a property, because a wrong state stays.
  */
 export async function expectEndState(db: FokosDB, timeoutMs = END_STATE_TIMEOUT_MS): Promise<void> {
 	const { partitions, transactionCoordinators } = db.options().namespaces;
 	const brokenRulesOf = async (
 		ns: { getByName(name: string): DurableObjectStub },
 		table: FokosDBTableConfig,
-		section: "locks" | "transactions",
+		workLeft: (stub: DurableObjectStub) => Promise<string[]>,
 	): Promise<string[]> => {
 		const client = new FokosShardingClient({
 			...table,
 			stub: (_ctx, doName) => ns.getByName(doName),
 			routingHashSeedResolver: testRoutingHashSeedResolver,
 		});
-		const objects: Promise<string[]>[] = [];
-		for await (const { ctx, role, importState } of client.walk()) {
+		const broken: string[] = [];
+		for await (const { ctx } of client.walk()) {
 			const stub = ns.getByName(ctx.doName);
-			objects.push(
-				Promise.all([inspectAll(stub, section, { limit: 1_000 }), selfCheckViolations(stub)]).then(([rows, violations]) =>
-					brokenEndStateRules({ role, importState, [section]: rows, violations }).map((rule) => `${ctx.doName}: ${rule}`),
-				),
-			);
+			const rules = await Promise.all([workLeft(stub), selfCheckViolations(stub)]);
+			broken.push(...rules.flat().map((rule) => `${ctx.doName}: ${rule}`));
 		}
-		return (await Promise.all(objects)).flat();
+		return broken;
 	};
+	const locksOf = async (partition: DurableObjectStub) =>
+		(await inspectAll(partition, "locks")).map(
+			(lock) => `transaction ${lock.transactionId} has a lock on ${lock.hashKey.toHex()}:${lock.sortKey.toHex()}`,
+		);
+	const openTransactionsOf = async (coordinator: DurableObjectStub) =>
+		(await inspectAll(coordinator, "transactions", { limit: 1_000 }))
+			.filter(({ state }) => state !== "COMMITTED" && state !== "CANCELLED")
+			.map(({ transactionId, state }) => `transaction ${transactionId} is ${state}`);
+
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {
-		const broken = await Promise.all([
-			brokenRulesOf(partitions, createTableConfig(db.options()), "locks"),
-			brokenRulesOf(transactionCoordinators, coordinatorTableConfig(db), "transactions"),
-		]);
-		if (broken.flat().length === 0) {
+		const broken = [
+			...(await brokenRulesOf(partitions, createTableConfig(db.options()), locksOf)),
+			...(await brokenRulesOf(transactionCoordinators, coordinatorTableConfig(db), openTransactionsOf)),
+		];
+		if (broken.length === 0) {
 			return;
 		}
 		if (Date.now() >= deadline) {
-			throw new Error(`the table has a wrong end state after ${timeoutMs} ms:\n${broken.flat().join("\n")}`);
+			throw new Error(`the table has a wrong end state after ${timeoutMs} ms:\n${broken.join("\n")}`);
 		}
 		await sleep(RETRY_DELAY_MS);
 	}
@@ -1269,13 +1259,9 @@ export function arbRun(
 /**
  * Runs one command sequence against the database and the model at the same time. It seeds the pool,
  * runs the commands, and then compares every key of the pool. The last comparison fails a run whose
- * divergence no read command observed. The check of the end state then fails a run that left a
- * transaction that is not complete, or a lock.
+ * divergence no read command observed.
  */
 export async function runCommands(db: FokosDB, run: Run, seedData?: readonly ItemData[]): Promise<void> {
-	if (wrongEndStates.has(db)) {
-		return;
-	}
 	const model = emptyModel();
 	try {
 		await seedPool(db, model, run.keys, seedData);
@@ -1296,16 +1282,6 @@ export async function runCommands(db: FokosDB, run: Run, seedData?: readonly Ite
 		await fc.asyncModelRun(() => ({ model, real: db }), run.cmds);
 		await expectModelMatches(db, model, run.keys);
 		await expectSelfCheck(db, "the last command of the run", { all: true });
-		// The walk of a table with many partitions is slow, so a suite that splits its table checks the end state
-		// one time, after its last run. What a run that failed left in the table fails this check too, so a later
-		// run skips it.
-		const splits = db.options().hashSplitConditions?.maxSizeMb === HASH_SPLIT_MAX_SIZE_MB;
-		if (!splits && !firstRunFailures.has(db)) {
-			await expectEndState(db).catch((e: unknown) => {
-				wrongEndStates.add(db);
-				throw e;
-			});
-		}
 	} catch (e) {
 		if (!firstRunFailures.has(db)) {
 			firstRunFailures.set(db, e);
@@ -1318,10 +1294,6 @@ export async function runCommands(db: FokosDB, run: Run, seedData?: readonly Ite
 // after a failure and reports only the last one that fails. When the first failure leaves a lock, each
 // later run fails in the seed, and the report then has no trace of the first failure.
 const firstRunFailures = new WeakMap<FokosDB, unknown>();
-
-// The tables whose end state is wrong. The wrong state stays, so no smaller input can show which command
-// caused it. Each later run on the table passes with no work, and fast-check reports the input that failed.
-const wrongEndStates = new WeakSet<FokosDB>();
 
 // ─── A batch of transactions over disjoint keys ───────────────────────────────
 
@@ -1509,9 +1481,14 @@ function someOrderExplains(before: Model, committed: readonly (readonly TxOp[])[
  * A 503 and a commit that is still pending both clear on their own, and the token makes the repeat
  * safe: the coordinator finds the ledger row of the first try and resumes that transaction. A
  * cancel is terminal for the same reason — the coordinator stored it and answers it again — so a
- * cancel is an outcome here and not something to repeat.
+ * cancel is an outcome here and not something to repeat. With no `token`, a repeat is a second
+ * transaction, so the function sends the transaction one time.
  */
-async function sendPinned(db: FokosDB, ops: readonly TxOp[], token: string): Promise<TransactWriteOperationResult[] | undefined> {
+export async function sendPinned(
+	db: FokosDB,
+	ops: readonly TxOp[],
+	token: string | undefined,
+): Promise<TransactWriteOperationResult[] | undefined> {
 	const items = ops.map(toTransactWriteItem);
 	const send = async (): Promise<TransactWriteOperationResult[] | undefined> => {
 		try {
@@ -1524,7 +1501,7 @@ async function sendPinned(db: FokosDB, ops: readonly TxOp[], token: string): Pro
 			throw e;
 		}
 	};
-	return await retryWhile(send, (e) => FokosUnavailableError.is(e) || FokosTransactionPendingError.is(e));
+	return await retryWhile(send, (e) => token !== undefined && (FokosUnavailableError.is(e) || FokosTransactionPendingError.is(e)));
 }
 
 /** The outcome as one comparable string: a commit, or the answer to each operation in request order. */

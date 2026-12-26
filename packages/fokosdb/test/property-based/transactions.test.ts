@@ -16,6 +16,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+	expectEndState,
 	arbItemData,
 	arbJsonObject,
 	arbRun,
@@ -25,7 +26,6 @@ import {
 	placedCommandArbitraries,
 	placedPoolKeys,
 	propertyRuns,
-	propertyTimeout,
 	runCommands,
 	TRANSACTION_PATHS,
 	type ItemData,
@@ -34,7 +34,7 @@ import {
 
 const PROPERTY_RUNS = propertyRuns(30);
 // 4s roughly per run should be more than enough.
-const PROPERTY_TIMEOUT_MS = propertyTimeout(PROPERTY_RUNS, 4_000);
+const PROPERTY_TIMEOUT_MS = PROPERTY_RUNS * 4_000;
 
 // The start state of the pool in the json-only property: an object for every seeded key.
 const JSON_SEED_DATA: readonly ItemData[] = [{ alpha: 1, beta: "two" }, { gamma: null }, {}];
@@ -60,6 +60,7 @@ async function runProperty(data: fc.Arbitrary<ItemData>, seedData?: readonly Ite
 		fc.asyncProperty(arbCommands, (run) => runCommands(db, run, seedData)),
 		{ numRuns: PROPERTY_RUNS },
 	);
+	await expectEndState(db);
 
 	const summary = describeTransactionStats(stats);
 	for (const path of TRANSACTION_PATHS) {

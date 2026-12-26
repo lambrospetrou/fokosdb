@@ -441,12 +441,13 @@ can also be retryable.
 | Answer | Outcome |
 | --- | --- |
 | Success | The write applied between its start and its answer. |
-| A cancel, a failed condition or update, a lock conflict, `partition_migrating`, `partition_over_size`, `overloaded` | The write applied nothing. |
+| A cancel, a failed condition or update, a lock conflict, `timestamp_conflict`, `clock_skew`, `partition_migrating`, `partition_over_size`, `overloaded` | The write applied nothing. |
 | `transaction_commit_pending` | The write applies, but no answer gives the time. |
 | `transaction_undecided`, `foreign_error`, the outcome `unknown` of a batch item | Unknown. The write can apply at any time after its start, or never. |
 
 For an unknown outcome, the checker accepts either result, and each later read or replay of the token must agree with one
-of the two. Real-time order applies only to a definite answer. The run fails on a code that the table does not have.
+of the two. Real-time order applies only to a definite answer. An answer with a code that is not in this table fails
+the run.
 
 #### 4.2.7 Checkers
 

@@ -20,6 +20,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+	expectEndState,
 	arbJsonObject,
 	arbRun,
 	describeFaultStats,
@@ -28,7 +29,6 @@ import {
 	newTransactionStats,
 	placedPoolKeys,
 	propertyRuns,
-	propertyTimeout,
 	runCommands,
 	useShortRecoveryTimes,
 	type Fault,
@@ -39,7 +39,7 @@ import {
 const PROPERTY_RUNS = propertyRuns(40);
 // A run takes 1 to 2 s alone, because a fault that stays costs the request budget and the recovery
 // after it. This allows for the load of the full suite.
-const PROPERTY_TIMEOUT_MS = propertyTimeout(PROPERTY_RUNS, 8_000);
+const PROPERTY_TIMEOUT_MS = PROPERTY_RUNS * 8_000;
 // The start state of the pool: an object for every seeded key.
 const JSON_SEED_DATA: readonly ItemData[] = [{ alpha: 1, beta: "two" }, { gamma: null }, {}];
 
@@ -58,6 +58,7 @@ describe("FokosDB transactions with a fault on one participant — model-based p
 			fc.asyncProperty(arbCommands, (run) => runCommands(db, run, JSON_SEED_DATA)),
 			{ numRuns: PROPERTY_RUNS },
 		);
+		await expectEndState(db);
 
 		// A property where no fault met the transaction it is for agrees with the model and proves
 		// nothing. Each row is a fault and the outcome that shows it did its work, and each row must

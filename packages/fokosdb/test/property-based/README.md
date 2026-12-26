@@ -1,6 +1,6 @@
 # Property-based suites
 
-The suites in this directory use [fast-check](https://fast-check.dev/). Each suite says at its top what it covers. `harness.ts` holds the model, the commands and the shared tables, and `query-harness.ts` holds the model of `queryItems`. `history-checker.ts` checks the record of concurrent operations. It is a pure module, and its tests use no database. `history-harness.ts` makes that record from the calls of concurrent clients. `end-state.ts` has the rules of the state that a table has after its last transaction.
+The suites in this directory use [fast-check](https://fast-check.dev/). Each suite says at its top what it covers. `harness.ts` holds the model, the commands and the shared tables, and `query-harness.ts` holds the model of `queryItems`. `history-checker.ts` checks the record of concurrent operations. It is a pure module, and its tests use no database. `history-harness.ts` makes that record from the calls of concurrent clients.
 
 Run every command on this page from `packages/fokosdb`.
 
@@ -51,7 +51,7 @@ The seed sets the input of a run. It does not set the timing of the Durable Obje
 - **A race.** Many failures need two events at the same time, for example a partition that splits while a transaction prepares on it. The replay sends the same commands, but the split can start at a different time. A failure of `history.test.ts` thus also prints its history as JSON. See below.
 - **A shared table.** The split suites share one seeded table across all the runs of a property, and every run writes to it. The first command runs the counterexample alone and skips the earlier runs, so the table is in a different state. The second command runs every input of the seed again, in the same order, up to the failure. It is slower, but it gets nearer to the state of the failed run.
 
-The history check gives the same result for a history each time. To run it again, put the JSON in a file `history.json`, and run this command:
+The history check gives the same result for a history each time. To run it again, put the JSON in a file `history.json`, and run this command. It prints an empty list when some order explains the history:
 
 ```sh
 node -e "import('./test/property-based/history-checker.ts').then((m) => console.log(m.checkHistory(JSON.parse(require('fs').readFileSync('history.json', 'utf8')))))"

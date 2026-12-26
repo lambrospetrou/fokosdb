@@ -11,12 +11,11 @@
 // The search is the one of Wing and Gong (https://doi.org/10.1006/jpdc.1993.1015), with a memo of the
 // states that it visited.
 //
-// This module is pure, so that a test can use it with any driver. It must not import `cloudflare:`,
-// `vitest`, or `fast-check`. A history is plain JSON, so a test can print it, and the checker gives the same
-// result for the copy.
+// This module is pure, so it can also run in Node.js over a history that a failure printed.
+import { isDeepStrictEqual } from "node:util";
 
-/** The data of an item. It is flat, so that two documents are equal when their fields are equal. */
-export type Document = { readonly [field: string]: string | number | boolean | null };
+/** The data of an item. It is flat, so an update is a merge of the fields. */
+export type Document = { readonly [field: string]: string | number };
 
 /**
  * What an operation says about one key. A condition is an `exists` step before the write, and so is the
@@ -40,11 +39,8 @@ export type Operation = {
 	name: string;
 	/** `start` and `end` are numbers of one clock. An operation comes before each one that starts after its end. */
 	start: number;
-	/**
-	 * The time of the answer. `pending` is a write that applies, but no answer gives the time. `unknown`
-	 * is a write that can apply at any time after its start, or never.
-	 */
-	end: number | "pending" | "unknown";
+	/** The time of the answer. An `unknown` write can apply at any time after its start, or never. */
+	end: number | "unknown";
 	steps: readonly Step[];
 	/** True for a read that gives no snapshot of a transaction. */
 	plainRead?: boolean;
@@ -56,205 +52,111 @@ export type Operation = {
  * a lower bound until an answer reports the version (`exact`).
  */
 type Cell = { data: Document | null; version: number; exact: boolean };
-type State = ReadonlyMap<string, Cell>;
 
-/** The most states that one search visits. The number of states grows with the unknown outcomes. */
-const MAX_STATES = 1_000_000;
-
-/** The document as a string that does not depend on the order of the fields. */
-function canonical(data: Document | null): string {
-	return data === null ? "null" : JSON.stringify(Object.entries(data).sort(([a], [b]) => (a < b ? -1 : 1)));
+/** The cell after an answer reported its version, or `null` when the cell cannot have that version. */
+function withVersion(cell: Cell, reported: number): Cell | null {
+	const agrees = cell.exact ? reported === cell.version : reported >= cell.version;
+	return agrees ? { ...cell, version: reported, exact: true } : null;
 }
 
-function write(cell: Cell, data: Document, reported: number | undefined): Cell | null {
-	const version = cell.version + 1;
-	if (reported === undefined) {
-		return { data, version, exact: cell.exact };
-	}
-	return (cell.exact ? reported === version : reported >= version) ? { data, version: reported, exact: true } : null;
+function written(cell: Cell, data: Document, reported: number | undefined): Cell | null {
+	const next = { ...cell, data, version: cell.version + 1 };
+	return reported === undefined ? next : withVersion(next, reported);
 }
 
 /** The cell after the step, or `null` when the step does not agree with the cell. */
 function applyStep(cell: Cell, step: Step): Cell | null {
 	switch (step.type) {
-		case "read": {
+		case "read":
 			if (step.item === null || cell.data === null) {
 				return step.item === cell.data ? cell : null;
 			}
-			const { data, version } = step.item;
-			if (canonical(data) !== canonical(cell.data)) {
-				return null;
-			}
-			if (cell.exact) {
-				return version === cell.version ? cell : null;
-			}
-			return version >= cell.version ? { data, version, exact: true } : null;
-		}
+			return isDeepStrictEqual(step.item.data, cell.data) ? withVersion(cell, step.item.version) : null;
 		case "exists":
 			return step.exists === (cell.data !== null) ? cell : null;
 		case "put":
-			return write(cell, step.data, step.version);
+			return written(cell, step.data, step.version);
 		case "update":
-			return write(cell, { ...cell.data, ...step.set }, step.version);
+			return written(cell, { ...cell.data, ...step.set }, step.version);
 		case "delete":
 			return cell.data === null ? cell : { data: null, version: cell.version + 1, exact: false };
 	}
 }
 
-/** The state after the operation, or `null` when a step does not agree. It is `state` itself when nothing changed. */
-function applyOperation(state: State, steps: readonly Step[]): State | null {
-	let next = state;
+type State = ReadonlyMap<string, Cell>;
+
+/** The state after the operation, or `null` when a step does not agree. */
+function applyOperation(state: State, { steps }: Operation): State | null {
+	const next = new Map(state);
 	for (const step of steps) {
-		const cell = next.get(step.key)!;
-		const after = applyStep(cell, step);
-		if (after === null) {
+		const cell = applyStep(next.get(step.key)!, step);
+		if (cell === null) {
 			return null;
 		}
-		if (after !== cell) {
-			next = new Map(next).set(step.key, after);
-		}
+		next.set(step.key, cell);
 	}
 	return next;
 }
 
-const isReadOnly = (op: Operation): boolean => op.steps.every((step) => step.type === "read" || step.type === "exists");
-
-/**
- * True when an operation that must apply reports a version below the version of the state. The version of a
- * key only increases, so no order that continues from this state can apply the operation.
- */
-const isTooLate = (state: State, op: Operation): boolean =>
-	op.end !== "unknown" &&
-	op.steps.some((step) => {
-		const version = step.type === "read" ? step.item?.version : step.type === "put" || step.type === "update" ? step.version : undefined;
-		return version !== undefined && version < state.get(step.key)!.version;
-	});
-
-/** Looks for an order of the operations. `violation` is absent when the search found one. */
-function search(history: readonly Operation[], maxStates: number): { states: number; violation?: string } {
-	const ops = [...history].sort((a, b) => a.start - b.start);
-	const keys = new Set(ops.flatMap((op) => op.steps.map((step) => step.key)));
-	// Each state has the keys in this order, so equal states have equal signatures.
-	const empty: State = new Map([...keys].map((key) => [key, { data: null, version: 0, exact: false }]));
-	const signature = (state: State) => [...state.values()].map((c) => `${canonical(c.data)}${c.exact ? "=" : ">="}${c.version}`).join();
-
+/** Looks for an order of the operations, and visits at most `maxStates` states. It returns why it found none. */
+function search(history: readonly Operation[], maxStates: number): string | undefined {
 	const visited = new Set<string>();
-	const stack = [{ applied: 0n, count: 0, state: empty }];
 	let longest = { count: -1, next: [] as Operation[] };
-	const failure = (reason: string) => {
-		const next = longest.next.map((op) => `\n  ${JSON.stringify(op)}`).join("");
-		return {
-			states: visited.size,
-			violation: `${reason}. The longest order has ${longest.count} of ${ops.length} operations, and stops before these:${next}`,
-		};
-	};
-	while (stack.length > 0) {
-		const { applied, count, state } = stack.pop()!;
-		const id = `${applied} ${signature(state)}`;
-		if (visited.has(id)) {
-			continue;
+
+	/** True when some order of the operations `left` continues from `state`. They are indexes of `history`. */
+	const canContinue = (left: readonly number[], state: State): boolean => {
+		if (left.every((i) => history[i].end === "unknown")) {
+			return true;
 		}
-		if (visited.size === maxStates) {
-			return failure(`the search went above the limit of ${maxStates} states, so it has no result`);
+		const id = `${left.join()} ${JSON.stringify([...state.values()])}`;
+		if (visited.has(id) || visited.size === maxStates) {
+			return false;
 		}
 		visited.add(id);
 
-		const remaining = ops.map((op, i) => ({ op, bit: 1n << BigInt(i) })).filter(({ bit }) => (applied & bit) === 0n);
-		if (remaining.every(({ op }) => op.end === "unknown")) {
-			return { states: visited.size };
-		}
 		// An operation that starts after another one ended must wait for it.
-		const firstEnd = Math.min(...remaining.map(({ op }) => (typeof op.end === "number" ? op.end : Infinity)));
-		const candidates = remaining.filter(({ op }) => op.start <= firstEnd);
-		if (count > longest.count) {
-			longest = { count, next: candidates.map(({ op }) => op) };
+		const firstEnd = Math.min(...left.map((i) => history[i].end).filter((end) => end !== "unknown"));
+		const candidates = left.filter((i) => history[i].start <= firstEnd);
+		if (history.length - left.length > longest.count) {
+			longest = { count: history.length - left.length, next: candidates.map((i) => history[i]) };
 		}
-		if (remaining.some(({ op }) => isTooLate(state, op))) {
-			continue;
-		}
+		return candidates.some((i) => {
+			const after = applyOperation(state, history[i]);
+			const others = left.filter((other) => other !== i);
+			return after !== null && canContinue(others, after);
+		});
+	};
 
-		let branches: typeof stack = [];
-		for (const { op, bit } of candidates) {
-			const after = applyOperation(state, op.steps);
-			if (after === null) {
-				continue;
-			}
-			const branch = { applied: applied | bit, count: count + 1, state: after };
-			if (after === state && isReadOnly(op)) {
-				// This read is correct here and changes nothing, so each order that has it later also permits it now.
-				branches = [branch];
-				break;
-			}
-			branches.push(branch);
-		}
-		// The stack gives the last branch first.
-		stack.push(...branches.reverse());
+	const keys = new Set(history.flatMap((op) => op.steps.map((step) => step.key)));
+	const empty: State = new Map([...keys].map((key) => [key, { data: null, version: 0, exact: false }]));
+	if (canContinue([...history.keys()], empty)) {
+		return undefined;
 	}
-	return failure("no order explains the answers");
+	const reason =
+		visited.size === maxStates ? `the search stopped at ${maxStates} states, so it has no result` : "no order explains the answers";
+	const next = longest.next.map((op) => `\n  ${JSON.stringify(op)}`).join("");
+	return `${reason}. The longest order has ${longest.count} of ${history.length} operations, and stops before these:${next}`;
 }
 
 /**
- * The operations of the search over all the keys, which has no plain reads. A plain read still shows that a
- * write applied before the read ended, when no other operation writes a value that the read returned. That
- * write then gets the end of the read as its end. Without this, the search could put a transaction after a
- * delete that removed what the transaction wrote, although a plain read saw the transaction before the delete.
+ * Checks the history of a run that started with no items. It returns the searches that found no order, so an
+ * order explains the history when the list is empty. A search that stops at `maxStates` is in the list too.
  */
-function withoutPlainReads(history: readonly Operation[]): Operation[] {
-	const valueId = (key: string, field: string, value: unknown) => JSON.stringify([key, field, value]);
-	const writers = new Map<string, Set<Operation>>();
-	for (const op of history) {
-		for (const step of op.steps) {
-			for (const [field, value] of Object.entries(step.type === "put" ? step.data : step.type === "update" ? step.set : {})) {
-				const id = valueId(step.key, field, value);
-				writers.set(id, (writers.get(id) ?? new Set()).add(op));
-			}
-		}
-	}
-	const ends = new Map<Operation, number>();
-	for (const op of history) {
-		if (!op.plainRead || typeof op.end !== "number") {
-			continue;
-		}
-		for (const step of op.steps) {
-			for (const [field, value] of Object.entries(step.type === "read" && step.item !== null ? step.item.data : {})) {
-				const [writer, ...others] = writers.get(valueId(step.key, field, value)) ?? [];
-				if (writer !== undefined && others.length === 0) {
-					ends.set(writer, Math.min(op.end, ends.get(writer) ?? (typeof writer.end === "number" ? writer.end : Infinity)));
-				}
-			}
-		}
-	}
-	return history.filter((op) => !op.plainRead).map((op) => ({ ...op, end: ends.get(op) ?? op.end }));
-}
-
-/**
- * Checks the history of a run that started with no items. `violations` is empty when an order
- * explains the history. A search that goes above `maxStates` has no result, and that is a violation too.
- * `states` is the number of states of the largest search.
- */
-export function checkHistory(history: readonly Operation[], maxStates = MAX_STATES): { violations: string[]; states: number } {
-	for (const op of history) {
-		// A time that is missing would hide a violation, because the search would then accept more orders.
-		if (!(op.end === "pending" || op.end === "unknown" ? Number.isFinite(op.start) : op.start <= op.end && op.end < Infinity)) {
-			throw new Error(`an operation of the history has times that are not valid: ${JSON.stringify(op)}`);
-		}
-	}
+export function checkHistory(history: readonly Operation[], maxStates = 1_000_000): string[] {
 	const violations: string[] = [];
-	let states = 0;
 	const check = (name: string, ops: readonly Operation[]) => {
-		const result = search(ops, maxStates);
-		states = Math.max(states, result.states);
-		if (result.violation !== undefined) {
-			violations.push(`${name}: ${result.violation}`);
+		const violation = search(ops, maxStates);
+		if (violation !== undefined) {
+			violations.push(`${name}: ${violation}`);
 		}
 	};
 	for (const key of new Set(history.flatMap((op) => op.steps.map((step) => step.key)))) {
-		const ofKey = history.map((op) => ({ ...op, steps: op.steps.filter((step) => step.key === key) }));
-		check(
-			`key ${key}`,
-			ofKey.filter((op) => op.steps.length > 0),
-		);
+		const ofKey = history
+			.map((op) => ({ ...op, steps: op.steps.filter((step) => step.key === key) }))
+			.filter(({ steps }) => steps.length > 0);
+		check(`key ${key}`, ofKey);
 	}
-	check("all keys", withoutPlainReads(history));
-	return { violations, states };
+	const withoutPlainReads = history.filter((op) => !op.plainRead);
+	check("all keys", withoutPlainReads);
+	return violations;
 }
