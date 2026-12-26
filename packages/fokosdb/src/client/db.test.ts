@@ -22,7 +22,7 @@ import { MAX_ITEM_BYTES, MAX_ITEMS_PER_REQUEST } from "../shared/transaction-lim
 import { KeyCodec } from "../sharding/key-codec.js";
 import type { ConditionExpression, ProjectionExpression } from "../protocol/fokosdb/expressions.js";
 import type { JsonValue } from "../protocol/fokosdb/json.js";
-import type { GsiReadItem, ProjectedItem, ProjectedReadItem, ReadItem, ReadResultItem } from "../shared/types.js";
+import type { GsiReadItem, ProjectedItem, ProjectedReadItem, QueryItemsOptions, ReadItem, ReadResultItem } from "../shared/types.js";
 import type { BatchGetItemResult } from "../shared/batch-api-types.js";
 import { fokosErrorWith } from "../../test/errors-matchers.js";
 import { attachRouting } from "../sharding/envelope.js";
@@ -1461,6 +1461,91 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 			expect(new Set(got.map(String)).size).toBe(got.length);
 		});
 
+		it("starts each sub-query after its own exclusiveStartKey, on each page", async () => {
+			const db = makeDB();
+			for (const hashKey of ["alice", "bob"]) {
+				for (const sortKey of [undefined, "a", "b1", "b2", "b3", "c"]) {
+					await db.putItem({ hashKey, sortKey, data: "x" });
+				}
+			}
+			const queries: QueryItemsOptions["queries"] = [
+				{ hashKey: "alice", exclusiveStartKey: { sortKey: "a" } },
+				// Nothing is left of these two queries, so the page skips them.
+				{ hashKey: "alice", sortKeyCondition: { op: "eq", value: "c" }, exclusiveStartKey: { sortKey: "c" } },
+				{ hashKey: "alice", sortKeyCondition: { op: "lt", value: "b" }, scanIndexForward: false, exclusiveStartKey: {} },
+				{
+					hashKey: "bob",
+					sortKeyCondition: { op: "begins_with", prefix: "b" },
+					scanIndexForward: false,
+					exclusiveStartKey: { sortKey: "b3" },
+				},
+				// The start key can name no item. An absent sort key is the key of the item with no sort key.
+				{ hashKey: "bob", sortKeyCondition: { op: "lte", value: "b1" }, exclusiveStartKey: {} },
+			];
+			const expected = ["b1", "b2", "b3", "c", "b2", "b1", "a", "b1"];
+			expect(sksOf(await db.queryItems({ queries }))).toEqual(expected);
+
+			for (const limit of [1, 3, 4]) {
+				const got: Array<string | Uint8Array | undefined> = [];
+				let cursor: string | undefined;
+				do {
+					const page = await db.queryItems({ queries, limit, cursor });
+					got.push(...sksOf(page));
+					cursor = page.cursor;
+				} while (cursor !== undefined);
+				expect(got).toEqual(expected);
+			}
+			// The start keys are part of the queries that the cursor continues.
+			const { cursor } = await db.queryItems({ queries, limit: 1 });
+			await expect(
+				db.queryItems({ queries: queries.map((q) => ({ ...q, exclusiveStartKey: undefined })), limit: 1, cursor }),
+			).rejects.toThrow(fokosErrorWith("cursor_fingerprint_mismatch"));
+		});
+
+		it("refuses a start key that is not valid for its query, before any call", async () => {
+			const db = makeDB();
+			await db.putItem({ hashKey: "k", sortKey: "b", data: "x" });
+			const query = (q: Omit<QueryItemsOptions["queries"][number], "hashKey">) => db.queryItems({ queries: [{ hashKey: "k", ...q }] });
+			const spy = vi.spyOn(FokosDBPartitionDO.prototype, "apiQueryItems");
+			try {
+				for (const scanIndexForward of [true, false]) {
+					for (const sortKey of [undefined, "a", "c"]) {
+						await expect(
+							query({ sortKeyCondition: { op: "eq", value: "b" }, scanIndexForward, exclusiveStartKey: { sortKey } }),
+						).rejects.toThrow(fokosErrorWith("query_start_key_outside_query"));
+					}
+				}
+				// A key that is equal to an exclusive bound does not match the condition.
+				for (const sortKeyCondition of [
+					{ op: "gt", value: "b" },
+					{ op: "lt", value: "b" },
+					{ op: "begins_with", prefix: "a" },
+				] as const) {
+					await expect(query({ sortKeyCondition, exclusiveStartKey: { sortKey: "b" } })).rejects.toThrow(
+						fokosErrorWith("query_start_key_outside_query"),
+					);
+				}
+				await expect(query({ exclusiveStartKey: { sortKey: "" } })).rejects.toThrow(fokosErrorWith("sort_key_empty"));
+				// The types refuse base keys on a table query. A JavaScript caller gets an error.
+				const withBaseKey = { sortKey: "a", baseHashKey: "k" } as { sortKey: string };
+				for (const notAKey of [withBaseKey, null, "a"] as Array<{ sortKey: string }>) {
+					await expect(query({ exclusiveStartKey: notAKey })).rejects.toThrow(fokosErrorWith("query_start_key_invalid"));
+				}
+				// A returned item is a start key, but only for a query of its hash key.
+				const ofAnotherHashKey = { hashKey: "other", sortKey: "a" };
+				await expect(query({ exclusiveStartKey: ofAnotherHashKey })).rejects.toThrow(fokosErrorWith("query_start_key_invalid"));
+				await expect(
+					query({ sortKeyCondition: { op: "between", lower: "c", upper: "a" }, exclusiveStartKey: { sortKey: "b" } }),
+				).rejects.toThrow(fokosErrorWith("query_start_key_outside_query"));
+				expect(spy).not.toHaveBeenCalled();
+			} finally {
+				spy.mockRestore();
+			}
+			expect(sksOf(await query({ exclusiveStartKey: { hashKey: undefined, sortKey: "a" } as { sortKey: string } }))).toEqual(["b"]);
+			const { items } = await query({ sortKeyCondition: { op: "eq", value: "b" } });
+			expect(sksOf(await query({ exclusiveStartKey: items[0] as { sortKey: string } }))).toEqual([]);
+		});
+
 		it("returns no item when no key can be between the two bounds", async () => {
 			const db = makeDB();
 			await db.putItem({ hashKey: "k", sortKey: Uint8Array.of(1), data: "x" });
@@ -1703,6 +1788,7 @@ describe.each(["PARTITION_DO", "CUSTOM_PARTITION_DO"] as const)("FokosDB over %s
 					() => db.transactWriteItems({ items: [{ ...key, operation: "put", data: "v" }] }),
 					() => db.queryItems({ queries: [{ hashKey: bad }] }),
 					() => db.queryItems({ queries: [{ hashKey: "hk", sortKeyCondition: { op: "gte", value: bad } }] }),
+					() => db.queryItems({ queries: [{ hashKey: "hk", exclusiveStartKey: { sortKey: bad } }] }),
 					() => db.scanItems({ exclusiveStartKey: key }),
 				];
 				for (const call of calls) {

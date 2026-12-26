@@ -2,6 +2,7 @@ import { KeyCodec } from "../../sharding/key-codec.js";
 import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import type { SkInterval } from "../../protocol/fokosdb/items.js";
 import type { SortKeyCondition } from "../types.js";
+import { FokosValidationError, VALIDATION_CODES } from "../errors.js";
 import { hashKeyInterval } from "../../sharding/storage-position.js";
 import type { FokosStorageInterval } from "../../sharding/runtime-types.js";
 
@@ -44,6 +45,22 @@ export function normalizeSkInterval(sort: SortKeyCondition | undefined, encode: 
 				upper: sort.upper ? { value: encode(sort.upper.value), inclusive: sort.upper.inclusive } : undefined,
 			};
 	}
+}
+
+/**
+ * The part of `interval` strictly after `key` in the read direction. It can be empty. Throws when `key` is
+ * outside `interval`.
+ */
+export function skIntervalAfter(interval: SkInterval, key: KeyBytes, direction: "asc" | "desc"): SkInterval {
+	const { lower, upper } = interval;
+	const { start, end } = halfOpenBounds(interval);
+	if ((start && KeyCodec.compare(key, start) < 0) || (end && KeyCodec.compare(key, end) >= 0)) {
+		throw new FokosValidationError(VALIDATION_CODES.query_start_key_outside_query, {
+			message: "exclusiveStartKey does not match the sortKeyCondition of its query",
+		});
+	}
+	const bound = { value: key, inclusive: false };
+	return direction === "asc" ? { lower: bound, upper } : { lower, upper: bound };
 }
 
 /**

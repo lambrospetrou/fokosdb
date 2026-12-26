@@ -17,6 +17,7 @@ import {
 	type DeleteItemOptions,
 	type EncodedItemData,
 	type GetItemOptions,
+	type GsiScanItemsOptions,
 	type ItemKey,
 	type ProjectedReadItem,
 	type PutItemOptions,
@@ -102,9 +103,9 @@ import {
 	MAX_RESPONSE_BYTES_PER_PAGE,
 	QueryPageBudget,
 } from "./query/page-budget.js";
-import { isEmptySkInterval, normalizeSkInterval } from "./query/sort-key-interval.js";
+import { isEmptySkInterval, normalizeSkInterval, skIntervalAfter } from "./query/sort-key-interval.js";
 import { gsiSkInterval } from "./gsi/query.js";
-import { decodeGsiSortKey } from "./gsi/sort-key.js";
+import { decodeGsiSortKey, gsiItemSortKey } from "./gsi/sort-key.js";
 import { validateConditionExpression, validateProjectionExpression, validateUpdateExpression } from "./expression/semantic.js";
 import type { ConditionExpression, ProjectedWireRow, ProjectionExpression } from "../protocol/fokosdb/expressions.js";
 import { projectedItemFromWireRow } from "./expression/projection.js";
@@ -347,6 +348,45 @@ function gsiKeys(physicalSk: KeyBytes): { sortKey?: SortKey; baseHashKey: HashKe
 		baseHashKey: KeyCodec.decode(baseHK),
 		...(baseSK.length === 0 ? {} : { baseSortKey: KeyCodec.decode(baseSK) }),
 	};
+}
+
+type StartKey = Partial<NonNullable<GsiScanItemsOptions["exclusiveStartKey"]>>;
+
+/**
+ * The encoded key of the `exclusiveStartKey` of a scan, or of a query of `queryHashKey`. A GSI start key names
+ * its position in the GSI: the stored GSI sort key. Without its base keys, that position is before all the
+ * entries with its GSI keys. A descending query would then skip all of them, so a query needs the base keys.
+ * A scan is ascending only.
+ */
+export function encodeStartKey(key: StartKey, limits: FokosDBLimits, gsi: boolean, queryHashKey?: HashKey): { hk: KeyBytes; sk: KeyBytes } {
+	const isQuery = queryHashKey !== undefined;
+	const invalid = (message: string) =>
+		new FokosValidationError(isQuery ? VALIDATION_CODES.query_start_key_invalid : VALIDATION_CODES.scan_start_key_invalid, { message });
+	if (typeof key !== "object" || key === null) {
+		throw invalid("exclusiveStartKey must be an object");
+	}
+	const { hashKey = queryHashKey!, sortKey, baseHashKey, baseSortKey } = key;
+	if (!gsi && (baseHashKey !== undefined || baseSortKey !== undefined)) {
+		throw invalid("exclusiveStartKey of a table has no baseHashKey or baseSortKey");
+	}
+	if (gsi && baseHashKey === undefined && (isQuery || baseSortKey !== undefined)) {
+		throw invalid("exclusiveStartKey needs baseHashKey");
+	}
+	validateItemKeys(hashKey, sortKey);
+	const hk = encodeHashKey(hashKey, limits);
+	// A returned item is a valid start key, so the start key of a query can have a hash key too.
+	if (isQuery && KeyCodec.compare(hk, encodeHashKey(queryHashKey, limits)) !== 0) {
+		throw invalid("exclusiveStartKey must have the hashKey of its query");
+	}
+	const sk = encodeSortKey(sortKey, limits);
+	if (!gsi) {
+		return { hk, sk };
+	}
+	if (baseHashKey !== undefined) {
+		validateItemKeys(baseHashKey, baseSortKey);
+	}
+	const baseHk = baseHashKey === undefined ? KeyCodec.encodeOptional(undefined) : encodeHashKey(baseHashKey, limits);
+	return { hk, sk: gsiItemSortKey(sk, baseHk, encodeSortKey(baseSortKey, limits)) };
 }
 
 /**
@@ -753,7 +793,12 @@ export function* queryItemsSteps(
 		// item keys, and `begins_with: ""` is a legitimate "everything" query.
 		validateItemKeys(q.hashKey);
 		const hashKey = encodeHashKey(q.hashKey, limits);
-		const interval = (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits));
+		let interval = (gsi ? gsiSkInterval : normalizeSkInterval)(q.sortKeyCondition, (k) => encodeSortBound(k, limits));
+		if (q.exclusiveStartKey !== undefined) {
+			// The start key narrows the interval, and it is not the cursor of the partition call: the cursor
+			// replaces a bound of the interval, and the start keys of later queries must stay in each page.
+			interval = skIntervalAfter(interval, encodeStartKey(q.exclusiveStartKey, limits, gsi, q.hashKey).sk, direction);
+		}
 		return { hashKey, interval: isEmptySkInterval(interval) ? null : interval, direction };
 	});
 	const fingerprint = computeCursorFingerprint(normalizedQueries);

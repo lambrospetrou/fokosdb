@@ -357,6 +357,13 @@ describe("custom operations after a repartition", () => {
 				{ op: "getItem", args: { hashKey: "alice", sortKey: boundary }, catch: true },
 				{ op: "queryItems", args: { queries: [{ hashKey: "alice" }], select: "count" }, catch: true },
 				{ op: "queryItems", args: { queries: [{ hashKey: "alice", sortKeyCondition: { op: "lt", value: boundary } }], select: "count" } },
+				{
+					op: "queryItems",
+					args: {
+						queries: [{ hashKey: "alice", sortKeyCondition: { op: "lt", value: boundary }, exclusiveStartKey: { sortKey: owned[0] } }],
+						select: "count",
+					},
+				},
 			],
 		);
 		expect(results).toMatchObject([
@@ -367,6 +374,7 @@ describe("custom operations after a repartition", () => {
 			{ error: { code: "custom_operation_key_not_owned" } },
 			{ error: { code: "custom_operation_key_not_owned" } },
 			{ ok: { count: owned.length } },
+			{ ok: { count: owned.length - 1 } },
 		]);
 	});
 

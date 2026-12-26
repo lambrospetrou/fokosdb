@@ -12,6 +12,7 @@ import type { FokosDB } from "../../src/client/db.js";
 import type { QueryItemsOptions, SortKeyCondition } from "../../src/shared/types.js";
 import { arbItemData, makeTestDB, prefixHashKey, propertyRuns, type ItemData } from "./harness.js";
 import {
+	arbWithStartKey,
 	expectDrainedAnswer,
 	expectedAnswer,
 	itemId,
@@ -109,7 +110,7 @@ const arbQuery: fc.Arbitrary<Query> = fc.record({
 // position a cursor must resume from exactly. `maxResponseBytes: 1` also holds the page to the one
 // item that the oversized-first-item rule always admits.
 const arbRequest = fc.record({
-	queries: fc.array(arbQuery, { minLength: 1, maxLength: 3 }),
+	queries: fc.array(arbWithStartKey(arbQuery, fc.oneof(arbSortKey, arbBound)), { minLength: 1, maxLength: 3 }),
 	limit: fc.oneof({ arbitrary: fc.constant(undefined), weight: 1 }, { arbitrary: fc.constantFrom(1, 2, 3, 7), weight: 3 }),
 	maxResponseBytes: fc.oneof({ arbitrary: fc.constant(undefined), weight: 1 }, { arbitrary: fc.constantFrom(1, 64, 4096), weight: 3 }),
 });

@@ -19,7 +19,7 @@ import type { FokosMeta } from "../protocol/fokosdb/meta.js";
 import type { HashKey, SortKey } from "../protocol/fokosdb/items.js";
 import { resolveRetryOptions, type FokosDBRetryOptions } from "./db.js";
 
-type QuerySpec = QueryItemsOptions["queries"][number];
+type QuerySpec = Omit<QueryItemsOptions["queries"][number], "exclusiveStartKey">;
 
 /**
  * Client-side helpers for `FokosDB`. The request builders send no RPC. The retry helpers send requests

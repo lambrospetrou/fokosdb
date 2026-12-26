@@ -1,6 +1,6 @@
 # RFC — `queryItems` pagination with keys: `exclusiveStartKey` and `lastEvaluatedKey`
 
-**State:** Draft
+**State:** Superseded by `docs/agent-plans/2026-12-26-query-items-start-key.md`. `cursor` stays the way to continue a page.
 **Date:** 2026-11-21
 **Author:** Lambros
 
