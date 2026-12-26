@@ -28,7 +28,7 @@ import { KeyCodec } from "../sharding/key-codec.js";
 import type { KeyBytes, RoutingHash } from "../protocol/sharding/keys.js";
 import { PartitionIdHelper, resolveRangePartitionContext } from "../sharding/partition-id.js";
 import { FokosRouter } from "../sharding/router.js";
-import { FOKOS_KV_KEYS } from "../sharding/sharding-store.js";
+import { FOKOS_KV_KEYS, FokosShardingStore } from "../sharding/sharding-store.js";
 import { IDEMPOTENCY_WINDOW_MS, MAX_CONDITION_CHECK_IMAGE_BYTES_PER_TX } from "../shared/transaction-limits.js";
 import { DEFAULT_COORDINATOR_CONFIG } from "./host-config.js";
 import { hashTransactionOperations } from "../shared/transaction-idempotency.js";
@@ -558,9 +558,7 @@ describe("FokosDBTransactionCoordinatorDO - participant resolution", () => {
 			});
 
 			const { next_recovery_at } = state.storage.sql.exec<{ next_recovery_at: number }>(`SELECT next_recovery_at FROM tc_state`).one();
-			expect(state.storage.kv.get<Record<string, { nextRunAt: number }>>(FOKOS_KV_KEYS.JOBS)?.tx_recovery?.nextRunAt).toBe(
-				next_recovery_at,
-			);
+			expect(new FokosShardingStore(state.storage).getJobs().tx_recovery?.nextRunAt).toBe(next_recovery_at);
 		});
 	});
 
@@ -764,9 +762,7 @@ describe("FokosDBTransactionCoordinatorDO - bounded transaction storage", () => 
 			await expect(tc.recoverTransactionLocal(P(tc), TX_ID)).resolves.toEqual({ state: "driving" });
 
 			expect(recover).not.toHaveBeenCalled();
-			expect(state.storage.kv.get<Record<string, { nextRunAt: number }>>(FOKOS_KV_KEYS.JOBS)?.tx_recovery?.nextRunAt).toBeLessThanOrEqual(
-				now,
-			);
+			expect(new FokosShardingStore(state.storage).getJobs().tx_recovery?.nextRunAt).toBeLessThanOrEqual(now);
 		});
 	});
 

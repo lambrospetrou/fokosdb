@@ -62,7 +62,10 @@ describe("FokosDBMaterializationDO — push targets", () => {
 		expect(senders).toEqual(senders.map(() => ({ tableName, targetId: "sink" })));
 		expect(await materializationState(mat)).toMatchObject({
 			targets: [{ target_id: "sink", kind: "push_sink", epoch: 1, is_batch_open: 0 }],
-			storedTargets: [{ kind: "push_sink", targetId: "sink", binding: "PUSH_SINK_DO", method: "push", objectName: "sink" }],
+			storedTargets: {
+				schema: 1,
+				targets: [{ kind: "push_sink", targetId: "sink", binding: "PUSH_SINK_DO", method: "push", objectName: "sink" }],
+			},
 		});
 	});
 

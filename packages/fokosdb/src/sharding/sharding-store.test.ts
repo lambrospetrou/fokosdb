@@ -5,6 +5,7 @@ import { testPartitionStub } from "../../test/stub-helpers.js";
 import { KeyCodec } from "./key-codec.js";
 import { fokosErrorWith, invariantFailure } from "../../test/errors-matchers.js";
 import { asRoutingHash } from "./hash-primitives.js";
+import { HashTopology } from "./hash-topology.js";
 import { FOKOS_KV_KEYS, FokosShardingStore, type FokosShardingStoreOptions } from "./sharding-store.js";
 import { DEFAULT_RUNTIME_CONFIG } from "./runtime-config.js";
 
@@ -297,6 +298,7 @@ describe("FokosShardingStore - KV records", () => {
 			expect(store.getJobs()).toEqual({});
 			store.putJobs({ stale_tx_recovery: { nextRunAt: 5 } });
 			expect(store.getJobs()).toEqual({ stale_tx_recovery: { nextRunAt: 5 } });
+			expect(state.storage.kv.get(FOKOS_KV_KEYS.JOBS)).toEqual({ schema: 1, jobs: { stale_tx_recovery: { nextRunAt: 5 } } });
 			store.putJobs({});
 			expect(state.storage.kv.get(FOKOS_KV_KEYS.JOBS)).toBeUndefined();
 
@@ -320,7 +322,7 @@ describe("FokosShardingStore - KV records", () => {
 		});
 	});
 
-	it("refuses an identity, an import record, or a plan head with a schema that it does not know", async () => {
+	it("refuses each stored record with a schema that it does not know", async () => {
 		await withStore((store, state) => {
 			const planKey = FOKOS_KV_KEYS.planHead("r1");
 			state.storage.kv.put(FOKOS_KV_KEYS.IDENTITY, { schema: 2 });
@@ -336,6 +338,28 @@ describe("FokosShardingStore - KV records", () => {
 			expect(() => store.getPlanHead("r1")).toThrow(
 				fokosErrorWith("stored_record_schema_unknown", { key: planKey, schema: 2, expected: 1 }),
 			);
+
+			store.putPolicy({ rangeConfig: { rangeSplitN: 2, rangeAncestors: { fromRoot: 1, fromLeaf: 1 } }, policy: {}, policyVersion: 1 });
+			expect(store.getPolicy()).toMatchObject({ policyVersion: 1 });
+			state.storage.kv.put(FOKOS_KV_KEYS.POLICY, { ...state.storage.kv.get<object>(FOKOS_KV_KEYS.POLICY), schema: 2 });
+			expect(() => store.getPolicy()).toThrow(
+				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.POLICY, schema: 2, expected: 1 }),
+			);
+
+			state.storage.kv.put(FOKOS_KV_KEYS.JOBS, { schema: 2, jobs: {} });
+			expect(() => store.getJobs()).toThrow(
+				fokosErrorWith("stored_record_schema_unknown", { key: FOKOS_KV_KEYS.JOBS, schema: 2, expected: 1 }),
+			);
+		});
+	});
+
+	it("ignores a stored hash arena with a schema that it does not know", async () => {
+		await withStore((store, state) => {
+			const snapshot = HashTopology.create(1, 2, 0).toSnapshot();
+			store.putHashArena(snapshot);
+			expect(store.getHashArena()).toEqual({ schema: 1, ...snapshot });
+			state.storage.kv.put(FOKOS_KV_KEYS.HASH_ARENA, { ...snapshot, schema: 2 });
+			expect(store.getHashArena()).toBeUndefined();
 		});
 	});
 

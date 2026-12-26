@@ -9,6 +9,7 @@ import type { LatestImage } from "../../protocol/fokosdb/materialization.js";
 import { routingHashFor } from "../../../test/routing-hash.js";
 import { itemFacts, LATEST_ITEMS_MODEL, maxItemEstimate, NO_FACTS } from "../../shared/partition/item-size.js";
 import { addFacts } from "../../shared/partition/item-stats.js";
+import { fokosErrorWith } from "../../../test/errors-matchers.js";
 
 /** The routingHash of a hash key, as the partition stores it. */
 const P = (hk: Parameters<typeof routingHashFor>[0]) => routingHashFor(hk);
@@ -610,6 +611,28 @@ describe("MaterializationStore — the cleanup of a promoted routingHash", () =>
 			expect(sql.exec(`SELECT item_id FROM latest_items`).toArray()).toEqual([{ item_id: otherId }]);
 			for (const table of ["change_positions", "target_retry", "target_index_keys"]) {
 				expect(linked(table)).toEqual([{ item_id: otherId }]);
+			}
+		});
+	});
+});
+
+describe("MaterializationStore — stored records", () => {
+	it("refuses a target list or cursor snapshots with a schema that it does not know", async () => {
+		await withStore(({ store, state }) => {
+			const kv = state.storage.kv;
+			const targets = [{ kind: "push_sink" as const, targetId: "sink", binding: "PUSH_SINK_DO", method: "push", objectName: "sink" }];
+			store.storeTargets(targets);
+			store.storeCursorSnapshot(P(kb("hot")));
+			expect(store.storedTargets()).toEqual(targets);
+			expect(store.cursorSnapshot(P(kb("hot")))).toEqual(new Map([["sink", 0]]));
+
+			for (const [key, read] of [
+				["__fokosdb/mat/targets", () => store.storedTargets()],
+				["__fokosdb/mat/cursor_snapshots", () => store.cursorSnapshot(P(kb("hot")))],
+			] as const) {
+				expect(kv.get(key)).toMatchObject({ schema: 1 });
+				kv.put(key, { ...kv.get<object>(key), schema: 2 });
+				expect(read).toThrow(fokosErrorWith("stored_record_schema_unknown", { key, schema: 2, expected: 1 }));
 			}
 		});
 	});
