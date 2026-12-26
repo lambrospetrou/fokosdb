@@ -287,6 +287,46 @@ describe("http-api example worker", () => {
 		expect(body.meta.rowsReturned).toBe(3);
 	});
 
+	it("deleteItemsByQuery deletes the matches of the filter, one page for each request", async () => {
+		const table = `t-${crypto.randomUUID()}`;
+		const items = ["a", "b", "a", "a"].map((data, i) => ({ operation: "put", hashKey: "dq", sortKey: `s${i}`, data }));
+		expect((await rpc(table, "batchWriteItems", { items })).status).toBe(200);
+		const body = {
+			queries: [{ hashKey: "dq", sortKeyCondition: { op: "gte", value: "s1" } }],
+			filter: { op: "eq", args: [{ ref: "data" }, { val: "a" }] },
+			limit: 2,
+		};
+
+		const first = await rpc(table, "deleteItemsByQuery", body);
+		expect(first.status).toBe(200);
+		const page = (await first.json()) as { cursor: string };
+		expect(page).toEqual({ deletedCount: 1, scannedCount: 2, cursor: expect.any(String), meta: expect.anything() });
+
+		const last = await rpc(table, "deleteItemsByQuery", { ...body, cursor: page.cursor });
+		expect(await last.json()).toEqual({ deletedCount: 1, scannedCount: 1, meta: expect.anything() });
+
+		const left = await rpc(table, "queryItems", { queries: [{ hashKey: "dq" }] });
+		expect(await left.json()).toMatchObject({ items: [{ sortKey: "s0" }, { sortKey: "s1" }] });
+	});
+
+	it("deleteItemsByQuery refuses an unknown field as 400, and deletes nothing", async () => {
+		const table = `t-${crypto.randomUUID()}`;
+		expect((await rpc(table, "putItem", { hashKey: "dq", sortKey: "s1", data: "v" })).status).toBe(200);
+		const filter = { op: "eq", args: [{ ref: "data" }, { val: "x" }] };
+		for (const body of [
+			{ queries: [{ hashKey: "dq" }], condition: filter },
+			{ queries: [{ hashKey: "dq" }], filter: null },
+			{ queries: [{ hashKey: "dq" }], partitionOptions: { rootTreeN: 3 } },
+			{ queries: [{ hashKey: "dq", sortkeyCondition: { op: "eq", value: "s0" } }] },
+			{ queries: [{ hashKey: "dq", sortKeyCondition: { op: "range", lowr: { value: "s2", inclusive: true } } }] },
+			{ queries: [{ hashKey: "dq", sortKeyCondition: { op: "range", lower: { value: "s1", inclusive: true }, upper: null } }] },
+		]) {
+			expect((await rpc(table, "deleteItemsByQuery", body)).status).toBe(400);
+		}
+		const left = await rpc(table, "queryItems", { queries: [{ hashKey: "dq" }], select: "count" });
+		expect(await left.json()).toMatchObject({ count: 1 });
+	});
+
 	it("accepts a boundaryRestriction, and reports one that the client refuses as 400", async () => {
 		const table = `t-${crypto.randomUUID()}`;
 		const put = async (rangeSplitConditions: unknown) =>

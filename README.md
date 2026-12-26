@@ -215,7 +215,7 @@ npx wrangler dev
 ## Features
 
 - **Strong consistency.** FokosDB stores each item, identified by a hash key and an optional sort key, in one partition. Each read and each write of that item is strongly consistent.
-- **All the item operations you need.** Use `putItem`, `getItem`, `deleteItem`, and `updateItem` for one item, and `batchGetItems` and `batchWriteItems` for up to 1,000 items (24 MiB) in one call. Use `queryItems` to read the items of a hash key in sort-key order, or `scanItems` to walk through all the items, and set `ttlAt` to delete an item automatically. An update can set, extend, or remove the TTL with an expression, for example `{ action: "set", target: { ref: "ttlAt" }, value: { fn: "+", args: [{ ref: "ttlAt" }, { val: 3600 }] } }`.
+- **All the item operations you need.** Use `putItem`, `getItem`, `deleteItem`, and `updateItem` for one item, and `batchGetItems` and `batchWriteItems` for up to 1,000 items (24 MiB) in one call. Use `queryItems` to read the items of a hash key in sort-key order, or `scanItems` to walk through all the items. Use `deleteItemsByQuery` to delete the items that match a query and a filter, one page for each call, or `FokosDBStd.deleteAllByQuery` to delete all of them, and set `ttlAt` to delete an item automatically. An update can set, extend, or remove the TTL with an expression, for example `{ action: "set", target: { ref: "ttlAt" }, value: { fn: "+", args: [{ ref: "ttlAt" }, { val: 3600 }] } }`.
 - **Expressions with the power of SQLite.** Conditions, updates, query filters, and projections read any JSON path of an item. They use arithmetic, `LIKE`, `GLOB`, `IIF`, `COALESCE`, and the other SQLite string and math functions. The partition runs each expression as SQL, next to the data.
 - **ACID transactions across partitions.** `transactWriteItems` writes items in different partitions atomically, with the two-phase commit of the DynamoDB papers. `transactGetItems` reads them as one consistent snapshot. A client request token makes a retry safe.
 - **Ordered operations on one item.** With `executionMode: "ordered_per_item"`, one transaction can write the same item more than one time, in the order that you give. DynamoDB does not let you do this.
@@ -391,7 +391,6 @@ The code has `FIXME` and `TODO` items as well, so check those periodically too.
 ### Features
 
 - Implement wire protocol versioning to enable proper backwards compatible releases.
-- Batch delete items by prefix.
 - Query items in a consistent snapshot across pages.
 - Batch update items operation.
 - Allow online configuration (adding/removing/changing) global eventual indexes (DynamoDB GSIs) and push targets.

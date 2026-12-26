@@ -5,18 +5,18 @@ import type { CounterOps } from "./counters/operations.js";
 /** The Hono environment of the `/api` routes. */
 export type AppEnv = { Bindings: Env; Variables: { dbItemMeta?: object } };
 
-const SplitConditionsSchema = v.object({
+const SplitConditionsSchema = v.strictObject({
 	maxSizeMb: v.optional(v.number()),
 });
 
 /** The delimiter is a string only, because JSON has no byte array. */
-const RangeSplitConditionsSchema = v.object({
+const RangeSplitConditionsSchema = v.strictObject({
 	...SplitConditionsSchema.entries,
-	boundaryRestriction: v.optional(v.object({ kind: v.literal("delimiter"), delimiter: v.string(), depth: v.number() })),
+	boundaryRestriction: v.optional(v.strictObject({ kind: v.literal("delimiter"), delimiter: v.string(), depth: v.number() })),
 });
 
 export const PartitionOptionsSchema = v.optional(
-	v.object({
+	v.strictObject({
 		rootTreesN: v.optional(v.number()),
 		hashSplitN: v.optional(v.number()),
 		rangeSplitN: v.optional(v.number()),

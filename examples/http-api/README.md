@@ -58,13 +58,13 @@ the sharding demo uses. `src/demo2/` holds them.
 
 ## HTTP surface
 
-| Method   | Path                             | Purpose                                                                                                                                      |
-| -------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/api/hello/:name`               | Health check behind the auth middleware                                                                                                      |
-| `POST`   | `/api/rpc/:tableName/:rpcAction` | `putItem`, `getItem`, `deleteItem`, `updateItem`, `queryItems`, `batchGetItems`, `batchWriteItems`, `transactWriteItems`, `transactGetItems` |
-| `DELETE` | `/api/databases/:tableName`      | Destroy every partition of a table                                                                                                           |
-| `GET`    | `/api/demo2/:demo/topology`      | The partition tree of one sharding demo (`demo1` or `demo2`)                                                                                 |
-| `POST`   | `/api/demo2/:demo/:action`       | One control-panel action of one sharding demo                                                                                                |
+| Method   | Path                             | Purpose                                                                                                                                                            |
+| -------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`    | `/api/hello/:name`               | Health check behind the auth middleware                                                                                                                            |
+| `POST`   | `/api/rpc/:tableName/:rpcAction` | `putItem`, `getItem`, `deleteItem`, `updateItem`, `queryItems`, `deleteItemsByQuery`, `batchGetItems`, `batchWriteItems`, `transactWriteItems`, `transactGetItems` |
+| `DELETE` | `/api/databases/:tableName`      | Destroy every partition of a table                                                                                                                                 |
+| `GET`    | `/api/demo2/:demo/topology`      | The partition tree of one sharding demo (`demo1` or `demo2`)                                                                                                       |
+| `POST`   | `/api/demo2/:demo/:action`       | One control-panel action of one sharding demo                                                                                                                      |
 
 `public/demo/` and `public/demo2/` are the two demo UIs. Wrangler serves them as static assets at
 `/demo/` and `/demo2/`.
@@ -89,6 +89,23 @@ partition when it can:
 
 Send the same `partitionOptions` with each request of a table. The example gives no `policyVersion`, so a partition keeps
 the split options that it already stores. Thus give `boundaryRestriction` from the first request of a table.
+
+One `deleteItemsByQuery` request deletes one page:
+
+```json
+{
+	"queries": [{ "hashKey": "user#1", "sortKeyCondition": { "op": "begins_with", "prefix": "event#" } }],
+	"filter": { "op": "eq", "args": [{ "ref": "data" }, { "val": "done" }] },
+	"limit": 1000
+}
+```
+
+- While a `200` response has a `cursor`, send the same body again with that `cursor`. The job is complete only when a
+  `200` response has no `cursor`. When an error response has `retryable: true`, wait and send the same body again.
+- Without a `filter`, the request deletes each item that `queries` select. A body with an unknown field gets a `400`, so
+  that a misspelled `filter` deletes nothing.
+- A `path` of a filter reads JSON items only. The puts of this API store `data` as text, so each `path` of such an item is
+  absent. A comparison with an absent `path` is false, but a `not` or a `not_exists` then accepts the item.
 
 Every request needs an `x-fokos-secret-token` header matching one of `FOKOS_API_TOKENS`.
 

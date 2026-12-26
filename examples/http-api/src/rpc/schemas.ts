@@ -205,29 +205,43 @@ export const BatchWriteItemsBodySchema = v.object({
 
 // FIXME: the HTTP API only accepts string keys; support Uint8Array (binary) keys via a
 // keyEncoding discriminator or base64-encoded binary form.
-const SortKeyConditionSchema = v.union([
-	v.object({ op: v.literal("eq"), value: v.string() }),
-	v.object({ op: v.union([v.literal("lt"), v.literal("lte"), v.literal("gt"), v.literal("gte")]), value: v.string() }),
-	v.object({ op: v.literal("between"), lower: v.string(), upper: v.string() }),
-	v.object({ op: v.literal("begins_with"), prefix: v.string() }),
-	v.object({
-		op: v.literal("range"),
-		lower: v.optional(v.object({ value: v.string(), inclusive: v.boolean() })),
-		upper: v.optional(v.object({ value: v.string(), inclusive: v.boolean() })),
-	}),
+
+// `strictObject` refuses an unknown field. `v.object` drops it, so a misspelled bound would silently
+// select more items, and a delete would then delete them.
+const SortKeyBoundSchema = v.strictObject({ value: v.string(), inclusive: v.boolean() });
+const SortKeyConditionSchema = v.variant("op", [
+	v.strictObject({ op: v.picklist(["eq", "lt", "lte", "gt", "gte"]), value: v.string() }),
+	v.strictObject({ op: v.literal("between"), lower: v.string(), upper: v.string() }),
+	v.strictObject({ op: v.literal("begins_with"), prefix: v.string() }),
+	v.strictObject({ op: v.literal("range"), lower: v.optional(SortKeyBoundSchema), upper: v.optional(SortKeyBoundSchema) }),
 ]);
+const QueriesSchema = v.array(
+	v.strictObject({
+		hashKey: v.string(),
+		sortKeyCondition: v.optional(SortKeyConditionSchema),
+		scanIndexForward: v.optional(v.boolean()),
+	}),
+);
 
 const PositiveIntSchema = v.pipe(v.number(), v.integer(), v.minValue(1));
 
 export const QueryItemsBodySchema = v.object({
-	queries: v.array(
-		v.object({ hashKey: v.string(), sortKeyCondition: v.optional(SortKeyConditionSchema), scanIndexForward: v.optional(v.boolean()) }),
-	),
+	queries: QueriesSchema,
 	limit: v.optional(PositiveIntSchema),
 	maxResponseBytes: v.optional(PositiveIntSchema),
 	cursor: v.optional(v.string()),
 	select: v.optional(v.union([v.literal("projection"), v.literal("count")])),
 	filter: v.optional(ConditionExpressionSchema),
 	projection: v.optional(v.array(ProjectionEntrySchema)),
+	partitionOptions: PartitionOptionsSchema,
+});
+
+// One page of a delete. `strictObject` is important here: without it, a body with a misspelled `filter`
+// would delete each item that `queries` select.
+export const DeleteItemsByQueryBodySchema = v.strictObject({
+	queries: QueriesSchema,
+	filter: v.optional(ConditionExpressionSchema),
+	limit: v.optional(PositiveIntSchema),
+	cursor: v.optional(v.string()),
 	partitionOptions: PartitionOptionsSchema,
 });

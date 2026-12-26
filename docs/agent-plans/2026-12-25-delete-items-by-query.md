@@ -1,9 +1,9 @@
 # RFC — `deleteItemsByQuery`: delete the items that a query selects
 
-**State:** Draft
+**State:** Implemented
 **Date:** 2026-12-25
 **Author:** Lambros Petrou
-**Status:** M1, M2 and M3 are built.
+**Status:** All milestones are built.
 
 ## Table of contents
 

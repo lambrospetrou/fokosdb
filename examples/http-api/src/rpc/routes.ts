@@ -6,6 +6,7 @@ import {
 	BatchGetItemsBodySchema,
 	BatchWriteItemsBodySchema,
 	DeleteItemBodySchema,
+	DeleteItemsByQueryBodySchema,
 	GetItemBodySchema,
 	PutItemBodySchema,
 	QueryItemsBodySchema,
@@ -97,6 +98,12 @@ rpcRoutes.post("/:tableName/:rpcAction", async (c) => {
 			const result = await makeFokosDB(c.env, tableName, partitionOptions).queryItems(opts);
 			c.set("dbItemMeta", result.meta);
 			return c.json(serializeQueryItemsResult(result));
+		}
+		case "deleteItemsByQuery": {
+			const { partitionOptions, ...opts } = parseBody(DeleteItemsByQueryBodySchema);
+			const result = await makeFokosDB(c.env, tableName, partitionOptions).deleteItemsByQuery(opts);
+			c.set("dbItemMeta", result.meta);
+			return c.json(result);
 		}
 		default:
 			throw new HTTPException(404, { message: `Unknown rpcAction: ${rpcAction}` });
