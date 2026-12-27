@@ -28,7 +28,8 @@ const BINARY_TAG = 0xff;
 // state, so sharing one instance is safe and saves a per-call allocation. (We never use the stateful
 // encodeInto/streaming-decode modes.)
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+// `ignoreBOM` keeps a U+FEFF at the start of a key.
+const textDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 /**
  * Trusted, zero-cost re-brand of an already-encoded buffer to `KeyBytes`. No copy, no validation.
