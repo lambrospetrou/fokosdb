@@ -32,7 +32,6 @@ import type { GraphGetOk, GraphNotRun, GraphQueryOk, GraphSkipped, GraphTransact
 /** One read that ran. `rows` has the row of each item that it found, for the operations that depend on it. */
 export type GraphReadOk = {
 	outcome: "ok";
-	count: number;
 	rows: readonly ProjectedWireRow[];
 	arrays?: readonly ProjectedWireRow[][];
 	result: GraphGetOk | GraphQueryOk<never, ReadResultItem | GsiReadItem> | GraphTransactGetOk;
@@ -278,7 +277,7 @@ function keysOf(read: GraphStepReadPlan): GraphReadKeys | GraphReadState {
 	const condition = read.sortKeyCondition === undefined ? undefined : mapSortKeyCondition(read.sortKeyCondition, literalOf);
 	const interval = (read.index === undefined ? normalizeSkInterval : gsiSkInterval)(condition, (key) => key as KeyBytes);
 	if (interval === null || isEmptySkInterval(interval)) {
-		return { outcome: "ok", count: 0, rows: [], result: { outcome: "ok", count: 0, items: [], scannedCount: 0 } };
+		return { outcome: "ok", rows: [], result: { outcome: "ok", count: 0, items: [], scannedCount: 0 } };
 	}
 	return { hashKey, interval };
 }
@@ -352,20 +351,18 @@ export function readStateOf(read: GraphReadPlan, keys: GraphReadKeys, answer: Gr
 			if (row === undefined && read.mustExist === true) {
 				throw new FokosUnprocessableError(UNPROCESSABLE_CODES.read_graph_item_not_found, { message: "the item does not exist" });
 			}
-			const rows = row === undefined ? [] : [row];
-			const count = rows.length;
-			const [item] = rows.map((row) =>
-				itemOf(read, row, () => ({
-					hashKey: KeyCodec.decode(keys.hashKey),
-					sortKey: "sortKey" in keys ? decodeSortKey(keys.sortKey) : undefined,
-				})),
-			);
+			if (row === undefined) {
+				return { outcome: "ok", rows: [], result: { outcome: "ok", count: 0, partitionIndex } };
+			}
+			const item = itemOf(read, row, () => ({
+				hashKey: KeyCodec.decode(keys.hashKey),
+				sortKey: "sortKey" in keys ? decodeSortKey(keys.sortKey) : undefined,
+			}));
 			return {
 				outcome: "ok",
-				count,
-				rows,
+				rows: [row],
 				arrays,
-				result: { outcome: "ok", count, partitionIndex, ...(item === undefined ? {} : { item }) },
+				result: { outcome: "ok", count: 1, partitionIndex, ...(item === undefined ? {} : { item }) },
 			};
 		}
 		case "query": {
@@ -386,7 +383,7 @@ export function readStateOf(read: GraphReadPlan, keys: GraphReadKeys, answer: Gr
 					}
 				}
 			}
-			return { outcome: "ok", count: rows.length, rows, result: { outcome: "ok", count: rows.length, items, scannedCount } };
+			return { outcome: "ok", rows, result: { outcome: "ok", count: rows.length, items, scannedCount } };
 		}
 	}
 }
@@ -450,7 +447,7 @@ export function graphResultOf(node: GraphNode, state: GraphOpState): object {
 	const { reads } = state;
 	if (node.kind !== "forEach") {
 		const [read] = reads;
-		return read.outcome !== "ok" ? read : node.included ? read.result : { outcome: "ok", count: read.count };
+		return read.outcome !== "ok" ? read : node.included ? read.result : { outcome: "ok", count: read.result.count };
 	}
 	const count = countOf(reads);
 	return node.included
@@ -460,5 +457,5 @@ export function graphResultOf(node: GraphNode, state: GraphOpState): object {
 
 /** The items that the reads found. */
 export function countOf(reads: readonly GraphReadState[]): number {
-	return reads.reduce((sum, read) => sum + (read.outcome === "ok" ? read.count : 0), 0);
+	return reads.reduce((sum, read) => sum + (read.outcome === "ok" ? read.result.count : 0), 0);
 }

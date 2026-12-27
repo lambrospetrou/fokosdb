@@ -432,8 +432,8 @@ export type FokosDBOptions = FokosTableOptions & {
 
 	/**
 	 * Internal. In `graphGetItems`, a partition also runs each read that depends on its reads and whose key
-	 * it owns, in the same call. Defaults to true. It is an execution strategy: when the reads of each level
-	 * of the graph fit in one answer for each partition, both values give the same results.
+	 * it owns, in the same call. Defaults to true. It is an execution strategy: when each read alone fits in
+	 * one partition call, both values give the same results.
 	 */
 	graphLocalContinuation?: boolean;
 

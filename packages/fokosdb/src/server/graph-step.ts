@@ -250,7 +250,7 @@ function continueGraph(
 	const readOf = new Map(reads.map((read) => [read.readIndex, read]));
 	for (const answer of answers) {
 		const read = readOf.get(answer.readIndex)!;
-		if (hasAllItems(read, ops[read.op], answer)) {
+		if (!isPartOfQuery(read, ops[read.op], answer)) {
 			addRead(ops[read.op].name, answer);
 		}
 	}
@@ -297,14 +297,12 @@ function continueGraph(
 	return local;
 }
 
-/** False for an answer that has only a part of the items of a query. The graph does not continue from it. */
-function hasAllItems(read: GraphStepRead, { query }: GraphStepOp, answer: GraphReadAnswer): boolean {
-	if (!("interval" in read)) {
-		return true;
+/** True for an answer that has only a part of the items of its query. The graph does not continue from it. */
+function isPartOfQuery(read: GraphStepRead, { query }: GraphStepOp, answer: GraphReadAnswer): boolean {
+	if (!("interval" in read) || answer.kind !== "query") {
+		return false;
 	}
-	return query?.limit === undefined
-		? read.part !== true
-		: read.limit === undefined && !(answer.kind === "query" && answer.next !== undefined);
+	return query?.limit === undefined ? read.part === true : read.limit !== undefined || answer.next !== undefined;
 }
 
 const rethrow = (e: unknown): never => {

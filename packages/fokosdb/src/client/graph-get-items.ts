@@ -1,8 +1,8 @@
 /**
  * The executor of `graphGetItems`. It sends each read when its keys are known, takes the keys of the next
  * reads from the answer, and starts again. The reads that are ready at one time go out together, in one
- * step for each partition. A step also carries the operations that depend on its
- * reads, and the partition answers the reads of them that it owns. The executor sends the other ones.
+ * step for each partition. A step also carries the operations that depend on its reads, and the partition
+ * answers the reads of them that it owns. The executor sends the other ones.
  */
 import type {
 	GraphQueryPiece,
@@ -37,7 +37,7 @@ import {
 	type GraphOpState,
 	type GraphReadState,
 } from "../shared/graph/bind.js";
-import { nameGraphOp, planGraph, type GraphNode, type GraphReadNode, type GraphTransactGetNode } from "../shared/graph/plan.js";
+import { nameGraphOp, planGraph, type GraphNode, type GraphReadNode } from "../shared/graph/plan.js";
 import { graphFailures, retryGraphOf } from "../shared/graph/retry.js";
 import type { GraphGetItemsOptions, GraphGetItemsResult, GraphNotRun } from "../shared/graph/types.js";
 import invariant from "../shared/invariant.js";
@@ -152,7 +152,7 @@ class GraphRun {
 	#advance(): void {
 		const pending = this.#resend;
 		this.#resend = [];
-		const snapshots: Array<{ node: GraphTransactGetNode; items: TransactGetItemKey[]; depth: number }> = [];
+		const calls: Array<() => Promise<void>> = [];
 		// A node comes after its dependencies, so a node that needs no call can make a later node of the
 		// same pass ready.
 		this.#waiting = this.#waiting.filter((node) => {
@@ -164,14 +164,11 @@ class GraphRun {
 			if ("outcome" in binding) {
 				this.#complete(node, binding, depth);
 			} else if (binding.kind === "transactGet") {
-				snapshots.push({ node: node as GraphTransactGetNode, items: binding.items, depth: depth + 1 });
+				calls.push(async () => this.#complete(node, { reads: [await this.#transactGet(node, binding.items)] }, depth + 1));
 			} else {
 				this.#open(node as GraphReadNode, binding.reads, depth, pending);
 			}
 			return false;
-		});
-		const calls = snapshots.map(({ node, items, depth }) => async () => {
-			this.#complete(node, { reads: [await this.#transactGet(node, items)] }, depth);
 		});
 		// The reads of one shard group share the steps.
 		for (const [index, reads] of Map.groupBy(pending, ({ op }) => indexOf(op.node))) {
@@ -295,7 +292,7 @@ class GraphRun {
 		const indexes = this.#joinMeta(answer.meta);
 		const results = answer.items.map((item) => ({ ...item, partitionIndex: indexes[item.partitionIndex] }));
 		const count = results.reduce((sum, { item }) => sum + (item === undefined ? 0 : 1), 0);
-		return { outcome: "ok", count, rows: [], result: { outcome: "ok", count, items: results } };
+		return { outcome: "ok", rows: [], result: { outcome: "ok", count, items: results } };
 	}
 
 	/** The calls of the reads of one shard group: one step to each partition. */
