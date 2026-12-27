@@ -3,7 +3,7 @@
 **State:** Under-review
 **Date:** 2026-12-24
 **Author:** Lambros Petrou
-**Status:** M1 to M4 are built. M5 and M6 are not built.
+**Status:** M1 to M5 are built. M6 is not built.
 
 ## Table of contents
 
@@ -34,6 +34,7 @@ compares the answers with a model in memory.
 | `query-items`, `query-items-split`, `query-items-active-split`, `scan-items` | Drained pages give each item one time, also while a range tree splits. |
 | `ownership`, `partition-names` | Pure functions: one owner for each key, and the codec of the partition names. |
 | `history` (M1 to M3) | Concurrent clients, with and without lost calls. Some order of the calls explains every answer. |
+| `differential` (M5) | A table that gets repartitions gives the same answers as a table that does not. |
 | The end-state check (M4) | When all work is done, no lock is left and each transaction is terminal. |
 
 `selfCheck` of `fokosInspect` runs on each root partition after each command. At the end of a run it also runs on the
@@ -44,8 +45,7 @@ root coordinators and on the split targets. It checks the derived state of one D
 
 ### 1.2 What the suites miss
 
-- No suite compares a table that splits with one that does not. No transaction touches a promoted key.
-- No suite has a GSI, and no suite that uses the client writes a `ttlAt`.
+- No suite has a GSI.
 
 ## 2. Goals and requirements
 
@@ -80,11 +80,10 @@ Each milestone merges alone.
 | M2 (DONE) | `history.test.ts` with no faults. | M1 |
 | M3 (DONE) | Faults in `history.test.ts`: lost requests and lost answers. | M2 |
 | M4 (DONE) | The end-state check in the suites that write transactions. | — |
-| M5 | `differential.test.ts`, and the seeded defect `ttl-loss`. | — |
-| M6 | `gsi-convergence.test.ts`, and the seeded defect `gsi-delete-loss`. | — |
+| M5 (DONE) | `differential.test.ts`. | — |
+| M6 | `gsi-convergence.test.ts`. | — |
 
-The first of M5 and M6 to merge also adds the class of section 4.2.5. In this document, M3, M5, and M6 with the prefix
-"DST" are milestones of the DST spec.
+In this document, M3, M5, and M6 with the prefix "DST" are milestones of the DST spec.
 
 ## 4. Proposed solution
 
@@ -130,17 +129,18 @@ find them.
 
 #### 4.2.2 The differential run
 
-**Algorithm.** One draw gives a serial list of commands and repartitions, for two tables with the same options. The size
-caps are 500 MB, so no table splits alone.
+`differential.test.ts` sends the same serial calls to two tables with the same options. The size caps are 500 MB, so no
+table splits alone.
 
-1. For a repartition, call `db.admin.repartition` on table B only. Do not wait for its end, so that the next commands
+1. For a repartition, it calls `db.admin.repartition` on table B only. It does not wait for the end, so the next calls
    meet the import. The kinds are `hash_split`, `key_promotion`, and `range_split`.
-2. For a command, send it to table A and then to table B. When an answer applied nothing and can change on a retry, send
-   the command again.
-3. Compare the two answers, without the fields that can differ. Errors compare too.
-4. At the end, compare a drained `scanItems`.
+2. It sends each call to both tables. When an answer applied nothing and can change on a retry, it sends the call again.
+3. It compares the two answers, without the fields that can differ. Errors compare too.
+4. At the end, it puts each key that has no item, because a range split waits until its partition has two items.
+5. It waits until each repartition is complete. It then compares a drained `scanItems`, because a read goes to the
+   source until the import is complete. It also checks the end state of table B (section 4.2.3).
 
-The commands are the single-item operations, both batches, both transactions, and a drained `queryItems`. They use
+The calls are the single-item operations, both batches, both transactions, `queryItems`, and `scanItems`. They use
 conditions, `returnValues`, and `ttlAt`.
 
 **The fields that can differ:**
@@ -148,24 +148,26 @@ conditions, `returnValues`, and `ttlAt`.
 | Field | Rule |
 | --- | --- |
 | `meta`, `partitionIndex` | Ignore. They name partitions and costs. |
-| `transactionId`, `error_id`, the error message | Ignore. They are different for each call. |
+| `transactionId`, `error_id` | Ignore. They are different for each call. |
+| The message and the attributes of an error | Ignore. They can name a partition or a transaction. |
 | `idempotencyToken` | Ignore. The single-partition path does not return a generated token. |
 | `cursor`, and the end of each page | Compare the drained list. |
-| `version` | Compare the difference between the tables. It must be constant from the create of an item to its delete. |
-| `itemOmitted` | Keep the payloads small, so that no answer omits an item. |
-| `partition_migrating`, a lock conflict, `timestamp_conflict`, `clock_skew`, `read_conflict` | Send the command again. |
+| `version` | Compare the difference between the tables. It must be constant until a delete of the item. On table B, the version of a key must not go down. |
 
-Every other field must be equal, and also the order of `queryItems` and `scanItems`. In a prototype, 81 of 115 keys had
-a different `version` on the two tables, and the difference never changed during the life of an item.
+Every other field must be equal, and also the order of `queryItems` and `scanItems`.
 
-**Cost.** 10 runs of 30 entries need about 8 s.
+**Cost.** 8 runs of about 30 steps need about 8 s. A run that does not end in the time limit is a failure. A failure
+can need about 100 s, because fast-check shrinks the program until the limit.
 
-**Suite.** `differential.test.ts`. The suite asserts that each kind of repartition occurred. The generator draws a range
-split more frequently after a promotion, because a range split needs a promoted key.
+**Coverage.** The suite fails when a kind of repartition did not occur. Each program promotes one key near its start,
+because a range split needs a promoted key.
 
-**Defects that we miss today.** A field that an import loses, for example `ttlAt`. A wrong old image or condition on a
-range partition. A wrong transaction on a promoted key. The check does not find a defect that is the same on both
-tables, so the model suites stay.
+**Defects that only this check finds.** A field that an import loses, for example `ttlAt`. A wrong old image or
+condition on a range partition. A wrong transaction on a promoted key. An import that does not end.
+
+**Limits.** The check does not find a defect that is the same on both tables, so the model suites stay. The items are
+few and small, so an import has one page. The calls are serial, so a partition has a lock during a split only by
+chance.
 
 #### 4.2.3 The end state of the protocol
 
@@ -174,13 +176,13 @@ tables, so the model suites stay.
 `selfCheck` has no violation. A router must also delete its copies of the locks and the transactions that it moved. The
 check fails after 40 s, because two recovery attempts of one transaction can be 30 s apart.
 
-Each suite that writes transactions calls it one time, after the last run of a property. A wrong state stays in the
-table, so one call finds what each run left. The report names the object and the transaction, and it has the command
-that runs the seed again. It does not name the run. The two suites that split a range tree also call it, because no
-suite with transactions promotes a key.
+The differential suite calls it in each run, because each run has its own tables. Each other suite that writes
+transactions calls it one time, after the last run of a property. A wrong state stays in the table, so one call finds
+what each run left. The report names the object and the transaction, and it has the command that runs the seed again. It
+does not name the run. The two suites that split a range tree also call it.
 
 **Defects that we still miss.** A split that loses or keeps a lock that it moves. No suite holds a lock on a partition
-while the partition splits.
+on purpose while the partition splits.
 
 #### 4.2.4 The end state of the GSIs
 
@@ -201,22 +203,14 @@ of the GSI coverage plan.
 
 **Defects that we miss today.** A GSI entry that is missing, old, or extra after random writes.
 
-#### 4.2.5 The seeded defects
+#### 4.2.5 The defect tests
 
-`SeededDefectPartitionDO` extends `ControlledPartitionDO`, in its own file and with one binding. The table name selects
-one defect, for example `defect-ttl-loss.<uuid>`. The name of each partition contains the table name. Thus the children
-of a split, the range trees, and the GSI partitions have the same defect, with no setup call.
+Each check has tests that make a defect and expect the check to fail. They need no new class:
 
-| Defect | What the partition does | Found by |
-| --- | --- | --- |
-| `ttl-loss` | `fokosRpc` clears the TTL of each item in a `migrationPull` page. | Differential |
-| `gsi-delete-loss` | `gsiWriteEntries` acknowledges a delete, and does not do it. | End state of the GSIs |
-
-Each defect has one test that expects the check to fail. The same test on a table with no defect must pass.
-
-The class has only the defects that `ControlledPartitionDO` cannot make. The history check and the end-state check of
-the protocol need no class: a write that the recorder does not see, a cancel that is lost, and a wrong row in a table
-make them fail.
+- The history check gets a write that the recorder does not see.
+- The end-state check gets a lost cancel and a wrong row in a table.
+- The differential check gets a wrong row in table B.
+- For M6, `ControlledPartitionDO` can answer a `gsiWriteEntries` call without the write.
 
 #### 4.2.6 Seed replay
 
@@ -226,7 +220,7 @@ failure of the history check.
 
 #### 4.2.7 The budget
 
-M5 adds about 10 s of file time to `vitest run`, and M6 adds about 8 s (estimates).
+M5 adds about 8 s of file time to `vitest run`. M6 adds about 8 s (an estimate).
 
 #### 4.2.8 Use in the DST
 
@@ -245,7 +239,7 @@ TODO: DST M3 measures the cost of the search on a history of more than 48 operat
 
 - **Elle, for the history check.** It needs a JVM and a workload of list appends. The versions and the unique values
   already keep the search small.
-- **Small size caps, for the differential run.** A split then needs about 4 MB of data, and it starts at a time that the
+- **Small size caps, for the differential run.** A split then needs much more data. It also starts at a time that the
   seed does not set. `db.admin.repartition` makes the split a part of the draw.
 
 ## 6. Frequently asked questions

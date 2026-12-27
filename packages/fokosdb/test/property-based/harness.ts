@@ -251,7 +251,7 @@ const RETRY_LIMIT = 600;
  * Runs `fn`, and repeats it while `clears` accepts the error. `onRetry` counts the repeats for a
  * caller that reports them. The error of the last try leaves this function.
  */
-async function retryWhile<T>(fn: () => Promise<T>, clears: (e: unknown) => boolean, onRetry?: () => void): Promise<T> {
+export async function retryWhile<T>(fn: () => Promise<T>, clears: (e: unknown) => boolean, onRetry?: () => void): Promise<T> {
 	for (let attempt = 0; ; attempt++) {
 		try {
 			return await fn();
@@ -1118,7 +1118,7 @@ const arbUpdateAction: fc.Arbitrary<ModelUpdateAction> = fc.oneof(
 export const arbUpdateActions = fc.uniqueArray(arbUpdateAction, { minLength: 1, maxLength: 3, selector: (action) => action.field });
 
 /** One operation of a write transaction, over a key that `keys` draws and a payload that `data` draws. */
-function txOpArbitrary(keys: fc.Arbitrary<ItemKey>, data: fc.Arbitrary<ItemData>): fc.Arbitrary<TxOp> {
+export function txOpArbitrary(keys: fc.Arbitrary<ItemKey>, data: fc.Arbitrary<ItemData>): fc.Arbitrary<TxOp> {
 	return fc
 		.tuple(
 			keys,
