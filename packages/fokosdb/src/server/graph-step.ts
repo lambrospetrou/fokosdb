@@ -29,7 +29,7 @@ import type { FokosLocalCall, FokosPart, FokosSpan } from "../sharding/runtime-t
 import { KeyCodec } from "../sharding/key-codec.js";
 import { compareStorageKeys, NO_KEY, sortKeysOf } from "../sharding/storage-position.js";
 import { FokosError } from "../shared/errors.js";
-import { bindGraphNode, elementOrigins, graphReadSpan, listOf, rowsOf } from "../shared/graph/bind.js";
+import { bindGraphNode, graphReadSpan, rowsOf, type GraphReadRows } from "../shared/graph/bind.js";
 import type { GraphNotRun } from "../shared/graph/types.js";
 import invariant from "../shared/invariant.js";
 import { classifyBatchFailure } from "../shared/batch-failure.js";
@@ -92,11 +92,10 @@ export function mergeGraphStep(parts: ReadonlyArray<FokosPart<GraphStepRequest, 
 	const missing = new Set<number>();
 	for (const { request, result } of parts) {
 		const offset = partitions.length;
-		const localOffset = local.length;
 		const answered = new Set<number>();
 		for (const answer of result.reads) {
 			answered.add(answer.readIndex);
-			answers.push(answer.kind === "get" ? withOffset(answer, offset) : answer);
+			answers.push(withOffset(answer, offset));
 		}
 		for (const { readIndex, op } of request.reads) {
 			ops.set(readIndex, request.ops[op]);
@@ -105,9 +104,7 @@ export function mergeGraphStep(parts: ReadonlyArray<FokosPart<GraphStepRequest, 
 			}
 		}
 		for (const answer of result.local) {
-			const moved = answer.kind === "get" ? withOffset(answer, offset) : answer;
-			const { parent } = moved;
-			local.push(parent !== undefined && "local" in parent ? { ...moved, parent: { local: parent.local + localOffset } } : moved);
+			local.push(withOffset(answer, offset));
 		}
 		partitions.push(...result.partitions);
 	}
@@ -144,7 +141,11 @@ function answerBytes(answer: GraphReadData): number {
 	return answer.bytes + keys + 160;
 }
 
-const localBytes = (node: string, answer: GraphReadData) => answerBytes(answer) + node.length;
+function localBytes(answer: GraphLocalAnswer): number {
+	const { node, keys } = answer;
+	const [a, b] = "interval" in keys ? [keys.interval.lower?.value, keys.interval.upper?.value] : [keys.sortKey];
+	return answerBytes(answer) + node.length + keys.hashKey.byteLength + (a?.byteLength ?? 0) + (b?.byteLength ?? 0);
+}
 
 /**
  * The first answers of `local` that fit after `reads`. An answer can need the answers before it, so the
@@ -152,7 +153,7 @@ const localBytes = (node: string, answer: GraphReadData) => answerBytes(answer) 
  */
 function fitting(local: GraphLocalAnswer[], reads: readonly GraphReadAnswer[]): GraphLocalAnswer[] {
 	let remaining = MAX_PAYLOAD_BYTES_PER_BATCH - reads.reduce((sum, answer) => sum + answerBytes(answer), 0);
-	const end = local.findIndex((answer) => (remaining -= localBytes(answer.node, answer)) < 0);
+	const end = local.findIndex((answer) => (remaining -= localBytes(answer)) < 0);
 	return end === -1 ? local : local.slice(0, end);
 }
 
@@ -179,14 +180,14 @@ export function runGraphStep(req: GraphStepRequest, host: GraphStepHost): SqlMet
 	const ordered = req.reads.toSorted((a, b) => a.readIndex - b.readIndex);
 	for (const read of ordered) {
 		const { readIndex } = read;
-		const answer = { readIndex, ...runStepRead(req, read, budget, host, metrics) };
+		const answer = { readIndex, partitionIndex: 0, ...runStepRead(req, read, budget, host, metrics) };
 		budget.answerBytes -= answerBytes(answer);
 		limit = limitAbove(budget);
 		if (limit !== undefined) {
 			// The first read had the whole budget. A query can have more than one part here, each one a read.
 			answers =
 				readIndex === ordered[0].readIndex
-					? [{ kind: "too_large", readIndex, bytes: 0, limit }]
+					? [{ kind: "too_large", readIndex, partitionIndex: 0, bytes: 0, limit }]
 					: answers.filter((answer) => answer.readIndex !== readIndex);
 			break;
 		}
@@ -218,14 +219,6 @@ function runStepRead(
 	}
 }
 
-/** A read that ran here, with the items that it found and the place of its answer. */
-type RanRead = {
-	outcome: "ok" | "unprocessed" | "rejected";
-	rows: readonly ProjectedWireRow[];
-	arrays?: readonly ProjectedWireRow[][];
-	at: GraphLocalAnswer["parent"];
-};
-
 /**
  * Runs each read of `graph` whose values are known here and whose keys the scope of the call holds. It
  * stops at the first answer that does not fit. The handler is synchronous, so no owner changes between the
@@ -245,20 +238,20 @@ function continueGraph(
 	const { routingHashOf, call } = host;
 	// An operation has the reads that ran here, which can be a part of its reads. Only a `forEach` over a list
 	// of items can depend on an operation with more than one read, and it runs for the items that are here.
-	const states = new Map<string, { reads: RanRead[] } | GraphNotRun>();
-	const addRead = (name: string, read: RanRead) => {
+	const states = new Map<string, { reads: GraphReadRows[] } | GraphNotRun>();
+	const addRead = (name: string, answer: GraphReadData) => {
 		const state = states.get(name);
 		if (state === undefined) {
-			states.set(name, { reads: [read] });
+			states.set(name, { reads: [rowsOf(answer)] });
 		} else if ("reads" in state) {
-			state.reads.push(read);
+			state.reads.push(rowsOf(answer));
 		}
 	};
 	const readOf = new Map(reads.map((read) => [read.readIndex, read]));
 	for (const answer of answers) {
 		const read = readOf.get(answer.readIndex)!;
 		if (hasAllItems(read, ops[read.op], answer)) {
-			addRead(ops[read.op].name, ranRead(answer, { read: answer.readIndex }));
+			addRead(ops[read.op].name, answer);
 		}
 	}
 
@@ -273,31 +266,29 @@ function continueGraph(
 				states.set(node.name, binding);
 				continue;
 			}
-			const list = listOf(node);
-			const origins = list === undefined ? undefined : [...elementOrigins((states.get(list) as { reads: RanRead[] }).reads)];
-			for (const [index, read] of binding.reads.entries()) {
-				if ("outcome" in read) {
+			for (const keys of binding.reads) {
+				if ("outcome" in keys) {
 					continue;
 				}
 				const owned =
-					"interval" in read
-						? ownsInterval(call, read.hashKey, sortKeyStorageInterval(routingHashOf(read.hashKey), read.hashKey, read.interval))
-						: call.owns(read);
+					"interval" in keys
+						? ownsInterval(call, keys.hashKey, sortKeyStorageInterval(routingHashOf(keys.hashKey), keys.hashKey, keys.interval))
+						: call.owns(keys);
 				if (!owned) {
 					continue;
 				}
-				const answer = runRead(node.read.step, read, budget, host, metrics);
-				budget.answerBytes -= localBytes(node.name, answer);
+				const answer: GraphLocalAnswer = {
+					node: node.name,
+					partitionIndex: 0,
+					keys,
+					...runRead(node.read.step, keys, budget, host, metrics),
+				};
+				budget.answerBytes -= localBytes(answer);
 				if (limitAbove(budget) !== undefined) {
 					return local;
 				}
-				const origin = origins?.[index];
-				addRead(node.name, ranRead(answer, { local: local.length }));
-				local.push({
-					node: node.name,
-					...(origin === undefined ? { element: index } : { element: origin.row, parent: origin.read.at }),
-					...answer,
-				});
+				addRead(node.name, answer);
+				local.push(answer);
 			}
 		}
 	} catch {
@@ -319,15 +310,6 @@ function hasAllItems(read: GraphStepRead, { query }: GraphStepOp, answer: GraphR
 const rethrow = (e: unknown): never => {
 	throw e;
 };
-
-function ranRead(answer: GraphReadData, at: GraphLocalAnswer["parent"]): RanRead {
-	return {
-		outcome: answer.kind === "failed" ? answer.outcome : answer.kind === "too_large" ? "rejected" : "ok",
-		rows: rowsOf(answer),
-		...(answer.kind === "get" ? { arrays: answer.arrays } : {}),
-		at,
-	};
-}
 
 /** Runs one read of `op`, and counts its items in `budget`. It stops when it does not fit. The caller counts the answer. */
 function runRead(op: GraphStepOp, keys: GraphReadKeys, budget: StepBudget, host: GraphStepHost, metrics: SqlMetrics): GraphReadData {
@@ -352,7 +334,7 @@ function runGet(
 	budget.scannedBytes -= row?.itemBytes ?? 0;
 	let bytes = estimateProjectedRowBytes(row?.projected ?? []);
 	if (row === undefined || op.arrays === undefined) {
-		return { kind: "get", bytes, partitionIndex: 0, ...(row === undefined ? {} : { row: row.projected }) };
+		return { kind: "get", bytes, ...(row === undefined ? {} : { row: row.projected }) };
 	}
 	const arrays = op.arrays.map((array) => {
 		const rows: ProjectedWireRow[] = [];
@@ -366,7 +348,7 @@ function runGet(
 		}
 		return rows;
 	});
-	return { kind: "get", bytes, partitionIndex: 0, row: row.projected, arrays };
+	return { kind: "get", bytes, row: row.projected, arrays };
 }
 
 /** The items of one interval, up to the limit of the query. */
@@ -446,8 +428,8 @@ function joinReads(answers: readonly GraphReadAnswer[], ops: ReadonlyMap<number,
  */
 function joinQuery(parts: readonly GraphReadAnswer[], query: GraphStepOp["query"]): GraphReadAnswer {
 	invariant(query && query.limit === undefined, "fokos/partition.apiGraphGetStep: only a query with no limit has more than one answer");
-	const { readIndex } = parts[0];
-	const joined = { kind: "query" as const, readIndex, bytes: 0, pieces: [] as GraphQueryPiece[] };
+	const { readIndex, partitionIndex } = parts[0];
+	const joined = { kind: "query" as const, readIndex, partitionIndex, bytes: 0, pieces: [] as GraphQueryPiece[] };
 	for (const part of parts) {
 		if (part.kind !== "query") {
 			return part;
@@ -456,7 +438,7 @@ function joinQuery(parts: readonly GraphReadAnswer[], query: GraphStepOp["query"
 		joined.pieces.push(...part.pieces);
 	}
 	if (answerBytes(joined) > MAX_PAYLOAD_BYTES_PER_BATCH) {
-		return { kind: "too_large", readIndex, bytes: 0, limit: { limitBytes: MAX_PAYLOAD_BYTES_PER_BATCH } };
+		return { kind: "too_large", readIndex, partitionIndex, bytes: 0, limit: { limitBytes: MAX_PAYLOAD_BYTES_PER_BATCH } };
 	}
 	const order = query.direction === "asc" ? 1 : -1;
 	joined.pieces.sort((x, y) => order * KeyCodec.compare(x.start, y.start));

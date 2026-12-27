@@ -88,7 +88,6 @@ export type GraphQueryPiece = { start: KeyBytes; items: GraphQueryItem[]; scanne
 export type GraphReadData = { bytes: number } & (
 	| {
 			kind: "get";
-			partitionIndex: number;
 			/** Absent when the item does not exist. */
 			row?: ProjectedWireRow;
 			/** `arrays[i]` has one row for each element of `arrays[i]` of the operation. */
@@ -108,15 +107,18 @@ export type GraphReadData = { bytes: number } & (
 /** The limit that stopped a read: the bytes of the answer or of the stored items, or the number of the items. */
 export type GraphReadLimit = { limitBytes: number } | { limitItems: number };
 
-export type GraphReadAnswer = { readIndex: number } & GraphReadData;
+/**
+ * The answer of a read of the request. `partitionIndex` is the index in `GraphStepResponse.partitions` of the
+ * partition that gave it. The joined answer of a query over many partitions has the index of one of them.
+ */
+export type GraphReadAnswer = { readIndex: number; partitionIndex: number } & GraphReadData;
 
 /**
- * The answer of a read of `GraphStepRequest.graph`. `element` is the position of the element of a `forEach`,
- * else 0. For a `forEach` over the items of an operation, `parent` is the read that found the item, by its
- * `readIndex` or by its position in `local`, and `element` is the position of the item in that read. The
- * partition does not know the position in the whole list, because other partitions can have a part of it.
+ * The answer of a read of `GraphStepRequest.graph`: the name of its operation, and the keys that the partition
+ * gave it. The items that gave the keys are in the answers with the same `partitionIndex`. For an item of
+ * another partition with the same keys, this answer can be older than the item.
  */
-export type GraphLocalAnswer = { node: string; element: number; parent?: { read: number } | { local: number } } & GraphReadData;
+export type GraphLocalAnswer = { node: string; partitionIndex: number; keys: GraphReadKeys } & GraphReadData;
 
 /**
  * `reads` has the answers in the order of `readIndex`. A read of the request that has no answer did not fit

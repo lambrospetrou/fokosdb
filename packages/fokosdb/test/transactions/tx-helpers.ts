@@ -124,6 +124,8 @@ export type MakeDBOptions = {
 	maxSizeMb?: number;
 	rootTreesN?: number;
 	coordinatorRootsN?: number;
+	/** The children of a hash split. The default is 2. */
+	hashSplitN?: number;
 	/** The children of a range split. The default is 2. */
 	rangeSplitN?: number;
 	/** Fixes the table name. Routing is a pure function of it, so two clients built with the same
@@ -146,13 +148,13 @@ export type MakeDBOptions = {
 
 /** A client over its own table, so no two tests share partitions. */
 export function makeDB(opts?: MakeDBOptions) {
-	const { maxSizeMb, rootTreesN, tableName, controlled, limits, ...dbOptions } = opts ?? {};
+	const { maxSizeMb, rootTreesN, hashSplitN, tableName, controlled, limits, ...dbOptions } = opts ?? {};
 	const { coordinatorRootsN, ...clientOptions } = dbOptions;
 	return new FokosDB({
 		table: {
 			name: tableName ?? `txtest.${crypto.randomUUID()}`,
 			rootTreesN: rootTreesN ?? 100,
-			hashSplitN: 2,
+			hashSplitN: hashSplitN ?? 2,
 			coordinatorRootsN: coordinatorRootsN ?? (controlled ? 1 : undefined),
 		},
 		namespaces: controlled

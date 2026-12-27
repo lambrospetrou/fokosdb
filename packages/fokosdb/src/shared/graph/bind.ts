@@ -42,10 +42,9 @@ export type GraphReadState = GraphReadOk | GraphNotRun;
 /** An operation that ran its reads, one for each element of a `forEach`. Or one that did not run. */
 export type GraphOpState = { reads: GraphReadState[] } | GraphNotRun;
 
-/** The part of a `GraphOpState` that the operations after it need. */
-export type GraphOpRows =
-	| { reads: ReadonlyArray<Pick<GraphReadOk, "outcome" | "rows" | "arrays"> | Pick<GraphNotRun, "outcome">> }
-	| Pick<GraphNotRun, "outcome">;
+/** The part of a `GraphReadState` and of a `GraphOpState` that the operations after it need. */
+export type GraphReadRows = Pick<GraphReadOk, "outcome" | "rows" | "arrays"> | Pick<GraphNotRun, "outcome">;
+export type GraphOpRows = { reads: readonly GraphReadRows[] } | Pick<GraphNotRun, "outcome">;
 
 /** Gives the outcome of a read or of an operation that failed with `e`, or throws. `index` is the position of the element. */
 export type GraphFail = (e: unknown, index?: number) => GraphNotRun;
@@ -60,17 +59,6 @@ type BindNode<N> = N & { failOnMissing?: boolean };
 /** The operation whose items are the elements of `node`: a `forEach` with no array. */
 export function listOf(node: GraphNode | GraphStepNode): string | undefined {
 	return node.kind === "forEach" && node.array === undefined ? node.from : undefined;
-}
-
-/** The read that found each element of a `forEach` over `listOf`, with the position of the item in the read. In the order of `bindGraphNode`. */
-export function* elementOrigins<R extends { outcome: string; rows?: readonly unknown[] }>(
-	reads: Iterable<R>,
-): Generator<{ read: R; row: number }> {
-	for (const read of reads) {
-		for (let row = 0; row < (read.rows?.length ?? 0); row++) {
-			yield { read, row };
-		}
-	}
 }
 
 const DEPENDENCY_FAILED = {
@@ -343,14 +331,9 @@ export function graphReadSpan(keys: GraphReadKeys, routingHashOf: (hashKey: KeyB
 
 /**
  * The state of the read of `keys` from the answer of the partition. `partitionIndex` is the index of the
- * partition of a get in the `meta` of the call.
+ * partition in the `meta` of the call.
  */
-export function readStateOf(
-	read: GraphReadPlan,
-	keys: GraphReadKeys,
-	answer: GraphReadData,
-	partitionIndex: (index: number) => number,
-): GraphReadState {
+export function readStateOf(read: GraphReadPlan, keys: GraphReadKeys, answer: GraphReadData, partitionIndex: number): GraphReadState {
 	switch (answer.kind) {
 		case "failed": {
 			const { outcome, code, error_id } = answer;
@@ -366,33 +349,29 @@ export function readStateOf(
 		}
 		case "get": {
 			const { row, arrays } = answer;
-			if (row === undefined) {
-				if (read.mustExist === true) {
-					throw new FokosUnprocessableError(UNPROCESSABLE_CODES.read_graph_item_not_found, { message: "the item does not exist" });
-				}
-				return {
-					outcome: "ok",
-					count: 0,
-					rows: [],
-					result: { outcome: "ok", count: 0, partitionIndex: partitionIndex(answer.partitionIndex) },
-				};
+			if (row === undefined && read.mustExist === true) {
+				throw new FokosUnprocessableError(UNPROCESSABLE_CODES.read_graph_item_not_found, { message: "the item does not exist" });
 			}
-			const item = itemOf(read, row, () => ({
-				hashKey: KeyCodec.decode(keys.hashKey),
-				sortKey: "sortKey" in keys ? decodeSortKey(keys.sortKey) : undefined,
-			}));
+			const rows = row === undefined ? [] : [row];
+			const count = rows.length;
+			const [item] = rows.map((row) =>
+				itemOf(read, row, () => ({
+					hashKey: KeyCodec.decode(keys.hashKey),
+					sortKey: "sortKey" in keys ? decodeSortKey(keys.sortKey) : undefined,
+				})),
+			);
 			return {
 				outcome: "ok",
-				count: 1,
-				rows: [row],
-				...(arrays === undefined ? {} : { arrays }),
-				result: { outcome: "ok", count: 1, partitionIndex: partitionIndex(answer.partitionIndex), ...(item === undefined ? {} : { item }) },
+				count,
+				rows,
+				arrays,
+				result: { outcome: "ok", count, partitionIndex, ...(item === undefined ? {} : { item }) },
 			};
 		}
 		case "query": {
 			const gsi = read.op === "query" && read.index !== undefined;
 			const hashKey = KeyCodec.decode(keys.hashKey);
-			const rows = rowsOf(answer);
+			const rows = queryRowsOf(answer);
 			const items: ReadResultItem[] = [];
 			let scannedCount = 0;
 			for (const piece of answer.pieces) {
@@ -414,16 +393,20 @@ export function readStateOf(
 
 const decodeSortKey = (sortKey: KeyBytes): SortKey | undefined => (sortKey.byteLength === 0 ? undefined : KeyCodec.decode(sortKey));
 
-/** The row of each item that a read found. */
-export function rowsOf(answer: GraphReadData): ProjectedWireRow[] {
+const queryRowsOf = ({ pieces }: Extract<GraphReadData, { kind: "query" }>): ProjectedWireRow[] =>
+	pieces.flatMap(({ items }) => items.map(({ row }) => row));
+
+/** What the operations after a read need of its answer. */
+export function rowsOf(answer: GraphReadData): GraphReadRows {
 	switch (answer.kind) {
 		case "get":
-			return answer.row === undefined ? [] : [answer.row];
+			return { outcome: "ok", rows: answer.row === undefined ? [] : [answer.row], arrays: answer.arrays };
 		case "query":
-			return answer.pieces.flatMap(({ items }) => items.map(({ row }) => row));
+			return { outcome: "ok", rows: queryRowsOf(answer) };
 		case "failed":
+			return { outcome: answer.outcome };
 		case "too_large":
-			return [];
+			return { outcome: "rejected" };
 	}
 }
 

@@ -13,6 +13,7 @@ import type {
 	GraphStepRequest,
 	GraphStepResponse,
 } from "../protocol/fokosdb/graph.js";
+import type { SkInterval } from "../protocol/fokosdb/items.js";
 import type { FokosMeta } from "../protocol/fokosdb/meta.js";
 import type { FokosDBLimits, FokosDBPolicy } from "../protocol/fokosdb/policy.js";
 import type { PartitionOps } from "../server/do-partition.js";
@@ -28,7 +29,6 @@ import { FokosError } from "../shared/errors.js";
 import {
 	bindGraphNode,
 	countOf,
-	elementOrigins,
 	graphReadSpan,
 	graphResultOf,
 	listOf,
@@ -61,10 +61,10 @@ export type GraphExecutorDeps = {
 };
 
 /**
- * The reads of one operation. `left` counts the reads with no answer. `answers` has the answers, at the same
- * index. `depth` is the longest chain of calls that its answers waited for.
+ * The reads of one operation. `left` counts the reads with no answer. `visits` has the visit that answered each
+ * read, at the same index. `depth` is the longest chain of calls that its answers waited for.
  */
-type OpenOp = { node: GraphReadNode; reads: GraphReadState[]; answers: AnsweredRead[]; left: number; depth: number };
+type OpenOp = { node: GraphReadNode; reads: GraphReadState[]; visits: PartitionVisit[]; left: number; depth: number };
 
 /**
  * One read to send, in the call at `depth` of a chain. Its answer goes to `op.reads[index]`. `found` is present
@@ -72,14 +72,18 @@ type OpenOp = { node: GraphReadNode; reads: GraphReadState[]; answers: AnsweredR
  */
 type PendingRead = { op: OpenOp; keys: GraphReadKeys; index: number; depth: number; found?: readonly GraphQueryPiece[] };
 
-/** What a partition gave for one read, with the index in `meta` of each partition of its call. */
-type AnsweredRead = { answer: GraphReadData; indexes: readonly number[]; continued: ContinuedReads };
-
 /**
- * The answers of the reads that a partition continued with, by the name of the operation and the position of
- * the element. The answers of a `forEach` over a list are with the read that found the item.
+ * One partition in one step: its index in `meta`, and the answers of the reads that it continued with, by
+ * `localIdOf`. The partition read all its answers of the step at one time.
  */
-type ContinuedReads = Map<string, AnsweredRead[]>;
+type PartitionVisit = { metaIndex: number; local: Map<string, GraphReadData> };
+
+/** One text for each different read of an operation. */
+function localIdOf(node: string, keys: GraphReadKeys): string {
+	const boundOf = (bound: SkInterval["lower"]) => (bound === undefined ? "" : `${bound.inclusive}${bound.value.toHex()}`);
+	const sortKeys = "interval" in keys ? `${boundOf(keys.interval.lower)},${boundOf(keys.interval.upper)}` : keys.sortKey.toHex();
+	return `${keys.hashKey.toHex()},${sortKeys},${node}`;
+}
 
 export async function executeGraph(opts: GraphGetItemsOptions, deps: GraphExecutorDeps): Promise<GraphGetItemsResult> {
 	return await new GraphRun(opts, deps).run();
@@ -99,7 +103,6 @@ class GraphRun {
 	/** The reads that did not fit in the answer of their partition, and the rest of each query with a limit. The next calls send them. */
 	#resend: PendingRead[] = [];
 	readonly #opened = new Map<string, OpenOp>();
-	readonly #continued: ContinuedReads = new Map();
 	readonly #join = new PartitionMetaJoin();
 	readonly #done = Promise.withResolvers<void>();
 	#forwardCount = 0;
@@ -211,24 +214,22 @@ class GraphRun {
 
 	/** Stores the states of the reads that have one or have an answer, and adds the reads to send to `pending`. */
 	#open(node: GraphReadNode, bound: Array<GraphReadKeys | GraphReadState>, depth: number, pending: PendingRead[]): void {
-		const { name } = node;
-		const list = listOf(node);
-		const items = list === undefined ? undefined : this.#answersOfItems(this.#opened.get(list)!);
 		// A read to send keeps its place in the list, and its answer replaces it.
-		const op: OpenOp = { node, reads: bound as GraphReadState[], answers: [], left: 0, depth };
-		this.#opened.set(name, op);
-		for (const [index, read] of bound.entries()) {
-			if ("outcome" in read) {
+		const op: OpenOp = { node, reads: bound as GraphReadState[], visits: [], left: 0, depth };
+		this.#opened.set(node.name, op);
+		const visitsOf = this.#visitsOfItems(node);
+		for (const [index, keys] of bound.entries()) {
+			if ("outcome" in keys) {
 				continue;
 			}
-			const answered =
-				items === undefined ? this.#continued.get(name)?.[index] : items[index].read?.continued.get(name)?.[items[index].row];
-			if (answered === undefined) {
+			const id = localIdOf(node.name, keys);
+			const visit = visitsOf(index).find(({ local }) => local.has(id));
+			if (visit === undefined) {
 				op.left++;
-				pending.push({ op, keys: read, index, depth: depth + 1 });
+				pending.push({ op, keys, index, depth: depth + 1 });
 			} else {
 				this.#localReads++;
-				op.reads[index] = this.#stateOf(op, index, read, answered);
+				op.reads[index] = this.#stateOf(op, index, keys, visit.local.get(id)!, visit);
 			}
 		}
 		if (op.left === 0) {
@@ -236,15 +237,19 @@ class GraphRun {
 		}
 	}
 
-	/** The answer that gave each item of `op`. It is undefined for an item with no call. */
-	#answersOfItems({ reads, answers }: OpenOp): Array<{ read: AnsweredRead | undefined; row: number }> {
-		const items: Array<{ read: AnsweredRead | undefined; row: number }> = [];
-		reads.forEach((read, index) => {
-			for (const { row } of elementOrigins([read])) {
-				items.push({ read: answers[index], row });
-			}
-		});
-		return items;
+	/**
+	 * The visits that gave the items of read `index` of `node`. Only these visits can have a local answer for the
+	 * read: a local answer of another visit can be older than the item.
+	 */
+	#visitsOfItems(node: GraphReadNode): (index: number) => readonly PartitionVisit[] {
+		const list = listOf(node);
+		if (list === undefined) {
+			const visits = node.deps.map((dep) => this.#opened.get(dep)!.visits[0]);
+			return () => visits;
+		}
+		const { reads, visits } = this.#opened.get(list)!;
+		const ofElement = reads.flatMap((read, i) => (read.outcome === "ok" ? read.rows.map(() => visits[i]) : []));
+		return (index) => [ofElement[index]];
 	}
 
 	/** A copy, because an answer that arrives after a failure still changes the joined list. */
@@ -321,7 +326,13 @@ class GraphRun {
 				}
 				const { value, routing, clientRpcs } = answer;
 				this.#stepRpcs += clientRpcs;
-				const indexes = this.#joinMeta(answerMeta(value.partitions, routing));
+				const visits = this.#joinMeta(answerMeta(value.partitions, routing)).map(
+					(metaIndex): PartitionVisit => ({ metaIndex, local: new Map() }),
+				);
+				for (const answer of value.local) {
+					this.#bytesRead += answer.bytes;
+					visits[answer.partitionIndex].local.set(localIdOf(answer.node, answer.keys), answer);
+				}
 				const noAnswer = new Set(footprintIndexes);
 				for (const read of value.reads) {
 					noAnswer.delete(read.readIndex);
@@ -334,28 +345,13 @@ class GraphRun {
 						this.#resend.push({ ...pending, ...rest, depth: pending.depth + 1 });
 						continue;
 					}
-					this.#finish(pending, this.#stateOf(op, index, keys, { answer, indexes, continued: new Map() }));
+					this.#finish(pending, this.#stateOf(op, index, keys, answer, visits[read.partitionIndex]));
 				}
 				// Without an answer, the same step would go out again without an end.
 				invariant(noAnswer.size < footprintIndexes.length, "fokos/graphGetItems: a step answers at least one read");
 				for (const readIndex of noAnswer) {
 					const read = reads[readIndex];
 					this.#resend.push({ ...read, depth: read.depth + 1 });
-				}
-				const local: AnsweredRead[] = [];
-				for (const read of value.local) {
-					this.#bytesRead += read.bytes;
-					const answered: AnsweredRead = { answer: read, indexes, continued: new Map() };
-					local.push(answered);
-					const { node, element, parent } = read;
-					let continued = this.#continued;
-					if (parent !== undefined) {
-						const from = "local" in parent ? local[parent.local] : reads[parent.read].op.answers[reads[parent.read].index];
-						continued = from.continued;
-					}
-					const elements = continued.get(node) ?? [];
-					elements[element] = answered;
-					continued.set(node, elements);
 				}
 			};
 		});
@@ -375,11 +371,10 @@ class GraphRun {
 		}
 	}
 
-	#stateOf(op: OpenOp, index: number, keys: GraphReadKeys, answered: AnsweredRead): GraphReadState {
-		const { answer, indexes } = answered;
-		op.answers[index] = answered;
+	#stateOf(op: OpenOp, index: number, keys: GraphReadKeys, answer: GraphReadData, visit: PartitionVisit): GraphReadState {
+		op.visits[index] = visit;
 		try {
-			return readStateOf(op.node.read, keys, answer, (i) => indexes[i]);
+			return readStateOf(op.node.read, keys, answer, visit.metaIndex);
 		} catch (e) {
 			return this.#fail(e, op.node, elementIndex(op.node, index));
 		}

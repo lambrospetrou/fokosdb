@@ -134,9 +134,9 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 		expect(value.reads.map(found)).toEqual([["1", "2"], "2", "3", ["2", "3"], undefined]);
 		expect(routing.forwardCount, "one forward to each owner").toBe(2);
 		expect(value.partitions.map((p) => p.actorId).sort()).toEqual(children.map(actorOf).sort());
-		const [, get, , , absent] = value.reads;
-		expect(get.kind === "get" && value.partitions[get.partitionIndex].actorId).toBe(actorOf(children[1]));
-		expect(absent.kind === "get" && value.partitions[absent.partitionIndex].actorId).toBe(actorOf(children[0]));
+		expect(value.reads.map(({ partitionIndex }) => value.partitions[partitionIndex].actorId)).toEqual(
+			[0, 1, 0, 1, 0].map((child) => actorOf(children[child])),
+		);
 	});
 
 	it("leaves the reads that do not fit when the parts of a router are together above the limit", async () => {

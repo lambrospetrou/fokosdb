@@ -540,9 +540,10 @@ describe.concurrent("graphGetItems", () => {
 	it("sends again the reads that do not fit after the other reads of their call", async () => {
 		const db = makeDB();
 		const [list, item] = keysInOnePartition(db, 2, "again");
-		await db.putItem({ ...list, data: { ids: Array.from({ length: 30 }, () => item.hashKey) } });
-		await db.putItem({ ...item, data: "x".repeat(1000 * 1024) });
-		const each = { op: "forEach", from: "list", path: "$.ids", do: { op: "get", ...item, hashKey: { expr: element() } } } as const;
+		const ids = Array.from({ length: 30 }, (_, i) => `s${i}`);
+		await db.putItem({ ...list, data: { ids } });
+		await Promise.all(ids.map((sortKey) => db.putItem({ ...item, sortKey, data: "x".repeat(1000 * 1024) })));
+		const each = { op: "forEach", from: "list", path: "$.ids", do: { op: "get", ...item, sortKey: { expr: element() } } } as const;
 		const { results, stats } = await db.graphGetItems({ ops: { list: { op: "get", ...list }, each } });
 		expect(results.each).toMatchObject({ outcome: "ok", count: 30 });
 		// Each answer has 12 items of 2 MiB on the wire at most: the first one with the list, and then 18 items.

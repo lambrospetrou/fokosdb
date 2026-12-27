@@ -8,10 +8,11 @@ describe("mergeGraphStep", () => {
 	const query = (start: string, rows: string[]): GraphReadAnswer => ({
 		kind: "query",
 		readIndex: 0,
+		partitionIndex: 0,
 		bytes: 1,
 		pieces: [{ start: kb(start), items: rows.map((row) => ({ row: [row] })), scannedCount: rows.length }],
 	});
-	const tooLarge: GraphReadAnswer = { kind: "too_large", readIndex: 0, bytes: 0, limit: { limitItems: 100_000 } };
+	const tooLarge: GraphReadAnswer = { kind: "too_large", readIndex: 0, partitionIndex: 0, bytes: 0, limit: { limitItems: 100_000 } };
 
 	function join(direction: "asc" | "desc", ...answers: GraphReadAnswer[]): GraphReadAnswer {
 		const request: GraphStepRequest = {
@@ -52,10 +53,12 @@ describe("mergeGraphStep — the reads that do not fit", () => {
 	const part = (readIndex: number, mb: number, start: string): GraphReadAnswer => ({
 		kind: "query",
 		readIndex,
+		partitionIndex: 0,
 		bytes: mb * MB,
 		pieces: [{ start: kb(start), items: [{ row: ["x".repeat((mb * MB) / 2)] }], scannedCount: 1 }],
 	});
-	const local: GraphLocalAnswer = { node: "n", element: 0, kind: "get", bytes: 1, partitionIndex: 0 };
+	const keys = { hashKey: kb("h"), sortKey: kb("s") };
+	const local: GraphLocalAnswer = { node: "n", keys, kind: "get", bytes: 1, partitionIndex: 0 };
 
 	function merge(...parts: Part[]) {
 		const answers = parts.map(({ reads, of = reads.map(({ readIndex }) => readIndex), local = [] }) => {
@@ -103,40 +106,23 @@ describe("mergeGraphStep — the reads that do not fit", () => {
 });
 
 describe("mergeGraphStep — the answers of the graph", () => {
-	/** Joins two parts whose local answers are queries with no item and a lower bound of 512 bytes. */
-	function mergeLocal(count: number) {
-		const request: GraphStepRequest = { ops: [], reads: [] };
-		const start = new Uint8Array(512) as ReturnType<typeof kb>;
+	it("drops the last answers when the fields of the answers are together above the limit", () => {
+		// The two parts have 60,000 answers with no bytes of values, and 40 MB of fields.
+		const bound = new Uint8Array(256) as ReturnType<typeof kb>;
 		const local = Array.from(
-			{ length: count },
-			(_, i): GraphLocalAnswer => ({
+			{ length: 30_000 },
+			(): GraphLocalAnswer => ({
 				node: "n",
-				element: 0,
-				...(i === 0 ? {} : { parent: { local: i - 1 } }),
+				partitionIndex: 0,
+				keys: { hashKey: kb("h"), interval: { lower: { value: bound, inclusive: true } } },
 				kind: "query",
 				bytes: 0,
-				pieces: [{ start, items: [], scannedCount: 0 }],
+				pieces: [{ start: bound, items: [], scannedCount: 0 }],
 			}),
 		);
-		const parts = [1, 2].map(() => ({ request, result: { reads: [], local, partitions: [] } }));
-		return mergeGraphStep(parts as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]).local;
-	}
-
-	it("moves the parent of each answer with the answers of its part", () => {
-		expect(mergeLocal(3).map(({ parent }) => parent)).toEqual([
-			undefined,
-			{ local: 0 },
-			{ local: 1 },
-			undefined,
-			{ local: 3 },
-			{ local: 4 },
-		]);
-	});
-
-	it("drops the last answers when the fields of the answers are together above the limit", () => {
-		// 60,000 answers have no bytes of values, and 40 MB of fields.
-		const local = mergeLocal(30_000);
-		expect(local.length).toBeGreaterThan(30_000);
-		expect(local.length * (512 + 160)).toBeLessThanOrEqual(24 * 1024 * 1024);
+		const parts = [1, 2].map(() => ({ request: { ops: [], reads: [] }, result: { reads: [], local, partitions: [] } }));
+		const joined = mergeGraphStep(parts as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]).local;
+		expect(joined.length).toBeGreaterThan(30_000);
+		expect(joined.length * (2 * 256 + 160)).toBeLessThanOrEqual(24 * 1024 * 1024);
 	});
 });

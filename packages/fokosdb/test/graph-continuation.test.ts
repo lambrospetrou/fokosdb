@@ -175,6 +175,35 @@ describe.concurrent("graphGetItems — local continuation", () => {
 		expect(stats.localReads).toBeGreaterThanOrEqual(24);
 	});
 
+	it("takes a dependent answer only from the partition that gave the item, when a router joins the partitions", async () => {
+		const db = makeDB({ rootTreesN: 1, hashSplitN: 4 });
+		const hashKeys = Array.from({ length: 24 }, (_, i) => `k${i}`);
+		await db.batchWriteItems({
+			items: [
+				{ operation: "put", hashKey: "list", data: { ids: hashKeys } },
+				// Items of different partitions name the same item.
+				...hashKeys.map((hashKey, i) => ({ operation: "put" as const, hashKey, data: { to: hashKeys[i % 4] } })),
+			],
+		});
+		await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName: "h.0" } });
+		await vi.waitFor(async () => {
+			const status = await db.admin.repartitionStatus({ partitionLogicalName: "h.0" });
+			expect(status.exists && status.split?.state).toBe("cleaned");
+		}, TARGET_WAIT);
+		const { results, stats } = await readBoth(db, {
+			list: { op: "get", hashKey: "list" },
+			items: { op: "forEach", from: "list", path: "$.ids", do: { op: "get", hashKey: { expr: element() } } },
+			targets: { op: "forEach", from: "items", do: { op: "get", hashKey: { expr: data("$.to") } } },
+		});
+		const partitions = results.items.elements.map((e: { partitionIndex: number }) => e.partitionIndex);
+		expect(new Set(partitions).size).toBeGreaterThan(2);
+		expect(results.targets.count).toBe(hashKeys.length);
+		// The partition of the list also answers its items. Each partition answers a target only for its own items.
+		const inList = partitions.filter((partition: number) => partition === results.list.partitionIndex);
+		const withTarget = partitions.filter((partition: number, i: number) => partition === partitions[i % 4]);
+		expect(stats.localReads).toBe(inList.length + withTarget.length);
+	});
+
 	it("carries the keys of the operations that completed before the step, but not the elements of a forEach", async () => {
 		const db = makeDB();
 		const [first, second] = keysAcrossPartitions(db, 2, "known");
@@ -361,6 +390,36 @@ describe("graphGetItems — scheduling", () => {
 		const { results, stats } = await graph;
 		expect(results).toMatchObject({ fast: { count: 1 }, slow: { count: 1 }, next: { count: 1 } });
 		expect(stats).toMatchObject({ waves: 2, localReads: 0 });
+	});
+
+	it("does not give an item a dependent answer that is older than the item", async () => {
+		const [root, late, early] = keysAcrossPartitions(db, 3, `older-${crypto.randomUUID()}`);
+		const target = { hashKey: early.hashKey, sortKey: "target" };
+		await db.putItem({ ...root, data: { keys: [late.hashKey, early.hashKey] } });
+		await db.putItem({ ...early, data: { to: target.hashKey } });
+		await db.putItem({ ...target, data: { v: 1 } });
+		await controlledPartition(db, late).testTxResponse("apiGraphGetStep", { migrating: true, times: 1_000_000 });
+		const sent = async () => (await txCalls(db, [early], "apiGraphGetStep")).length;
+		const before = await sent();
+		const graph = db.graphGetItems({
+			ops: {
+				root: { op: "get", ...root },
+				list: { op: "forEach", from: "root", path: "$.keys", do: { op: "get", hashKey: { expr: element() }, sortKey: root.sortKey } },
+				targets: { op: "forEach", from: "list", do: { op: "get", hashKey: { expr: data("$.to") }, sortKey: target.sortKey } },
+			},
+		});
+		// The partition of `early` answers, and has an answer for `target`. The partition of `late` did not read its item.
+		await vi.waitFor(async () => expect(await sent()).toBe(before + 1), TARGET_WAIT);
+		await db.transactWriteItems({
+			items: [
+				{ operation: "put", ...late, data: { to: target.hashKey } },
+				{ operation: "put", ...target, data: { v: 2 } },
+			],
+		});
+		await controlledPartition(db, late).testTxResponse("apiGraphGetStep", { migrating: true, times: 1 });
+		const { results, stats } = await graph;
+		expect(results.targets).toMatchObject({ elements: [{ item: { data: { v: 2 } } }, { item: { data: { v: 1 } } }] });
+		expect(stats.localReads).toBe(1);
 	});
 
 	it("carries a value of an earlier operation as a literal", async () => {

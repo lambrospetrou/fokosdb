@@ -845,8 +845,10 @@ not a valid key, or when the elements of a `forEach` come from that item. The op
 the step.
 
 **A part of a `forEach`.** The elements of one `forEach` can be in more than one partition. Each partition continues
-from the elements that it has. A later `forEach` over their items takes each element from one item of one read, so a
-local answer names that read and the position of the item in it. The Worker finds the position in the whole list.
+from the elements that it has. The partition does not know the position of an element in the whole list, so a local
+answer names its read by the operation and the keys. The Worker takes a local answer only when the same partition gave
+the item of the read in the same step. A local answer of another partition, or of another step, can be older than that
+item. Elements of one partition with the same keys share one local answer.
 
 **A part of a query.** A query that a router divides over range partitions is not complete in any one of them. The
 partitions do not continue from it. From milestone 5, the first range partition can complete a query with a `limit`,
