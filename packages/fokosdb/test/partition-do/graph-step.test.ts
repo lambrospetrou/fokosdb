@@ -164,8 +164,10 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 				{ op: 1, hashKey: second, sortKey: "7" },
 			],
 		);
-		expect(value.reads.map(found)).toEqual([["0", "1", "2", "3", "4", "5", "6", "7"], "7"]);
-		expect(value.left).toEqual([1]);
+		expect(value.reads.map((answer) => [answer.readIndex, found(answer)])).toEqual([
+			[0, ["0", "1", "2", "3", "4", "5", "6", "7"]],
+			[2, "7"],
+		]);
 	});
 
 	it("answers the read with the lowest index, also when the reads are in another order", async () => {
@@ -180,7 +182,6 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 			reads,
 		})) as unknown as FokosEnvelope<GraphStepResponse>;
 		expect(value.reads.map(({ readIndex, kind }) => [readIndex, kind])).toEqual([[0, "query"]]);
-		expect(value.left).toEqual([1, 2]);
 	});
 
 	it("reads a query of a promoted key from each range partition of its interval, in order and up to its limit", async () => {

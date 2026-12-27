@@ -18,7 +18,7 @@ describe("mergeGraphStep", () => {
 			ops: [{ name: "q", columns: [], query: { direction } }],
 			reads: [{ readIndex: 0, op: 0, hashKey: kb("h"), interval: {} }],
 		};
-		const parts = answers.map((answer) => ({ request, result: { reads: [answer], left: [], local: [], partitions: [] } }));
+		const parts = answers.map((answer) => ({ request, result: { reads: [answer], local: [], partitions: [] } }));
 		const { reads } = mergeGraphStep(parts as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]);
 		expect(reads).toHaveLength(1);
 		return reads[0];
@@ -46,7 +46,8 @@ describe("mergeGraphStep", () => {
 
 describe("mergeGraphStep — the reads that do not fit", () => {
 	const MB = 1024 * 1024;
-	type Part = { reads: GraphReadAnswer[]; left?: number[]; local?: GraphLocalAnswer[] };
+	/** `of` has the reads of the request of the part. Without it, the request has only the reads with an answer. */
+	type Part = { of?: number[]; reads: GraphReadAnswer[]; local?: GraphLocalAnswer[] };
 	const get = (readIndex: number, mb: number): GraphReadAnswer => ({ kind: "get", readIndex, bytes: mb * MB, partitionIndex: 0, row: [] });
 	const part = (readIndex: number, mb: number, start: string): GraphReadAnswer => ({
 		kind: "query",
@@ -57,13 +58,15 @@ describe("mergeGraphStep — the reads that do not fit", () => {
 	const local: GraphLocalAnswer = { node: "n", element: 0, kind: "get", bytes: 1, partitionIndex: 0 };
 
 	function merge(...parts: Part[]) {
-		const request: GraphStepRequest = {
-			ops: [{ name: "q", columns: [], query: { direction: "asc" } }],
-			reads: [0, 1, 2].map((readIndex) => ({ readIndex, op: 0, hashKey: kb("h"), interval: {} })),
-		};
-		const answers = parts.map((part) => ({ request, result: { left: [], local: [], partitions: [], ...part } }));
-		const { reads, left, local } = mergeGraphStep(answers as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]);
-		return { reads: reads.map(({ readIndex, kind }) => [readIndex, kind]), left, local: local.length };
+		const answers = parts.map(({ reads, of = reads.map(({ readIndex }) => readIndex), local = [] }) => {
+			const request: GraphStepRequest = {
+				ops: [{ name: "q", columns: [], query: { direction: "asc" } }],
+				reads: of.map((readIndex) => ({ readIndex, op: 0, hashKey: kb("h"), interval: {} })),
+			};
+			return { request, result: { reads, local, partitions: [] } };
+		});
+		const { reads, local } = mergeGraphStep(answers as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]);
+		return { reads: reads.map(({ readIndex, kind }) => [readIndex, kind]), local: local.length };
 	}
 
 	it("leaves a read that does not fit after the other ones, and gives no answer of the graph", () => {
@@ -72,16 +75,17 @@ describe("mergeGraphStep — the reads that do not fit", () => {
 				[0, "get"],
 				[2, "get"],
 			],
-			left: [1],
 			local: 0,
 		});
-		expect(merge({ reads: [get(0, 1)] }, { reads: [get(1, 1)], local: [local] })).toMatchObject({ left: [], local: 1 });
+		expect(merge({ reads: [get(0, 1)] }, { reads: [get(1, 1)], local: [local] })).toMatchObject({ local: 1 });
 	});
 
 	it("leaves the whole query when a part of it did not run", () => {
-		expect(merge({ reads: [get(0, 1)], left: [1] }, { reads: [part(1, 1, "a")] }, { reads: [], left: [1] })).toEqual({
-			reads: [[0, "get"]],
-			left: [1],
+		expect(merge({ of: [0, 1], reads: [get(0, 1)] }, { reads: [part(1, 1, "a")] }, { of: [1, 2], reads: [get(2, 1)] })).toEqual({
+			reads: [
+				[0, "get"],
+				[2, "get"],
+			],
 			local: 0,
 		});
 	});
@@ -93,7 +97,6 @@ describe("mergeGraphStep — the reads that do not fit", () => {
 				[1, "too_large"],
 				[2, "get"],
 			],
-			left: [],
 			local: 0,
 		});
 	});
@@ -115,7 +118,7 @@ describe("mergeGraphStep — the answers of the graph", () => {
 				pieces: [{ start, items: [], scannedCount: 0 }],
 			}),
 		);
-		const parts = [1, 2].map(() => ({ request, result: { reads: [], left: [], local, partitions: [] } }));
+		const parts = [1, 2].map(() => ({ request, result: { reads: [], local, partitions: [] } }));
 		return mergeGraphStep(parts as unknown as FokosPart<GraphStepRequest, GraphStepResponse>[]).local;
 	}
 

@@ -1053,17 +1053,15 @@ the local continuation. It has no separate number for a `forEach`: each element 
 - A partition runs its reads in the order of `readIndex`, and stops at the first read that goes above the limit. The
   reads after it do not run.
 - When the read that stops the call is the first read, it had the whole limit, so it is too large alone. Its answer has
-  the kind `too_large`, with the limit. Otherwise the list `left` of the step answer has the `readIndex` of the read
-  and of each read after it. A list of numbers is small. An answer for each of these reads can make the response too
-  large.
+  the kind `too_large`, with the limit. Otherwise the read and each read after it have no answer in the step answer.
 - The `merge` of a router uses the same rule for the answer bytes: a query whose joined answer is above the limit is
-  `too_large`, and a read that does not fit after the others is in `left`. When a part of a query is in `left`, the
-  whole query is in `left`. From milestone 5, a `merge` joins only a query with no `limit`.
-- **The Worker sends each read of `left` again,** in the next step to its partition. The caller sees only more steps in
-  `stats`. Each step makes progress, because its read with the lowest `readIndex` is never in `left`. For example, a
-  `forEach` with 50 MiB of items in one partition needs three steps.
-- A step answer with a read in `left` has no answer of the local continuation. The read runs again and can find a newer
-  item, with other keys for the reads after it.
+  `too_large`, and a read that does not fit after the others has no answer. When a part of a query has no answer, the
+  whole query has no answer. From milestone 5, a `merge` joins only a query with no `limit`.
+- **The Worker sends each read with no answer again,** in the next step to its partition. The caller sees only more
+  steps in `stats`. Each step makes progress, because its read with the lowest `readIndex` always has an answer. For
+  example, a `forEach` with 50 MiB of items in one partition needs three steps.
+- When a read of the step has no answer, the step answer has no answer of the local continuation. The read runs again
+  and can find a newer item, with other keys for the reads after it.
 - The limit protects one handler call, so it applies to each range partition of a query. A query that is `rejected` can
   thus succeed after its range partition splits. From milestone 5, each step of a query with a `limit` has the whole
   limit of a call, and no limit applies to the items of all its steps together.
@@ -1176,8 +1174,8 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
 - **After the first stable release,** each milestone that changes the step raises the level, and the reader comes
   first. For milestone 1, a release adds `apiGraphGetStep` to the partition, and the next release adds
   `graphGetItems` to the client. Milestone 2 adds the downstream graph to the request. Milestone 3 adds the
-  field `collect` to the request, and the errors of the reads to the answer. Milestone 4 adds the list
-  `left` and the kind `too_large` to the answer. Milestone 5 adds `limit` to a read and `next` to a query answer. Each
+  field `collect` to the request, and the errors of the reads to the answer. Milestone 4 adds the kind `too_large` to
+  the answer, and lets a read have no answer. Milestone 5 adds `limit` to a read and `next` to a query answer. Each
   needs the same two releases.
 
 ## 5. Alternative Options

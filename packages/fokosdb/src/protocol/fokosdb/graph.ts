@@ -120,11 +120,10 @@ export type GraphReadAnswer = { readIndex: number } & GraphReadData;
 export type GraphLocalAnswer = { node: string; element: number; parent?: { read: number } | { local: number } } & GraphReadData;
 
 /**
- * `reads` has one answer for each read of the request that is not in `left`, in the order of `readIndex`.
- * `left` has the `readIndex` of each read that did not fit after the other reads. The caller sends it again.
- * The read with the lowest `readIndex` is never in it, so each call makes progress. `local` has the reads
- * that a partition continued with, each one after the reads that it depends on. A read of the graph that
- * is not in `local` did not run. `local` is empty when `left` is not: a read that runs again can give another
- * key to the reads after it.
+ * `reads` has the answers in the order of `readIndex`. A read of the request that has no answer did not fit
+ * after the other reads, and the caller sends it again. The read with the lowest `readIndex` always has an
+ * answer, so each call makes progress. `local` has the reads that a partition continued with, each one after
+ * the reads that it depends on. A read of the graph that is not in `local` did not run. `local` is empty when a
+ * read of the request has no answer: a read that runs again can give another key to the reads after it.
  */
-export type GraphStepResponse = { reads: GraphReadAnswer[]; left: number[]; local: GraphLocalAnswer[]; partitions: WirePartitionMeta[] };
+export type GraphStepResponse = { reads: GraphReadAnswer[]; local: GraphLocalAnswer[]; partitions: WirePartitionMeta[] };

@@ -322,7 +322,9 @@ class GraphRun {
 				const { value, routing, clientRpcs } = answer;
 				this.#stepRpcs += clientRpcs;
 				const indexes = this.#joinMeta(answerMeta(value.partitions, routing));
+				const noAnswer = new Set(footprintIndexes);
 				for (const read of value.reads) {
+					noAnswer.delete(read.readIndex);
 					this.#bytesRead += read.bytes;
 					const pending = reads[read.readIndex];
 					const { op, index, request, found = [] } = pending;
@@ -334,7 +336,9 @@ class GraphRun {
 					}
 					this.#finish(pending, this.#stateOf(op, index, request, { answer, indexes, continued: new Map() }));
 				}
-				for (const readIndex of value.left) {
+				// Without an answer, the same step would go out again without an end.
+				invariant(noAnswer.size < footprintIndexes.length, "fokos/graphGetItems: a step answers at least one read");
+				for (const readIndex of noAnswer) {
 					const read = reads[readIndex];
 					this.#resend.push({ ...read, depth: read.depth + 1 });
 				}

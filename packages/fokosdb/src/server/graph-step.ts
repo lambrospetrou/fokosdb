@@ -1,7 +1,7 @@
 /**
  * The operation `apiGraphGetStep`: the sub-request of one owner, the reads of one partition, and the
  * join of the parts. All the reads of one call share one `StepBudget`. A read that does not fit after the
- * other reads is in `left`, and the caller sends it again. A read that does not fit alone is `too_large`.
+ * other reads has no answer, and the caller sends it again. A read that does not fit alone is `too_large`.
  * With `collect`, a read that fails does not stop the other reads.
  *
  * After its reads, a partition continues with the operations of `GraphStepRequest.graph`: it runs each of
@@ -85,16 +85,25 @@ export function mergeGraphStep(parts: ReadonlyArray<FokosPart<GraphStepRequest, 
 		return parts[0].result;
 	}
 	const answers: GraphReadAnswer[] = [];
-	const notRun: number[] = [];
 	const local: GraphLocalAnswer[] = [];
 	const partitions: GraphStepResponse["partitions"] = [];
-	for (const { result } of parts) {
+	const ops = new Map<number, GraphStepOp>();
+	// The reads with a part that has no answer.
+	const missing = new Set<number>();
+	for (const { request, result } of parts) {
 		const offset = partitions.length;
 		const localOffset = local.length;
+		const answered = new Set<number>();
 		for (const answer of result.reads) {
+			answered.add(answer.readIndex);
 			answers.push(answer.kind === "get" ? withOffset(answer, offset) : answer);
 		}
-		notRun.push(...result.left);
+		for (const { readIndex, op } of request.reads) {
+			ops.set(readIndex, request.ops[op]);
+			if (!answered.has(readIndex)) {
+				missing.add(readIndex);
+			}
+		}
 		for (const answer of result.local) {
 			const moved = answer.kind === "get" ? withOffset(answer, offset) : answer;
 			const { parent } = moved;
@@ -102,12 +111,11 @@ export function mergeGraphStep(parts: ReadonlyArray<FokosPart<GraphStepRequest, 
 		}
 		partitions.push(...result.partitions);
 	}
-	const { reads, left } = joinReads(
-		answers,
-		notRun,
-		parts.map((part) => part.request),
+	const reads = joinReads(
+		answers.filter(({ readIndex }) => !missing.has(readIndex)),
+		ops,
 	);
-	return { reads, left, local: left.length > 0 ? [] : fitting(local, reads), partitions };
+	return { reads, local: reads.length < ops.size ? [] : fitting(local, reads), partitions };
 }
 
 /**
@@ -164,33 +172,29 @@ export function runGraphStep(req: GraphStepRequest, host: GraphStepHost): SqlMet
 		scannedItems: MAX_EVALUATED_ITEMS_PER_PAGE,
 		scannedBytes: MAX_EVALUATED_BYTES_PER_PAGE,
 	};
-	const answers: GraphReadAnswer[] = [];
-	const notRun: number[] = [];
+	let answers: GraphReadAnswer[] = [];
 	let limit: GraphReadLimit | undefined;
 	// The runtime can change the order of the reads. In this order, the read with the lowest `readIndex` is the
 	// first one in each partition, so it always gets an answer.
 	const ordered = req.reads.toSorted((a, b) => a.readIndex - b.readIndex);
 	for (const read of ordered) {
 		const { readIndex } = read;
-		if (limit === undefined) {
-			const answer = { readIndex, ...runStepRead(req, read, budget, host, metrics) };
-			budget.answerBytes -= answerBytes(answer);
-			limit = limitAbove(budget);
-			if (limit === undefined) {
-				answers.push(answer);
-				continue;
-			}
+		const answer = { readIndex, ...runStepRead(req, read, budget, host, metrics) };
+		budget.answerBytes -= answerBytes(answer);
+		limit = limitAbove(budget);
+		if (limit !== undefined) {
+			// The first read had the whole budget. A query can have more than one part here, each one a read.
+			answers =
+				readIndex === ordered[0].readIndex
+					? [{ kind: "too_large", readIndex, bytes: 0, limit }]
+					: answers.filter((answer) => answer.readIndex !== readIndex);
+			break;
 		}
-		// The first read had the whole budget. A query can have more than one part here, each one a read.
-		if (readIndex === ordered[0].readIndex) {
-			answers.push({ kind: "too_large", readIndex, bytes: 0, limit });
-		} else {
-			notRun.push(readIndex);
-		}
+		answers.push(answer);
 	}
-	const { reads, left } = joinReads(answers, notRun, [req]);
-	const local = req.graph === undefined || left.length > 0 ? [] : continueGraph(req, req.graph, reads, budget, host, metrics);
-	return { reads, left, local, ...metrics };
+	const reads = joinReads(answers, new Map(ordered.map(({ readIndex, op }) => [readIndex, req.ops[op]])));
+	const local = req.graph === undefined || limit !== undefined ? [] : continueGraph(req, req.graph, reads, budget, host, metrics);
+	return { reads, local, ...metrics };
 }
 
 /** Runs one read of `req.reads`. With `collect`, an error is its answer. */
@@ -419,48 +423,22 @@ function runQuery(
 }
 
 /**
- * One answer for each `readIndex`, in its order, inside the byte limit. A query with no limit can have more
- * than one answer: one for each part of its interval. `notRun` has the reads with a part that did not run. `requests`
- * are the requests of the answers.
+ * One answer for each `readIndex`, in its order. An answer that does not fit inside the byte limit is not in
+ * the list. A query with no limit can have more than one answer: one for each part of its interval. `ops` has
+ * the operation of each `readIndex`.
  */
-function joinReads(
-	answers: readonly GraphReadAnswer[],
-	notRun: readonly number[],
-	requests: readonly GraphStepRequest[],
-): Pick<GraphStepResponse, "reads" | "left"> {
-	const left = new Set(notRun);
-	const byRead = new Map<number, GraphReadAnswer[]>();
-	for (const answer of answers) {
-		const parts = byRead.get(answer.readIndex);
-		if (parts === undefined) {
-			byRead.set(answer.readIndex, [answer]);
-		} else {
-			parts.push(answer);
-		}
-	}
-	const ops = new Map<number, GraphStepOp>();
-	if (byRead.size < answers.length) {
-		for (const request of requests) {
-			for (const { readIndex, op } of request.reads) {
-				ops.set(readIndex, request.ops[op]);
-			}
-		}
-	}
+function joinReads(answers: readonly GraphReadAnswer[], ops: ReadonlyMap<number, GraphStepOp>): GraphReadAnswer[] {
 	let remaining = MAX_PAYLOAD_BYTES_PER_BATCH;
 	const reads: GraphReadAnswer[] = [];
+	const byRead = Map.groupBy(answers, ({ readIndex }) => readIndex);
 	for (const [readIndex, parts] of [...byRead].sort(([a], [b]) => a - b)) {
-		if (left.has(readIndex)) {
-			continue;
-		}
 		const answer = parts.length === 1 ? parts[0] : joinQuery(parts, ops.get(readIndex)?.query);
-		if (answerBytes(answer) > remaining) {
-			left.add(readIndex);
-		} else {
+		if (answerBytes(answer) <= remaining) {
 			remaining -= answerBytes(answer);
 			reads.push(answer);
 		}
 	}
-	return { reads, left: [...left] };
+	return reads;
 }
 
 /**
