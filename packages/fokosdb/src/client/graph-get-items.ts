@@ -7,6 +7,7 @@
 import type {
 	GraphQueryPiece,
 	GraphReadData,
+	GraphReadKeys,
 	GraphStepNode,
 	GraphStepRead,
 	GraphStepRequest,
@@ -34,7 +35,6 @@ import {
 	readStateOf,
 	stepNodeOf,
 	type GraphOpState,
-	type GraphReadRequest,
 	type GraphReadState,
 } from "../shared/graph/bind.js";
 import { nameGraphOp, planGraph, type GraphNode, type GraphReadNode, type GraphTransactGetNode } from "../shared/graph/plan.js";
@@ -70,7 +70,7 @@ type OpenOp = { node: GraphReadNode; reads: GraphReadState[]; answers: AnsweredR
  * One read to send, in the call at `depth` of a chain. Its answer goes to `op.reads[index]`. `found` is present
  * for the rest of a query with a limit: the pieces of its earlier calls.
  */
-type PendingRead = { op: OpenOp; request: GraphReadRequest; index: number; depth: number; found?: readonly GraphQueryPiece[] };
+type PendingRead = { op: OpenOp; keys: GraphReadKeys; index: number; depth: number; found?: readonly GraphQueryPiece[] };
 
 /** What a partition gave for one read, with the index in `meta` of each partition of its call. */
 type AnsweredRead = { answer: GraphReadData; indexes: readonly number[]; continued: ContinuedReads };
@@ -210,7 +210,7 @@ class GraphRun {
 	}
 
 	/** Stores the states of the reads that have one or have an answer, and adds the reads to send to `pending`. */
-	#open(node: GraphReadNode, bound: Array<GraphReadRequest | GraphReadState>, depth: number, pending: PendingRead[]): void {
+	#open(node: GraphReadNode, bound: Array<GraphReadKeys | GraphReadState>, depth: number, pending: PendingRead[]): void {
 		const { name } = node;
 		const list = listOf(node);
 		const items = list === undefined ? undefined : this.#answersOfItems(this.#opened.get(list)!);
@@ -225,7 +225,7 @@ class GraphRun {
 				items === undefined ? this.#continued.get(name)?.[index] : items[index].read?.continued.get(name)?.[items[index].row];
 			if (answered === undefined) {
 				op.left++;
-				pending.push({ op, request: read, index, depth: depth + 1 });
+				pending.push({ op, keys: read, index, depth: depth + 1 });
 			} else {
 				this.#localReads++;
 				op.reads[index] = this.#stateOf(op, index, read, answered);
@@ -296,7 +296,7 @@ class GraphRun {
 	/** The calls of the reads of one shard group: one step to each partition. */
 	#steps(index: string | undefined, reads: readonly PendingRead[]): Array<() => Promise<void>> {
 		const partitions = this.#deps.partitions(index);
-		const spans = reads.map(({ request }) => graphReadSpan(request.keys, (hashKey) => partitions.routingHashOf(hashKey)));
+		const spans = reads.map(({ keys }) => graphReadSpan(keys, (hashKey) => partitions.routingHashOf(hashKey)));
 		return partitions.plan(spans).map(({ ctx, footprintIndexes }) => {
 			// The graph of the step depends on the state of now, so the request is made before any call starts.
 			const request = this.#stepRequest(index, reads, footprintIndexes);
@@ -327,14 +327,14 @@ class GraphRun {
 					noAnswer.delete(read.readIndex);
 					this.#bytesRead += read.bytes;
 					const pending = reads[read.readIndex];
-					const { op, index, request, found = [] } = pending;
+					const { op, index, keys, found = [] } = pending;
 					const answer = read.kind === "query" ? { ...read, pieces: [...found, ...read.pieces] } : read;
-					const rest = restOf(op.node, request, answer);
+					const rest = restOf(op.node, keys, answer);
 					if (rest !== undefined) {
 						this.#resend.push({ ...pending, ...rest, depth: pending.depth + 1 });
 						continue;
 					}
-					this.#finish(pending, this.#stateOf(op, index, request, { answer, indexes, continued: new Map() }));
+					this.#finish(pending, this.#stateOf(op, index, keys, { answer, indexes, continued: new Map() }));
 				}
 				// Without an answer, the same step would go out again without an end.
 				invariant(noAnswer.size < footprintIndexes.length, "fokos/graphGetItems: a step answers at least one read");
@@ -375,11 +375,11 @@ class GraphRun {
 		}
 	}
 
-	#stateOf(op: OpenOp, index: number, request: GraphReadRequest, answered: AnsweredRead): GraphReadState {
+	#stateOf(op: OpenOp, index: number, keys: GraphReadKeys, answered: AnsweredRead): GraphReadState {
 		const { answer, indexes } = answered;
 		op.answers[index] = answered;
 		try {
-			return readStateOf(op.node.read, request, answer, (i) => indexes[i]);
+			return readStateOf(op.node.read, keys, answer, (i) => indexes[i]);
 		} catch (e) {
 			return this.#fail(e, op.node, elementIndex(op.node, index));
 		}
@@ -390,14 +390,14 @@ class GraphRun {
 		const ops: Array<GraphStepRequest["ops"][number]> = [];
 		const used = new Map<string, number>();
 		const stepReads = at.map((readIndex): GraphStepRead => {
-			const { op, request } = reads[readIndex];
+			const { op, keys } = reads[readIndex];
 			const { name, read } = op.node;
 			let opIndex = used.get(name);
 			if (opIndex === undefined) {
 				opIndex = ops.push({ name, ...read.step }) - 1;
 				used.set(name, opIndex);
 			}
-			return { readIndex, op: opIndex, ...request.keys };
+			return { readIndex, op: opIndex, ...keys };
 		});
 		const graph = this.#deps.localContinuation ? this.#continuation(index, new Set(used.keys())) : [];
 		return { ops, reads: stepReads, ...(this.#collect ? { collect: true } : {}), ...(graph.length === 0 ? {} : { graph }) };
@@ -421,12 +421,7 @@ class GraphRun {
 }
 
 /** The rest of a query with a limit, after an answer that ends before the limit and before the end of the interval. */
-function restOf(
-	{ read }: GraphReadNode,
-	request: GraphReadRequest,
-	answer: GraphReadData,
-): Pick<PendingRead, "request" | "found"> | undefined {
-	const { keys } = request;
+function restOf({ read }: GraphReadNode, keys: GraphReadKeys, answer: GraphReadData): Pick<PendingRead, "keys" | "found"> | undefined {
 	if (answer.kind !== "query" || answer.next === undefined) {
 		return undefined;
 	}
@@ -435,7 +430,7 @@ function restOf(
 	const { pieces, next } = answer;
 	const interval = query.direction === "asc" ? clipToChildRange(keys.interval, next, null) : clipToChildRange(keys.interval, null, next);
 	const limit = query.limit - pieces.reduce((sum, { items }) => sum + items.length, 0);
-	return { request: { ...request, keys: { ...keys, interval, limit } }, found: pieces };
+	return { keys: { ...keys, interval, limit }, found: pieces };
 }
 
 const indexOf = ({ read }: GraphReadNode): string | undefined => (read.op === "query" ? read.index : undefined);

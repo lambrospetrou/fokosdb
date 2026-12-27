@@ -279,15 +279,14 @@ function continueGraph(
 				if ("outcome" in read) {
 					continue;
 				}
-				const { keys } = read;
 				const owned =
-					"interval" in keys
-						? ownsInterval(call, keys.hashKey, sortKeyStorageInterval(routingHashOf(keys.hashKey), keys.hashKey, keys.interval))
-						: call.owns(keys);
+					"interval" in read
+						? ownsInterval(call, read.hashKey, sortKeyStorageInterval(routingHashOf(read.hashKey), read.hashKey, read.interval))
+						: call.owns(read);
 				if (!owned) {
 					continue;
 				}
-				const answer = runRead(node.read.step, keys, budget, host, metrics);
+				const answer = runRead(node.read.step, read, budget, host, metrics);
 				budget.answerBytes -= localBytes(node.name, answer);
 				if (limitAbove(budget) !== undefined) {
 					return local;

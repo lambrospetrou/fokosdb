@@ -57,11 +57,8 @@ export type GraphOpRows =
 /** Gives the outcome of a read or of an operation that failed with `e`, or throws. `index` is the position of the element. */
 export type GraphFail = (e: unknown, index?: number) => GraphNotRun;
 
-/** One read before its call: the keys of its result, and the encoded keys. */
-export type GraphReadRequest = { hashKey: HashKey; sortKey?: SortKey; keys: GraphReadKeys };
-
-/** What an operation does when its dependencies are known. A read with an `outcome` needs no call. */
-export type GraphReadBinding = GraphNotRun | { kind: "reads"; reads: Array<GraphReadRequest | GraphReadState> };
+/** What an operation does when its dependencies are known: the keys of each read to send, or the state of a read that needs no call. */
+export type GraphReadBinding = GraphNotRun | { kind: "reads"; reads: Array<GraphReadKeys | GraphReadState> };
 export type GraphBinding = GraphReadBinding | { kind: "transactGet"; items: TransactGetItemKey[] };
 
 /** The node of a client, or of a step. Only a client fails the graph for a `path` that is absent. */
@@ -288,7 +285,7 @@ class KeyBinder {
 	}
 }
 
-function bindRead(read: GraphStepReadPlan, keys: KeyBinder, limits: FokosDBLimits): GraphReadRequest | GraphReadState {
+function bindRead(read: GraphStepReadPlan, keys: KeyBinder, limits: FokosDBLimits): GraphReadKeys | GraphReadState {
 	const hashKey = keys.bind(read.hashKey, "hashKey");
 	if (read.op === "get") {
 		const sortKey = read.sortKey === undefined ? undefined : keys.bind(read.sortKey, "sortKey");
@@ -296,12 +293,8 @@ function bindRead(read: GraphStepReadPlan, keys: KeyBinder, limits: FokosDBLimit
 			return keys.skip;
 		}
 		return {
-			hashKey,
-			...(sortKey === undefined ? {} : { sortKey }),
-			keys: {
-				hashKey: GRAPH_KEY_ENCODERS.hashKey(hashKey, limits),
-				sortKey: sortKey === undefined ? KeyCodec.encodeOptional(undefined) : GRAPH_KEY_ENCODERS.sortKey(sortKey, limits),
-			},
+			hashKey: GRAPH_KEY_ENCODERS.hashKey(hashKey, limits),
+			sortKey: sortKey === undefined ? KeyCodec.encodeOptional(undefined) : GRAPH_KEY_ENCODERS.sortKey(sortKey, limits),
 		};
 	}
 	const condition =
@@ -316,7 +309,7 @@ function bindRead(read: GraphStepReadPlan, keys: KeyBinder, limits: FokosDBLimit
 	if (interval === null || isEmptySkInterval(interval)) {
 		return { outcome: "ok", count: 0, rows: [], result: { outcome: "ok", count: 0, items: [], scannedCount: 0 } };
 	}
-	return { hashKey, keys: { hashKey: hk, interval } };
+	return { hashKey: hk, interval };
 }
 
 /**
@@ -366,12 +359,12 @@ export function graphReadSpan(keys: GraphReadKeys, routingHashOf: (hashKey: KeyB
 }
 
 /**
- * The state of one read from the answer of the partition. `partitionIndex` is the index of the partition
- * of a get in the `meta` of the call.
+ * The state of the read of `keys` from the answer of the partition. `partitionIndex` is the index of the
+ * partition of a get in the `meta` of the call.
  */
 export function readStateOf(
 	read: GraphReadPlan,
-	request: Pick<GraphReadRequest, "hashKey" | "sortKey">,
+	keys: GraphReadKeys,
 	answer: GraphReadData,
 	partitionIndex: (index: number) => number,
 ): GraphReadState {
@@ -401,7 +394,10 @@ export function readStateOf(
 					result: { outcome: "ok", count: 0, partitionIndex: partitionIndex(answer.partitionIndex) },
 				};
 			}
-			const item = itemOf(read, row, () => ({ hashKey: request.hashKey, sortKey: request.sortKey }));
+			const item = itemOf(read, row, () => ({
+				hashKey: KeyCodec.decode(keys.hashKey),
+				sortKey: "sortKey" in keys ? decodeSortKey(keys.sortKey) : undefined,
+			}));
 			return {
 				outcome: "ok",
 				count: 1,
@@ -412,6 +408,7 @@ export function readStateOf(
 		}
 		case "query": {
 			const gsi = read.op === "query" && read.index !== undefined;
+			const hashKey = KeyCodec.decode(keys.hashKey);
 			const rows = rowsOf(answer);
 			const items: ReadResultItem[] = [];
 			let scannedCount = 0;
@@ -420,10 +417,7 @@ export function readStateOf(
 				for (const { sk, row } of piece.items) {
 					const item = itemOf(read, row, () => {
 						invariant(sk, "fokos/graphGetItems: a complete item of a query has its sort key");
-						return {
-							hashKey: request.hashKey,
-							...(gsi ? gsiKeys(sk) : { sortKey: sk.byteLength === 0 ? undefined : KeyCodec.decode(sk) }),
-						};
+						return { hashKey, ...(gsi ? gsiKeys(sk) : { sortKey: decodeSortKey(sk) }) };
 					});
 					if (item !== undefined) {
 						items.push(item);
@@ -434,6 +428,8 @@ export function readStateOf(
 		}
 	}
 }
+
+const decodeSortKey = (sortKey: KeyBytes): SortKey | undefined => (sortKey.byteLength === 0 ? undefined : KeyCodec.decode(sortKey));
 
 /** The row of each item that a read found. */
 export function rowsOf(answer: GraphReadData): ProjectedWireRow[] {
