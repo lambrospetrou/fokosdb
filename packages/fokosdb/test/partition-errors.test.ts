@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { FokosDB } from "../src/client/db.js";
+import { conditionTree } from "../src/shared/expression/test-fixtures.js";
 import { isFokosDBError } from "../src/shared/errors-operations.js";
 import { testCoordinatorRef, testPartitionStub } from "./stub-helpers.js";
 import { openedRpc } from "./partition-do/helpers.js";
@@ -29,7 +30,10 @@ async function errorOf(call: () => Promise<unknown>): Promise<FokosError> {
 }
 
 describe("the errors of a partition, through the public API", () => {
-	it("reports a write to an item that a transaction holds as item_locked_by_transaction", async () => {
+	it.each([
+		{ operation: "put", data: "held", kind: "text" },
+		{ operation: "check", condition: conditionTree({ op: "not_exists", args: [{ ref: "hashKey" }] }) },
+	] as const)("reports a write to an item that the $operation of a transaction holds as item_locked_by_transaction", async (held) => {
 		const db = makeDB();
 		const key = { hashKey: `locked-${crypto.randomUUID()}`, sortKey: "s" };
 		const hashKey = KeyCodec.encode(key.hashKey);
@@ -41,7 +45,7 @@ describe("the errors of a partition, through the public API", () => {
 			transactionId,
 			coordinator: testCoordinatorRef(),
 			transactionTimestamp: Date.now(),
-			items: [{ opIndex: 0, hashKey, sortKey, operation: "put", data: "held", kind: "text" }],
+			items: [{ opIndex: 0, hashKey, sortKey, ...held }],
 		});
 
 		// The error carries the routing meta of the partition, without its internal routing state, as a result does.

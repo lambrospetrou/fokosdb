@@ -124,8 +124,9 @@ key. A cancelled transaction gives one such read for each condition, because eac
 **Limits.** A search that reaches 1,000,000 states fails the run, and the message names the limit. In 18,000 simulated
 runs with correct answers, the largest search had less than 66,000 states.
 
-**Defects that we still miss.** A `transactGetItems` that does not compare its two reads. No fault makes a read slow,
-so no transaction commits between the reads of two partitions.
+**Defects that the check misses.** A `transactGetItems` that does not compare its two reads, because no fault makes a
+read slow. A single write that ignores the lock of a `check`. `tx-read-revisions.test.ts` and `partition-errors.test.ts`
+find them.
 
 #### 4.2.2 The differential run
 
@@ -174,8 +175,9 @@ tables, so the model suites stay.
 check fails after 40 s, because two recovery attempts of one transaction can be 30 s apart.
 
 Each suite that writes transactions calls it one time, after the last run of a property. A wrong state stays in the
-table, so one call finds what each run left. The report names the object and the transaction, but it has no seed. The
-two suites that split a range tree also call it, because no suite with transactions promotes a key.
+table, so one call finds what each run left. The report names the object and the transaction, and it has the command
+that runs the seed again. It does not name the run. The two suites that split a range tree also call it, because no
+suite with transactions promotes a key.
 
 **Defects that we still miss.** A split that loses or keeps a lock that it moves. No suite holds a lock on a partition
 while the partition splits.

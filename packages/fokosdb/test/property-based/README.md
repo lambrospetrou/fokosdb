@@ -31,6 +31,8 @@ Every run of the seed up to the failure (run 258), and the shrink again:
 
 Copy a command and run it. You do not change a suite to replay it.
 
+A check after the runs of a property can also fail, for example the check of the end state. Its report has one command, which runs every input of the seed again.
+
 | Variable                     | Value                              | Effect                                                                                                          |
 | ---------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `FOKOS_PROPERTY_SEED`        | `seed` of the report               | Every property of the run uses this seed.                                                                       |

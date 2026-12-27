@@ -2,11 +2,11 @@
 //
 //   1. It applies FOKOS_PROPERTY_SEED and FOKOS_PROPERTY_PATH to every `fc.assert`, so a shell command
 //      replays a failure and no suite changes.
-//   2. It adds the replay commands to the report of a failure.
+//   2. It adds the replay commands to the report of a failure, also when a check after the property fails.
 //
 // README.md in this directory says how to replay a failure and when a replay does not reproduce it.
 import fc from "fast-check";
-import { expect } from "vitest";
+import { afterEach, beforeEach, expect } from "vitest";
 
 // `vitest.config.ts` substitutes these constants into this module when it builds it.
 declare const __FOKOS_PROPERTY_SEED__: string;
@@ -65,8 +65,22 @@ function replayCommands(details: fc.RunDetails<unknown>, message: string): strin
 	return lines.join("\n");
 }
 
+// The last property of the test, when it passed. A check after the property can still fail, for example the check
+// of the end state, and its report then needs the seed too.
+let passed: fc.RunDetails<unknown> | undefined;
+beforeEach(() => {
+	passed = undefined;
+});
+afterEach(({ task }) => {
+	const error = task.result?.errors?.[0];
+	if (error !== undefined && passed !== undefined) {
+		error.message += `\n${replayCommands(passed, "")}`;
+	}
+});
+
 fc.installGlobalPlugin(() => ({
 	onAllRunsComplete: (details) => {
+		passed = details.failed ? undefined : details;
 		if (!details.failed) {
 			return;
 		}
