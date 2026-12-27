@@ -39,6 +39,15 @@ export default defineConfig({
 		// and a split under load can need more. That limit stops the setup of a full file before the
 		// file can report a state.
 		hookTimeout: 45_000,
+		// A Durable Object can continue its background work after the last test of a file. It can then write a log, or
+		// start another object, which asks Vitest for the module of its class. When Vitest closes the file at that
+		// moment, it reports the call that has no answer as an unhandled error, and the run fails although each test
+		// passed. No test waits for these two calls. Every other unhandled error must still fail the run.
+		onUnhandledError(error) {
+			if (/^\[vitest-worker\]: Closing rpc while "(onUserConsoleLog|resolve)" was pending$/.test(error.message)) {
+				return false;
+			}
+		},
 	},
 	plugins: [
 		cloudflareTest({
