@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-11-27
 **Author:** Lambros Petrou
-**Status:** Milestones 1 to 4 are built.
+**Status:** Milestones 1 to 4 are built. Milestone 5 is not built.
 **Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 References:
@@ -157,7 +157,8 @@ it can before the graph makes another hop.
 - The Worker must not evaluate an expression.
 - A partition must continue only the reads of its own shard group.
 - A partition must run only the reads in the scope of its call. For a query, the scope must hold the whole interval.
-- A query must be complete in its step. The graph returns no cursor.
+- A query must be complete before its dependents run. The graph returns no cursor.
+- From milestone 5, a query with a `limit` must not depend on a range partition that it does not need.
 - A transient fault of a step must not fail the graph before the retries of the client run out.
 - In milestones 1 and 2, the first failed read must fail the whole graph. The error must name the operation.
 - A read that does not fit in the step answer must have an outcome. It must not be dropped.
@@ -172,7 +173,7 @@ it can before the graph makes another hop.
 - **Snapshot consistency across the whole graph.** It costs too much. Section 5 gives the reasons.
 - **A `get` on a GSI.** A GSI key does not identify one entry (fact 9 of section 1.2). A `query` with `limit: 1` reads
   the first entry of a GSI key.
-- **Pagination across a graph.** A query is complete in its step (section 4.2.7).
+- **Pagination across a graph.** A query in a result is complete (section 4.2.7).
 - **A callback synchronization point**, **a partition as a hub**, **values from two operations**, **values in a query
   filter**, **nested `forEach`**, **a snapshot of keys from an array**, and **batching optimizations.** Appendix A
   records each design.
@@ -197,6 +198,9 @@ it can before the graph makes another hop.
 4. **Limits (section 4.2.15).** One limit on the items and the bytes that a partition reads in one call. The Worker
    sends a read again when it did not fit only because of other reads. A read that is too large alone is `rejected`
    with `response_too_large`, and `retry` never has it.
+5. **A query with a `limit` reads one range partition at a time (section 4.2.7).** The runtime change first: an
+   interval span that goes only to its first owner. Then `next` in the step answer, and the rest of the query in the
+   next step of the Worker. This milestone removes the cut at `limit` from the `merge`.
 
 ## 4. Proposed Solution
 
@@ -613,18 +617,65 @@ request runs on the partition during that call. Milestone 4 sets a limit on the 
   is not promoted, the hash owner of the key reads the query. When the hash key is promoted, the runtime plans the
   range tree of the key, and sends one sub-request to each range partition that the interval touches. No partition
   sends a second request of its own, and no partition reads keys that it does not own.
-- Each range partition reads up to `limit` items of its part of the interval. The `merge` of the step puts the parts
-  of one query in the order of the query, and cuts them at `limit`. The range partitions read in parallel, so a query
-  across `n` range partitions reads at most `n × limit` items to return `limit`.
-- A query that is too large for one partition call gives no items (section 4.2.15). When one part of a query is too
-  large or fails, the `merge` gives that answer to the whole query, but not when the parts before it already hold
-  `limit` items. A split of the hash key adds such a part, and it must not stop a query that gave a result before. A
-  query never returns a part of its items.
-- A router can join parts that are not adjacent, because another router can have a part between them. The inner router
-  does not know if the parts of the outer router hold the `limit` before the part that failed. Thus the answer of the
-  inner `merge` has the place of that part, and in `before` the items before it. The outer `merge` joins these items
-  with its other parts, and applies the same rule. A query with no `limit` has no `before`, because its failure always
-  has an effect.
+- A query with no `limit` needs each range partition of its interval. The range partitions read in parallel, and the
+  `merge` of the step puts the parts of the query in the order of the query.
+- A query with a `limit` reads its range partitions one at a time, in the order of the query. It stops when it has
+  `limit` items.
+- A query never returns a part of its items. When one part of a query is too large (section 4.2.15) or fails, the
+  whole query has that outcome.
+
+**A query with a `limit` (milestone 5).** Milestones 1 to 4 read each range partition of such a query in parallel, and
+the `merge` cuts the items at `limit`. With `limit: 1` over 20 range partitions, 19 range partitions read for nothing.
+The query is as slow as the slowest of them, and it fails when one of them does not answer. In milestone 5:
+
+1. The Worker sends the query in a step with the other reads of the partition, as before. The runtime sends the query
+   only to the first range partition in the order of the query. For `scanIndexForward: false`, that is the last one of
+   the interval.
+2. The range partition reads up to `limit` items of its part. When it has fewer items and the interval continues after
+   its part, its answer has `next`: the sort key where its part ends.
+3. The Worker keeps the items. It sends the rest of the interval in its next step, with the number of items that the
+   query still needs. This read is an ordinary read of the step, with the other reads that are ready.
+4. The Worker repeats 3 until an answer has no `next`. Then the query is complete, and its dependents run.
+   `scannedCount` is the sum over the answers.
+
+Example: a query for the last 20 comments of a post, over 20 range partitions. When the last range partition has 20
+comments or more, the query reads one range partition in one step. When it has 5 comments, the query reads two range
+partitions in two steps.
+
+**The runtime change.** The `interval` span gets the optional field `first: "asc" | "desc"`, for a `fan_out` only. The
+interval planner already gives the visits of the span in order. With `first`, it plans in that order and keeps only the
+first visit.
+
+- Each router applies the rule to the interval that it gets. Thus one range partition runs the query at each depth of
+  the range tree.
+- A clipped span keeps `first`. The fallback after a stale route plans the clipped span again, and that plan must also
+  have one visit.
+- During an import, the source plans the span inside the caller slice with the same planner. The rule needs no other
+  code.
+
+**The step.** The changes to the types in `protocol/fokosdb/graph.ts`:
+
+- A query answer gets the optional field `next`. It is the end of the part for an ascending query, and the start of the
+  part for a descending query. The rest of the query is on the other side of it. `next` is a key, so a split between
+  two steps loses no item and repeats no item.
+- `split` sets `part` on a query with a `limit` when the interval continues after the part. The range partition gives
+  `next` only for such a read.
+- A read gets the optional field `limit`: the number of items that a query still needs. It replaces the `limit` of the
+  operation for this read.
+- The `merge` never joins two parts of a query with a `limit`. The cut at `limit`, the field `before` of an answer that
+  failed, and the field `scanned` of an item are removed.
+
+**The dependents.** A partition continues from a query with a `limit` when the first range partition completes it: the
+read has no `limit` of its own, and the answer has no `next`. After a second step, the Worker sends the dependents,
+because the last range partition does not have all the items.
+
+**Failures.** When a later step of the query fails, the query has the outcome of that failure, and the Worker drops the
+items that it has. A `retry` reads the query from its start. The items of two steps can be from two committed states,
+as the items of two range partitions are today (section 4.2.6).
+
+**The cost.** The query makes one `L_w` for each range partition that it reads. A `filter` that few items match can thus
+need one step for each range partition of the interval. The caller makes the sort-key range smaller, or uses
+`queryItems`, which gives pages.
 
 #### 4.2.8 `transactGet`
 
@@ -748,7 +799,7 @@ Tests of the runtime change:
 
 - A step with gets and queries of one hash key gets one sub-request on the hash owner.
 - A query of a promoted hash key reaches each range partition that its interval touches, and the merged answer holds
-  the items of the query in order, cut at `limit`.
+  the items of the query in order, up to `limit`.
 - A query of a promoted hash key during an import of its hash partition reads through, and gives the same answer.
 - A `fan_out` with an interval across routingHashes fails with `sharding_operation_invalid`.
 
@@ -797,7 +848,8 @@ from the elements that it has. A later `forEach` over their items takes each ele
 local answer names that read and the position of the item in it. The Worker finds the position in the whole list.
 
 **A part of a query.** A query that a router divides over range partitions is not complete in any one of them. The
-partitions do not continue from it.
+partitions do not continue from it. From milestone 5, the first range partition can complete a query with a `limit`,
+and then continues from it (section 4.2.7).
 
 **Errors and full answers.** A partition stops the continuation at the first local read that fails or that does not
 fit. The results of the step and the local answers before that point stay valid. The Worker then sends the read
@@ -957,8 +1009,8 @@ joins the results with the two rules. It stops when one of these conditions is t
   continues with the other reads of the step. The Worker does not send this read again. A transient error, for example
   `partition_migrating`, stops the call before the handler runs, and the retries of section 4.2.13 apply to the call.
 
-A query over range partitions can have a part with an error. The rule of `unprocessed` applies: an error before `limit`
-fails the whole query (section 4.2.7).
+A query over range partitions can have a part with an error. That error fails the whole query. A query with a `limit`
+does not read the range partitions after its last item, so an error there has no effect (section 4.2.7).
 
 The operation keeps `failurePolicy: "fail_fast"`, and the runtime does not change. A partition that cannot run its
 handler at all, for example after a network fault, still fails the call. The Worker sends the call again, and after
@@ -1006,14 +1058,15 @@ the local continuation. It has no separate number for a `forEach`: each element 
   large.
 - The `merge` of a router uses the same rule for the answer bytes: a query whose joined answer is above the limit is
   `too_large`, and a read that does not fit after the others is in `left`. When a part of a query is in `left`, the
-  whole query is in `left`.
+  whole query is in `left`. From milestone 5, a `merge` joins only a query with no `limit`.
 - **The Worker sends each read of `left` again,** in the next step to its partition. The caller sees only more steps in
   `stats`. Each step makes progress, because its read with the lowest `readIndex` is never in `left`. For example, a
   `forEach` with 50 MiB of items in one partition needs three steps.
 - A step answer with a read in `left` has no answer of the local continuation. The read runs again and can find a newer
   item, with other keys for the reads after it.
 - The limit protects one handler call, so it applies to each range partition of a query. A query that is `rejected` can
-  thus succeed after its range partition splits.
+  thus succeed after its range partition splits. From milestone 5, each step of a query with a `limit` has the whole
+  limit of a call, and no limit applies to the items of all its steps together.
 - The local continuation stops at the limit with no outcome. The Worker sends the reads that are left
   (section 4.2.12).
 
@@ -1063,6 +1116,8 @@ examples. TODO: measure both.
   `boundaryRestriction` of a table keeps related sort keys in one range partition more often.
 - **RPC count:** the Worker sends at most one step to each partition for the reads that are ready at the same time,
   without the retries.
+- **A query with a `limit`:** from milestone 5, it makes one `L_w` for each range partition that it reads. It usually
+  reads one, because a range partition holds many more items than a `limit`.
 - **Bytes:** a derived value replaces the item that it comes from on the network (section 4.2.4).
 - **Learned routes:** each step answer carries the routing metadata of today. The topology cache then improves the
   grouping of the next step.
@@ -1078,7 +1133,8 @@ examples. TODO: measure both.
 | When each read fits alone in one call, the result is the same with and without the continuation. | One function binds the keys in the partition and in the Worker. The Worker uses a local answer only for a read that it binds itself, and sends each read again that did not fit (section 4.2.15). |
 | One step answer stays under the RPC limit. | A read that does not fit is not in the answer (section 4.2.15). |
 | From milestone 4, a retry cannot fail only because of a size. | A size limit gives `rejected`, and `retry` has only `unprocessed` operations (section 4.2.15). |
-| A query in a result is complete. | A query that does not fit gives no items (section 4.2.7). |
+| A query in a result is complete. | A query that does not fit gives no items, and an answer with `next` completes no query (section 4.2.7). |
+| From milestone 5, a query with a `limit` reads no range partition after the one that has its last item. | The runtime sends the query to one range partition for each step (section 4.2.7). |
 | The graph is read-only. | `apiGraphGetStep` is `readOnly: true` with the `read` admission tag. |
 
 #### 4.2.18 Testing
@@ -1097,6 +1153,17 @@ examples. TODO: measure both.
 - A property test with small limits compares the results with the results of a graph with the usual limits, with and
   without the continuation. The test replaces the constants of the limits. No result is `unprocessed` when no call
   fails.
+- The tests of milestone 5 read a promoted hash key over three or more range partitions, in the two directions:
+  - A `limit` that the first range partition fills makes one step. The other range partitions get no call, and a fault
+    or a part that is too large in them has no effect.
+  - A `limit` that crosses one or more range boundaries, also with a `filter`, gives the items and the `scannedCount`
+    of one range partition with the same items.
+  - The results are the same after a stale route, during the import of a range partition, and after a split between two
+    steps.
+  - A fault in a later step gives one outcome to the query, with no items.
+  - The dependents of a query that the first range partition completes run in the same call.
+- A property test of milestone 5 compares random queries with a `limit` over random range boundaries with the same
+  queries over one partition.
 
 #### 4.2.19 The wire format
 
@@ -1110,7 +1177,8 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
   first. For milestone 1, a release adds `apiGraphGetStep` to the partition, and the next release adds
   `graphGetItems` to the client. Milestone 2 adds the downstream graph to the request. Milestone 3 adds the
   field `collect` to the request, and the errors of the reads to the answer. Milestone 4 adds the list
-  `left` and the kind `too_large` to the answer. Each needs the same two releases.
+  `left` and the kind `too_large` to the answer. Milestone 5 adds `limit` to a read and `next` to a query answer. Each
+  needs the same two releases.
 
 ## 5. Alternative Options
 
@@ -1135,6 +1203,14 @@ The step crosses an RPC boundary, so the rules of `docs/agent-plans/2026-12-09-w
 
 - **A rule to continue a query or a `forEach` that stopped at a limit.** It needs a cursor for each query, and a rule
   for the dependents of a part of a list. `queryItems` already gives pages. Section 4.2.15 rejects the operation.
+
+- **Other ways to read a query with a `limit` over range partitions** (section 4.2.7):
+  - **All the range partitions in parallel,** as in milestones 1 to 4. The query reads up to `n × limit` items, and it
+    needs an answer from each range partition.
+  - **The first range partition, and then all the others in parallel.** The query never makes more than two steps. But a
+    query that needs one more item reads each range partition that is left, and the `merge` keeps its cut at `limit`.
+  - **A router that visits the range partitions in order,** as the `walk` of `queryItems` does. A `walk` has one
+    interval for each request, and a step has many reads. The other reads of the step also wait for the visits.
 
 - **A callback API with automatic batching** (`db.readFlow(async (r) => { ... })`, a DataLoader). The executor groups
   the reads that the callback starts in one microtask. A closure cannot travel over RPC. Thus each level costs one
