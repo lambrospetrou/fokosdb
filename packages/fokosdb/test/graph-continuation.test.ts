@@ -390,7 +390,7 @@ describe("graphGetItems — scheduling", () => {
 		expect(results.line).toMatchObject({ outcome: "ok", item: { data: { v: 1 } } });
 		expect(stats).toMatchObject({ waves: 2, localReads: 1 });
 		const [call] = await txCalls(db, [gate], "apiGraphGetStep");
-		expect(call.graph).toMatchObject([{ name: "line", deps: ["gate"], read: { sortKey: { literal: "a" } } }]);
+		expect(call.graph).toMatchObject([{ name: "line", deps: ["gate"], read: { sortKey: { literal: kb("a") } } }]);
 		expect(call.graph![0]).not.toHaveProperty("skipIf");
 
 		// The partition gets no operation that the values of `order` skip or fail. The executor gives the outcome.

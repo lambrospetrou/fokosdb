@@ -336,12 +336,12 @@ type FromValue =
  */
 type ElementValue = { expr: ExpressionValue };
 
-/** `SortKeyCondition`, with each sort-key operand also as a value of kind `V`. */
+/** `SortKeyCondition`, with each sort-key operand of kind `V`. */
 type GraphSortKeyCondition<V> =
-	| { op: "eq" | "lt" | "lte" | "gt" | "gte"; value: SortKey | V }
-	| { op: "between"; lower: SortKey | V; upper: SortKey | V }
-	| { op: "begins_with"; prefix: SortKey | V }
-	| { op: "range"; lower?: { value: SortKey | V; inclusive: boolean }; upper?: { value: SortKey | V; inclusive: boolean } };
+	| { op: "eq" | "lt" | "lte" | "gt" | "gte"; value: V }
+	| { op: "between"; lower: V; upper: V }
+	| { op: "begins_with"; prefix: V }
+	| { op: "range"; lower?: { value: V; inclusive: boolean }; upper?: { value: V; inclusive: boolean } };
 
 type GetOp<V> = {
 	op: "get";
@@ -354,7 +354,7 @@ type GetOp<V> = {
 type QueryOp<V> = {
 	op: "query";
 	hashKey: HashKey | V;
-	sortKeyCondition?: GraphSortKeyCondition<V>;
+	sortKeyCondition?: GraphSortKeyCondition<SortKey | V>;
 	scanIndexForward?: boolean;
 	index?: string; // a GSI. Without it, the base table.
 	filter?: ConditionExpression;
@@ -573,6 +573,7 @@ the partition. An item that only gives keys costs only those keys on the network
 - When a `path` of a derived value is absent, the operation is `skipped` with `missing_path`. With
   `onMissing: "fail"`, the operation fails with `read_graph_missing_path`.
 - With `onNotFound: "fail"` on a `get`, an absent item fails the operation with `read_graph_item_not_found`.
+- The first value that has no key, or whose key is not valid, gives the outcome of the operation.
 - `skipped` is a decision of the graph, not a failure. The graph continues.
 - `index` names a GSI (section 4.2.9). Only a `query` has it. A `get` and a `transactGet` read only the base table.
 

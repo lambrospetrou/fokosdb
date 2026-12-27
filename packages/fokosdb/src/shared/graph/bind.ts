@@ -2,21 +2,14 @@
  * The run state of a graph: the reads of an operation from the rows of its dependencies, and the result
  * of each read from the answer of a partition. This module does no I/O.
  */
-import type { ProjectedWireCell, ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
-import type {
-	GraphCell,
-	GraphReadData,
-	GraphReadKeys,
-	GraphStepNode,
-	GraphStepReadPlan,
-	GraphValue,
-} from "../../protocol/fokosdb/graph.js";
+import type { ProjectedWireRow } from "../../protocol/fokosdb/expressions.js";
+import type { GraphReadData, GraphReadKeys, GraphStepNode, GraphStepReadPlan, GraphValue } from "../../protocol/fokosdb/graph.js";
 import type { HashKey, SortKey } from "../../protocol/fokosdb/items.js";
 import type { FokosDBLimits } from "../../protocol/fokosdb/policy.js";
 import type { KeyBytes, RoutingHash } from "../../protocol/sharding/keys.js";
 import type { FokosSpan } from "../../sharding/runtime-types.js";
 import { KeyCodec } from "../../sharding/key-codec.js";
-import { itemSpan } from "../../sharding/storage-position.js";
+import { itemSpan, NO_KEY } from "../../sharding/storage-position.js";
 import { FokosUnprocessableError, FokosValidationError, UNPROCESSABLE_CODES, VALIDATION_CODES } from "../errors.js";
 import { projectedItemFromWireRow } from "../expression/projection.js";
 import { gsiSkInterval } from "../gsi/query.js";
@@ -24,7 +17,7 @@ import invariant from "../invariant.js";
 import { decodeItemData, gsiKeys } from "../item-api.js";
 import { isEmptySkInterval, normalizeSkInterval, sortKeyStorageInterval } from "../query/sort-key-interval.js";
 import type { TransactGetItemKey } from "../transaction-api-types.js";
-import type { GsiReadItem, ReadResultItem, SortKeyCondition } from "../types.js";
+import type { GsiReadItem, ReadResultItem } from "../types.js";
 import {
 	GRAPH_KEY_ENCODERS,
 	mapKeys,
@@ -144,68 +137,52 @@ export function bindGraphNode(
 	if (skip !== undefined) {
 		return skip;
 	}
-	if (failed !== undefined) {
+	const attempt = <T>(bind: () => T, index?: number): T | GraphNotRun => {
 		try {
-			const known = bindKnownValues(node, rows, limits);
-			return "outcome" in known ? known : DEPENDENCY_FAILED[failed];
-		} catch (e) {
-			return fail(e);
-		}
-	}
-	const rowOf = (from: string): ProjectedWireRow => rows.get(from)![0];
-	if (node.skipIf !== undefined && rowOf(node.skipIf.from)[node.skipIf.column] === true) {
-		return skipped("skip_if");
-	}
-	const cellOf = (value: GraphCell): ProjectedWireCell => rowOf(value.from!)[value.column];
-	let elements: readonly ProjectedWireRow[];
-	try {
-		switch (node.kind) {
-			case "read": {
-				const read = bindRead(node.read, new KeyBinder(cellOf, node.failOnMissing === true), limits);
-				// The operation itself is skipped, and not only one of its reads.
-				return "outcome" in read && read.outcome !== "ok" ? read : { kind: "reads", reads: [read] };
-			}
-			case "transactGet": {
-				const keys = new KeyBinder(cellOf, node.failOnMissing === true);
-				const items = node.items.map(({ hashKey, sortKey, projection }) => ({
-					hashKey: keys.bind(hashKey, "hashKey"),
-					...(sortKey === undefined ? {} : { sortKey: keys.bind(sortKey, "sortKey") }),
-					...(projection === undefined ? {} : { projection }),
-				}));
-				return keys.skip ?? { kind: "transactGet", items };
-			}
-			case "forEach": {
-				elements = rows.get(node.from)!;
-				if (node.array !== undefined) {
-					const { index, typeColumn } = node.array;
-					const type = rowOf(node.from)[typeColumn];
-					if (type === "missing") {
-						return missingPath(node.failOnMissing === true);
-					}
-					if (type !== "array") {
-						throw new FokosUnprocessableError(UNPROCESSABLE_CODES.for_each_not_array, {
-							message: "the value at the path of a forEach is not an array",
-							attributes: { type },
-						});
-					}
-					elements = arrays.get(node.from)![index];
-				}
-			}
-		}
-	} catch (e) {
-		return fail(e);
-	}
-	const reads = elements.map((element, index) => {
-		if (node.skipElement !== undefined && element[node.skipElement] === true) {
-			return skipped("skip_if");
-		}
-		try {
-			return bindRead(node.read, new KeyBinder((value) => element[value.column], false), limits);
+			return bind();
 		} catch (e) {
 			return fail(e, index);
 		}
-	});
-	return { kind: "reads", reads };
+	};
+	const bound = attempt(() => bindKnownValues(node, rows, limits));
+	if ("outcome" in bound) {
+		return bound;
+	}
+	if (failed !== undefined) {
+		return DEPENDENCY_FAILED[failed];
+	}
+	switch (bound.kind) {
+		case "read":
+			return { kind: "reads", reads: [keysOf(bound.read)] };
+		case "transactGet":
+			return {
+				kind: "transactGet",
+				items: bound.items.map(({ hashKey, sortKey, projection }) => ({
+					hashKey: KeyCodec.decode(literalOf(hashKey)),
+					...(sortKey === undefined ? {} : { sortKey: KeyCodec.decode(literalOf(sortKey)) }),
+					...(projection === undefined ? {} : { projection }),
+				})),
+			};
+		case "forEach": {
+			const elements = attempt(() => elementsOf(bound, rows, arrays));
+			if ("outcome" in elements) {
+				return elements;
+			}
+			const reads = elements.map((element, index) =>
+				bound.skipElement !== undefined && element[bound.skipElement] === true
+					? skipped("skip_if")
+					: attempt(() => {
+							const read = bindValues(
+								(bind) => mapKeys(bound.read, bind),
+								() => element,
+								limits,
+							);
+							return "outcome" in read ? read : keysOf(read);
+						}, index),
+			);
+			return { kind: "reads", reads };
+		}
+	}
 }
 
 /**
@@ -214,7 +191,7 @@ export function bindGraphNode(
  */
 function bindKnownValues<N extends BindNode<GraphStepNode | GraphTransactGetNode>>(
 	node: N,
-	rows: ReadonlyMap<string, readonly ProjectedWireRow[]>,
+	rows: ReadonlyMap<string | undefined, readonly ProjectedWireRow[]>,
 	limits: FokosDBLimits,
 ): N | GraphSkipped {
 	const { skipIf, ...fields } = node;
@@ -222,20 +199,51 @@ function bindKnownValues<N extends BindNode<GraphStepNode | GraphTransactGetNode
 	if (skipRow !== undefined && skipRow[skipIf!.column] === true) {
 		return skipped("skip_if");
 	}
-	const keys = new KeyBinder(({ from, column }) => rows.get(from!)![0][column], node.failOnMissing === true);
-	const valueOf = (value: GraphValue, role: keyof typeof GRAPH_KEY_ENCODERS): GraphValue => {
-		if ("literal" in value || value.from === undefined || !rows.has(value.from)) {
+	const bound = bindValues(
+		(bind) => (node.kind === "transactGet" ? { items: node.items.map((item) => mapKeys(item, bind)) } : { read: mapKeys(node.read, bind) }),
+		(from) => rows.get(from)?.[0],
+		limits,
+		node.failOnMissing,
+	);
+	return "outcome" in bound ? bound : ({ ...fields, ...(skipIf === undefined || skipRow !== undefined ? {} : { skipIf }), ...bound } as N);
+}
+
+/**
+ * Runs `map` with a function that gives the literal of each value whose row is known. The first value with no
+ * key gives the outcome.
+ */
+function bindValues<T extends object>(
+	map: (bind: (value: GraphValue, role: keyof typeof GRAPH_KEY_ENCODERS) => GraphValue) => T,
+	rowOf: (from: string | undefined) => ProjectedWireRow | undefined,
+	limits: FokosDBLimits,
+	failOnMissing = false,
+): T | GraphSkipped {
+	let skip: GraphSkipped | undefined;
+	const bound = map((value, role) => {
+		if ("literal" in value || skip !== undefined) {
 			return value;
 		}
-		const literal = keys.bind(value, role);
-		if (keys.skip === undefined) {
-			GRAPH_KEY_ENCODERS[role](literal, limits);
+		const row = rowOf(value.from);
+		if (row === undefined) {
+			return value;
 		}
-		return { literal };
-	};
-	const bound =
-		node.kind === "transactGet" ? { items: node.items.map((item) => mapKeys(item, valueOf)) } : { read: mapKeys(node.read, valueOf) };
-	return keys.skip ?? ({ ...fields, ...(skipIf === undefined || skipRow !== undefined ? {} : { skipIf }), ...bound } as N);
+		const cell = row[value.column];
+		if (typeof cell === "string" || cell instanceof Uint8Array) {
+			return { literal: GRAPH_KEY_ENCODERS[role](cell, limits) };
+		}
+		if (cell === undefined || cell === null) {
+			skip = cell === undefined && value.absent === "missing_path" ? missingPath(failOnMissing) : skipped("null_key");
+			return value;
+		}
+		throw new FokosUnprocessableError(UNPROCESSABLE_CODES.read_graph_key_type_invalid, {
+			message: "a key from an item must be text or bytes",
+			attributes: {
+				key: role === "hashKey" || role === "sortKey" ? role : "sortKeyCondition",
+				type: typeof cell === "object" ? "json" : typeof cell,
+			},
+		});
+	});
+	return skip ?? bound;
 }
 
 function missingPath(fail: boolean): GraphSkipped {
@@ -245,71 +253,46 @@ function missingPath(fail: boolean): GraphSkipped {
 	return skipped("missing_path");
 }
 
-/** Gives the key of each value of one read. The first value with no key sets `skip`, and the read then does not run. */
-class KeyBinder {
-	skip: GraphSkipped | undefined;
-	readonly #cellOf: (value: GraphCell) => ProjectedWireCell;
-	readonly #failOnMissing: boolean;
-
-	constructor(cellOf: (value: GraphCell) => ProjectedWireCell, failOnMissing: boolean) {
-		this.#cellOf = cellOf;
-		this.#failOnMissing = failOnMissing;
+/** The elements of a `forEach`: the rows of its array, or the rows of the items of `from`. */
+function elementsOf(
+	{ from, array, failOnMissing }: BindNode<Extract<GraphStepNode, { kind: "forEach" }>>,
+	rows: ReadonlyMap<string | undefined, readonly ProjectedWireRow[]>,
+	arrays: ReadonlyMap<string, readonly ProjectedWireRow[][]>,
+): readonly ProjectedWireRow[] | GraphSkipped {
+	const items = rows.get(from)!;
+	if (array === undefined) {
+		return items;
 	}
-
-	bind(value: GraphValue, role: keyof typeof GRAPH_KEY_ENCODERS): HashKey {
-		if ("literal" in value) {
-			return value.literal;
-		}
-		if (this.skip !== undefined) {
-			return "";
-		}
-		const cell = this.#cellOf(value);
-		if (typeof cell === "string" || cell instanceof Uint8Array) {
-			return cell;
-		}
-		if (cell === undefined && value.absent === "missing_path") {
-			this.skip = missingPath(this.#failOnMissing);
-			return "";
-		}
-		if (cell === undefined || cell === null) {
-			this.skip = skipped("null_key");
-			return "";
-		}
-		throw new FokosUnprocessableError(UNPROCESSABLE_CODES.read_graph_key_type_invalid, {
-			message: "a key from an item must be text or bytes",
-			attributes: {
-				key: role === "hashKey" || role === "sortKey" ? role : "sortKeyCondition",
-				type: typeof cell === "object" ? "json" : typeof cell,
-			},
+	const type = items[0][array.typeColumn];
+	if (type === "missing") {
+		return missingPath(failOnMissing === true);
+	}
+	if (type !== "array") {
+		throw new FokosUnprocessableError(UNPROCESSABLE_CODES.for_each_not_array, {
+			message: "the value at the path of a forEach is not an array",
+			attributes: { type },
 		});
 	}
+	return arrays.get(from)![array.index];
 }
 
-function bindRead(read: GraphStepReadPlan, keys: KeyBinder, limits: FokosDBLimits): GraphReadKeys | GraphReadState {
-	const hashKey = keys.bind(read.hashKey, "hashKey");
+function literalOf(value: GraphValue): KeyBytes {
+	invariant("literal" in value, "fokos/graphGetItems: each value of a read is known before its call");
+	return value.literal;
+}
+
+/** The keys of a read whose values are literals. Or its state, when no sort key can be inside its interval. */
+function keysOf(read: GraphStepReadPlan): GraphReadKeys | GraphReadState {
+	const hashKey = literalOf(read.hashKey);
 	if (read.op === "get") {
-		const sortKey = read.sortKey === undefined ? undefined : keys.bind(read.sortKey, "sortKey");
-		if (keys.skip !== undefined) {
-			return keys.skip;
-		}
-		return {
-			hashKey: GRAPH_KEY_ENCODERS.hashKey(hashKey, limits),
-			sortKey: sortKey === undefined ? KeyCodec.encodeOptional(undefined) : GRAPH_KEY_ENCODERS.sortKey(sortKey, limits),
-		};
+		return { hashKey, sortKey: read.sortKey === undefined ? NO_KEY : literalOf(read.sortKey) };
 	}
-	const condition =
-		read.sortKeyCondition === undefined
-			? undefined
-			: (mapSortKeyCondition(read.sortKeyCondition, (value, role) => keys.bind(value as GraphValue, role)) as SortKeyCondition);
-	if (keys.skip !== undefined) {
-		return keys.skip;
-	}
-	const hk = GRAPH_KEY_ENCODERS.hashKey(hashKey, limits);
-	const interval = (read.index === undefined ? normalizeSkInterval : gsiSkInterval)(condition, (k) => GRAPH_KEY_ENCODERS.bound(k, limits));
+	const condition = read.sortKeyCondition === undefined ? undefined : mapSortKeyCondition(read.sortKeyCondition, literalOf);
+	const interval = (read.index === undefined ? normalizeSkInterval : gsiSkInterval)(condition, (key) => key as KeyBytes);
 	if (interval === null || isEmptySkInterval(interval)) {
 		return { outcome: "ok", count: 0, rows: [], result: { outcome: "ok", count: 0, items: [], scannedCount: 0 } };
 	}
-	return { hashKey: hk, interval };
+	return { hashKey, interval };
 }
 
 /**

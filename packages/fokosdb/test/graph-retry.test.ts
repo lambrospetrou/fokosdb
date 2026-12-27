@@ -216,9 +216,10 @@ describe.concurrent("graphGetItems — onFailure collect", () => {
 	it("skips or rejects an operation from the parents that completed, before it reports a failed parent", async () => {
 		const db = newDB();
 		const [ok, lost] = keysAcrossPartitions(db, 2, "order");
-		await db.putItem({ ...ok, data: { n: 7, v: "x", nothing: null } });
+		await db.putItem({ ...ok, data: { n: 7, v: "x", nothing: null, empty: "" } });
 		await failSteps(db, lost);
 		const fromLost = { from: "lost", path: "$.x" } as const;
+		const between = (from: string) => ({ op: "between", lower: { from, path: "$.empty" }, upper: { from, path: "$.nothing" } }) as const;
 		const { results, retry } = await db.graphGetItems({
 			ops: {
 				ok: { op: "get", ...ok },
@@ -229,6 +230,9 @@ describe.concurrent("graphGetItems — onFailure collect", () => {
 				notFound: { op: "get", hashKey: fromLost, sortKey: { from: "absent", path: "$.x" } },
 				nullKey: { op: "get", hashKey: fromLost, sortKey: { from: "ok", path: "$.nothing" } },
 				badKey: { op: "get", hashKey: fromLost, sortKey: { from: "ok", path: "$.n" } },
+				// The first value that has no key or is not valid gives the outcome, also when no parent failed.
+				emptyFirst: { op: "query", hashKey: fromLost, sortKeyCondition: between("ok") },
+				emptyFirstOfOk: { op: "query", hashKey: ok.hashKey, sortKeyCondition: between("ok") },
 				rejected: { op: "get", hashKey: fromLost, sortKey: { from: "gone", path: "$.n" } },
 				unprocessed: { op: "get", hashKey: fromLost, sortKey: { from: "ok", path: "$.v" } },
 			},
@@ -240,6 +244,8 @@ describe.concurrent("graphGetItems — onFailure collect", () => {
 			notFound: { outcome: "skipped", reason: "from_not_found" },
 			nullKey: { outcome: "skipped", reason: "null_key" },
 			badKey: { outcome: "rejected", code: "read_graph_key_type_invalid" },
+			emptyFirst: { outcome: "rejected", code: "key_encode_empty" },
+			emptyFirstOfOk: { outcome: "rejected", code: "key_encode_empty" },
 			rejected: DEPENDENCY_REJECTED,
 			unprocessed: DEPENDENCY_UNPROCESSED,
 		});

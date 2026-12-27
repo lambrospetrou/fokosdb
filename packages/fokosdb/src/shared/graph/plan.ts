@@ -355,8 +355,7 @@ class GraphPlanner {
 
 	#value(role: keyof typeof GRAPH_KEY_ENCODERS, value: unknown, source: ValueSource): GraphValue {
 		if (typeof value === "string" || value instanceof Uint8Array) {
-			GRAPH_KEY_ENCODERS[role](value, this.#limits);
-			return { literal: value };
+			return { literal: GRAPH_KEY_ENCODERS[role](value, this.#limits) };
 		}
 		const { from, key, path, expr } = (value ?? {}) as { from?: unknown; key?: unknown; path?: unknown; expr?: never };
 		if (source.kind === "element") {
@@ -415,16 +414,14 @@ export function mapKeys<V, R extends { hashKey: V; sortKey?: V; sortKeyCondition
 		...read,
 		hashKey: fn(hashKey, "hashKey"),
 		...(sortKey === undefined ? {} : { sortKey: fn(sortKey, "sortKey") }),
-		...(sortKeyCondition === undefined
-			? {}
-			: { sortKeyCondition: mapSortKeyCondition(sortKeyCondition, (value, role) => fn(value as V, role)) }),
+		...(sortKeyCondition === undefined ? {} : { sortKeyCondition: mapSortKeyCondition(sortKeyCondition, fn) }),
 	};
 }
 
 /** Applies `fn` to each sort-key operand. */
 export function mapSortKeyCondition<A, B>(
 	condition: GraphSortKeyCondition<A>,
-	fn: (value: SortKey | A, role: "bound" | "prefix") => B,
+	fn: (value: A, role: "bound" | "prefix") => B,
 ): GraphSortKeyCondition<B> {
 	switch (condition.op) {
 		case "eq":

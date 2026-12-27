@@ -38,7 +38,7 @@ export type GraphQueryOp<V> = {
 	op: "query";
 	hashKey: HashKey | V;
 	/** With `index`, it applies to the GSI sort key. */
-	sortKeyCondition?: GraphSortKeyCondition<V>;
+	sortKeyCondition?: GraphSortKeyCondition<SortKey | V>;
 	scanIndexForward?: boolean;
 	/** The name of a GSI. Without it, the query reads the base table. */
 	index?: string;

@@ -6,7 +6,7 @@
  */
 import type { KeyBytes } from "../sharding/keys.js";
 import type { ConditionExpression, ProjectedWireRow, StepArray, StepColumn } from "./expressions.js";
-import type { HashKey, SkInterval, SortKey } from "./items.js";
+import type { SkInterval } from "./items.js";
 import type { WirePartitionMeta } from "./meta.js";
 
 /** What the partition computes for the reads of one operation. */
@@ -36,19 +36,18 @@ export type GraphReadKeys = { hashKey: KeyBytes } & ({ sortKey: KeyBytes } | { i
 /** One read of a step. `op` is the index of its operation in `ops`. */
 export type GraphStepRead = { readIndex: number; op: number } & GraphReadKeys;
 
-/** `SortKeyCondition`, with each sort-key operand also as a value of kind `V`. */
+/** `SortKeyCondition`, with each sort-key operand of kind `V`. */
 export type GraphSortKeyCondition<V> =
-	| { op: "eq" | "lt" | "lte" | "gt" | "gte"; value: SortKey | V }
-	| { op: "between"; lower: SortKey | V; upper: SortKey | V }
-	| { op: "begins_with"; prefix: SortKey | V }
-	| { op: "range"; lower?: { value: SortKey | V; inclusive: boolean }; upper?: { value: SortKey | V; inclusive: boolean } };
+	| { op: "eq" | "lt" | "lte" | "gt" | "gte"; value: V }
+	| { op: "between"; lower: V; upper: V }
+	| { op: "begins_with"; prefix: V }
+	| { op: "range"; lower?: { value: V; inclusive: boolean }; upper?: { value: V; inclusive: boolean } };
 
 /**
- * A value of an operation: a literal, or the cell `column` of a row. The row is the item of `from`, or
+ * A value of an operation: an encoded key, or the cell `column` of a row. The row is the item of `from`, or
  * the current element when `from` is absent. `absent` is the skip reason of an absent cell.
  */
-export type GraphValue = { literal: HashKey } | GraphCell;
-export type GraphCell = { from?: string; column: number; absent: "missing_path" | "null_key" };
+export type GraphValue = { literal: KeyBytes } | { from?: string; column: number; absent: "missing_path" | "null_key" };
 
 /** One kind of read, with its keys as values. `step` is what a partition computes for it. */
 export type GraphStepReadPlan = { step: GraphStepOp; hashKey: GraphValue } & (
