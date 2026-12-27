@@ -9,8 +9,9 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { FokosDBStd } from "../../src/client/fokos-std.js";
 import type { FokosDB } from "../../src/client/db.js";
 import type { ItemGraphReader } from "../../src/client/index.js";
+import { withoutPartitions } from "../graph-helpers.js";
 import { controlledPartition, makeDB } from "../transactions/tx-helpers.js";
-import { arbGraph, HASH_KEYS, graphItems, graphOf, withoutPartitions } from "./graph-model.js";
+import { arbGraph, HASH_KEYS, graphItems, graphOf } from "./graph-model.js";
 import { propertyRuns } from "./harness.js";
 
 /** When two parents skip an operation, the reason is of the one that the client knows first, so a fault can change it. */

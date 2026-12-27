@@ -5,32 +5,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { FokosDB } from "../src/client/db.js";
 import type { ExpressionValue, GraphGetItemsOptions, GraphOp } from "../src/client/index.js";
-import type { FokosError } from "../src/shared/errors.js";
 import { fokosErrorWith } from "./errors-matchers.js";
+import { data, element, errorOf, putItemWithBadNumber, splitOverRange, withoutPartitions } from "./graph-helpers.js";
 import { testNamespaces } from "./namespaces.js";
 import { kb, TARGET_WAIT } from "./partition-do/helpers.js";
-import {
-	controlledPartition,
-	keysAcrossPartitions,
-	keysInOnePartition,
-	makeDB,
-	owningPartition,
-	txCalls,
-} from "./transactions/tx-helpers.js";
+import { controlledPartition, keysAcrossPartitions, keysInOnePartition, makeDB, txCalls } from "./transactions/tx-helpers.js";
 
-const data = (path: string) => ({ ref: "data", path }) as const;
-const element = (path?: string) => ({ ref: "element", ...(path === undefined ? {} : { path }) }) as const;
 const itemKey = { hashKey: { expr: { ref: "hashKey" } }, sortKey: { expr: { ref: "sortKey" } } } as const;
 const concat = (...args: ExpressionValue[]) => ({ fn: "sqlite.concat", args }) as const;
-
-async function errorOf(call: Promise<unknown>): Promise<FokosError & { meta?: { partitions: unknown[] } }> {
-	try {
-		await call;
-	} catch (e) {
-		return e as FokosError;
-	}
-	throw new Error("the call did not throw");
-}
 
 /** The client of the same table with no continuation, and the results of both, which must be equal. */
 async function readBoth(db: FokosDB, ops: Record<string, GraphOp>) {
@@ -41,10 +23,6 @@ async function readBoth(db: FokosDB, ops: Record<string, GraphOp>) {
 	expect(on.stats.itemsRead).toBe(off.stats.itemsRead);
 	return { results: on.results as Record<string, any>, stats: on.stats, off: off.stats, meta: on.meta };
 }
-
-/** The index of a partition in `meta` depends on the order of the calls. */
-const withoutPartitions = (results: unknown): unknown =>
-	JSON.parse(JSON.stringify(results, (key, value: unknown) => (key === "partitionIndex" ? undefined : value)));
 
 describe.concurrent("graphGetItems — local continuation", () => {
 	it("runs a chain of get, query, and forEach operations of one partition in one call", async () => {
@@ -320,13 +298,10 @@ describe.concurrent("graphGetItems — local continuation", () => {
 		await db.batchWriteItems({
 			items: [
 				{ operation: "put", hashKey: a.hashKey, sortKey: "s", data: { keys: ["s", "bad"], n: 1 } },
-				{ operation: "put", hashKey: b.hashKey, sortKey: "s", data: { p: 1 } },
+				{ operation: "put", hashKey: b.hashKey, sortKey: "s", data: { n: 1 } },
 			],
 		});
-		// SQLite has no absolute value of the smallest 64-bit integer. A JavaScript number cannot hold it, so
-		// the partition gets the encoded data.
-		const { stub, pCtx } = owningPartition(db, { hashKey: b.hashKey, sortKey: "bad" });
-		await stub.apiPutItem(pCtx, { hashKey: kb(b.hashKey), sortKey: kb("bad"), data: '{"p":-9223372036854775808}', kind: "json" });
+		await putItemWithBadNumber(db, { hashKey: b.hashKey, sortKey: "bad" });
 		const root = { op: "get", hashKey: a.hashKey, sortKey: "s" } as const;
 		const cases: Array<[Record<string, GraphOp>, string, object]> = [
 			[
@@ -340,7 +315,7 @@ describe.concurrent("graphGetItems — local continuation", () => {
 							op: "get",
 							hashKey: b.hashKey,
 							sortKey: { expr: element() },
-							projection: [{ expr: { fn: "sqlite.abs", args: [data("$.p")] }, as: "p" }],
+							projection: [{ expr: { fn: "sqlite.abs", args: [data("$.n")] }, as: "n" }],
 						},
 					},
 				},
@@ -499,16 +474,7 @@ describe("graphGetItems — continuation in a range tree", () => {
 		const before = await readBoth(db, ops);
 		expect(before.stats).toMatchObject({ waves: 1, stepRpcs: 1 });
 
-		await db.admin.repartition({ kind: "key_promotion", hashKey: "hot" });
-		await vi.waitFor(async () => {
-			const status = await db.admin.repartitionStatus({ hashKey: "hot" });
-			expect(status.exists && status.promotion?.state).toBe("cleaned");
-		}, TARGET_WAIT);
-		await db.admin.repartition({ kind: "range_split", target: { hashKey: "hot" } });
-		await vi.waitFor(async () => {
-			const last = await db.admin.repartitionStatus({ hashKey: "hot", sortKey: "s19" });
-			expect(last.exists && last.import === null && last.depth > 0).toBe(true);
-		}, TARGET_WAIT);
+		await splitOverRange(db, "hot", ["s19"]);
 
 		const after = await readBoth(db, ops);
 		expect(withoutPartitions(after.results)).toEqual(withoutPartitions(before.results));

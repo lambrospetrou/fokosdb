@@ -10,9 +10,9 @@ import fc from "fast-check";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { FokosDB } from "../../src/client/db.js";
 import type { GraphOp } from "../../src/shared/graph/types.js";
-import { TARGET_WAIT } from "../partition-do/helpers.js";
+import { withoutPartitions } from "../graph-helpers.js";
 import { makeDB } from "../transactions/tx-helpers.js";
-import { arbGraph, graphItems, graphOf, HASH_KEYS, HOT, SORT_KEYS, withoutPartitions } from "./graph-model.js";
+import { arbGraph, graphItems, graphOf, HASH_KEYS, SORT_KEYS, splitGraphTable } from "./graph-model.js";
 import { propertyRuns } from "./harness.js";
 
 const LARGE = { answerBytes: 24 * 1024 * 1024, items: 100_000, itemBytes: 100 * 1024 * 1024 };
@@ -60,19 +60,7 @@ describe("graphGetItems — limits (property)", () => {
 		for (let i = 0; i < items.length; i += 60) {
 			await db.batchWriteItems({ items: items.slice(i, i + 60) });
 		}
-		await db.admin.repartition({ kind: "key_promotion", hashKey: HOT });
-		await vi.waitFor(async () => {
-			const status = await db.admin.repartitionStatus({ hashKey: HOT });
-			expect(status.exists && status.promotion?.state).toBe("cleaned");
-		}, TARGET_WAIT);
-		await db.admin.repartition({ kind: "range_split", target: { hashKey: HOT } });
-		await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName: "h.0" } });
-		for (const target of [{ hashKey: HOT, sortKey: SORT_KEYS.at(-1)! }, ...HASH_KEYS.slice(1).map((hashKey) => ({ hashKey }))]) {
-			await vi.waitFor(async () => {
-				const status = await db.admin.repartitionStatus(target);
-				expect(status.exists && status.import === null && status.depth).toBeGreaterThanOrEqual(1);
-			}, TARGET_WAIT);
-		}
+		await splitGraphTable(db);
 		const sizes = await Promise.all(
 			HASH_KEYS.map(async (hashKey) => (await db.graphGetItems({ ops: { all: { op: "query", hashKey } } })).stats.bytesRead),
 		);

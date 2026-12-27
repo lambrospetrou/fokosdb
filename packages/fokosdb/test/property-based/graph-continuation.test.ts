@@ -13,23 +13,16 @@
 // A query over range partitions reads its parts in one step or in more than one, so the graph must also give
 // the results of a table with the same items in one partition.
 import fc from "fast-check";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { FokosDB } from "../../src/client/db.js";
-import { TARGET_WAIT } from "../partition-do/helpers.js";
+import { waitForSplit, withoutPartitions } from "../graph-helpers.js";
 import { makeDB } from "../transactions/tx-helpers.js";
-import { arbGraph, graphItems, graphOf, HASH_KEYS, HOT, SORT_KEYS, withoutPartitions, type OpChoice } from "./graph-model.js";
+import { arbGraph, graphItems, graphOf, HASH_KEYS, HOT, SORT_KEYS, splitGraphTable, type OpChoice } from "./graph-model.js";
 import { propertyRuns } from "./harness.js";
 
 const SETTLED_RUNS = propertyRuns(150);
 const SPLITTING_RUNS = propertyRuns(100);
 const timeoutFor = (runs: number) => 60_000 + runs * 2_000;
-
-async function waitForSplit(db: FokosDB, target: { hashKey: string; sortKey?: string }, depth: number): Promise<void> {
-	await vi.waitFor(async () => {
-		const status = await db.admin.repartitionStatus(target);
-		expect(status.exists && status.import === null && status.depth).toBeGreaterThanOrEqual(depth);
-	}, TARGET_WAIT);
-}
 
 describe("graphGetItems — local continuation (property)", () => {
 	let db: FokosDB;
@@ -59,15 +52,7 @@ describe("graphGetItems — local continuation (property)", () => {
 		for (let i = 0; i < items.length; i += 60) {
 			await Promise.all([db, onePartition].map((client) => client.batchWriteItems({ items: items.slice(i, i + 60) })));
 		}
-		await db.admin.repartition({ kind: "key_promotion", hashKey: HOT });
-		await vi.waitFor(async () => {
-			const status = await db.admin.repartitionStatus({ hashKey: HOT });
-			expect(status.exists && status.promotion?.state).toBe("cleaned");
-		}, TARGET_WAIT);
-		await db.admin.repartition({ kind: "range_split", target: { hashKey: HOT } });
-		await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName: "h.0" } });
-		await waitForSplit(db, { hashKey: HOT, sortKey: SORT_KEYS.at(-1)! }, 1);
-		await Promise.all(HASH_KEYS.slice(1).map((hashKey) => waitForSplit(db, { hashKey }, 1)));
+		await splitGraphTable(db);
 	}, 120_000);
 
 	it(

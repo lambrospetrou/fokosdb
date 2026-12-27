@@ -1,13 +1,11 @@
 /** The items and the random graphs of the property-based tests of graphGetItems. */
 import fc from "fast-check";
-import type { GraphOp, SortKeyCondition } from "../../src/client/index.js";
+import type { FokosDB, GraphOp, SortKeyCondition } from "../../src/client/index.js";
+import { data, element, splitOverRange, waitForSplit } from "../graph-helpers.js";
 
 export const HASH_KEYS = ["h0", "h1", "h2", "h3", "h4"];
 export const SORT_KEYS = Array.from({ length: 24 }, (_, i) => `s${String(i).padStart(2, "0")}`);
 export const HOT = HASH_KEYS[0];
-
-const element = (path: string) => ({ ref: "element", path }) as const;
-const data = (path: string) => ({ ref: "data", path }) as const;
 
 /** An item names other items, and some of its names are absent, null, or of an item that does not exist. */
 function itemData(h: number, s: number): Record<string, unknown> {
@@ -134,14 +132,17 @@ export function graphOf(choices: readonly OpChoice[]): Record<string, GraphOp> {
 	return ops;
 }
 
-/** The index of a partition in `meta` depends on the order of the calls, and on the topology. */
-export const withoutPartitions = (results: unknown): unknown =>
-	JSON.parse(JSON.stringify(results, (key, value: unknown) => (key === "partitionIndex" ? undefined : value)));
-
 /** The items that the graphs read. */
 export const graphItems = () =>
 	HASH_KEYS.flatMap((hashKey, h) =>
 		SORT_KEYS.map((sortKey, s) => ({ operation: "put" as const, hashKey, sortKey, data: itemData(h, s) as never })),
 	);
+
+/** Puts `HOT` in a range tree with more than one partition, and the other hash keys in a split hash tree. */
+export async function splitGraphTable(db: FokosDB): Promise<void> {
+	await splitOverRange(db, HOT, [SORT_KEYS.at(-1)!]);
+	await db.admin.repartition({ kind: "hash_split", target: { partitionLogicalName: "h.0" } });
+	await Promise.all(HASH_KEYS.slice(1).map((hashKey) => waitForSplit(db, { hashKey })));
+}
 
 export const arbGraph = fc.array(arbOp, { minLength: 1, maxLength: 9 });

@@ -2,23 +2,14 @@
  * `graphGetItems` with `onFailure: "collect"`: the outcome of each operation, the `retry` graph, and
  * `FokosDBStd.graphGetItemsWithRetry`.
  */
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { FokosDB } from "../src/client/db.js";
 import { FokosDBStd } from "../src/client/fokos-std.js";
 import type { GraphOp } from "../src/client/index.js";
 import { fokosErrorWith } from "./errors-matchers.js";
-import { kb, TARGET_WAIT } from "./partition-do/helpers.js";
-import {
-	controlledPartition,
-	keysAcrossPartitions,
-	keysInOnePartition,
-	makeDB,
-	owningPartition,
-	txCalls,
-} from "./transactions/tx-helpers.js";
+import { data, element, putItemWithBadNumber, splitOverRange } from "./graph-helpers.js";
+import { controlledPartition, keysAcrossPartitions, keysInOnePartition, makeDB, txCalls } from "./transactions/tx-helpers.js";
 
-const data = (path: string) => ({ ref: "data", path }) as const;
-const element = (path?: string) => ({ ref: "element", ...(path === undefined ? {} : { path }) }) as const;
 const lit = (val: string) => ({ val }) as const;
 const SK = "sk";
 
@@ -278,18 +269,8 @@ describe.concurrent("graphGetItems — onFailure collect", () => {
 		const db = makeDB({ rootTreesN: 1 });
 		const sortKeys = Array.from({ length: 40 }, (_, i) => `s${String(i).padStart(2, "0")}`);
 		await db.batchWriteItems({ items: sortKeys.map((sortKey, n) => ({ operation: "put", hashKey: "q", sortKey, data: { n } })) });
-		const { stub, pCtx } = owningPartition(db, { hashKey: "q", sortKey: SK });
-		await stub.apiPutItem(pCtx, { hashKey: kb("q"), sortKey: kb("s39"), data: '{"n":-9223372036854775808}', kind: "json" });
-		await db.admin.repartition({ kind: "key_promotion", hashKey: "q" });
-		await vi.waitFor(async () => {
-			const status = await db.admin.repartitionStatus({ hashKey: "q" });
-			expect(status.exists && status.promotion?.state).toBe("cleaned");
-		}, TARGET_WAIT);
-		await db.admin.repartition({ kind: "range_split", target: { hashKey: "q" } });
-		await vi.waitFor(async () => {
-			const last = await db.admin.repartitionStatus({ hashKey: "q", sortKey: "s39" });
-			expect(last.exists && last.import === null && last.depth > 0).toBe(true);
-		}, TARGET_WAIT);
+		await putItemWithBadNumber(db, { hashKey: "q", sortKey: "s39" });
+		await splitOverRange(db, "q", ["s39"]);
 		// A client with no cached routes sends the query to the router.
 		const fresh = new FokosDB(db.options());
 		const query = { op: "query", hashKey: "q", projection: [{ expr: { fn: "sqlite.abs", args: [data("$.n")] }, as: "n" }] } as const;
@@ -306,10 +287,7 @@ describe.concurrent("graphGetItems — onFailure collect", () => {
 		const [good, bad, after] = keysInOnePartition(db, 3, "partition");
 		await db.putItem({ ...good, data: { n: 1 } });
 		await db.putItem({ ...after, data: { n: 3 } });
-		// SQLite has no absolute value of the smallest 64-bit integer. A JavaScript number cannot hold it, so
-		// the partition gets the encoded data.
-		const { stub, pCtx } = owningPartition(db, bad);
-		await stub.apiPutItem(pCtx, { hashKey: kb(bad.hashKey), sortKey: kb(SK), data: '{"n":-9223372036854775808}', kind: "json" });
+		await putItemWithBadNumber(db, bad);
 		const projection = [{ expr: { fn: "sqlite.abs", args: [data("$.n")] } as const, as: "n" }];
 		const ops = {
 			good: { op: "get", ...good, projection },

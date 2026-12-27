@@ -3,48 +3,33 @@
  * at a time, in its order, and stops when it has its items.
  */
 import { env } from "cloudflare:workers";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { FokosDB } from "../src/client/db.js";
 import type { ConditionExpression, GraphOp } from "../src/client/index.js";
-import { TARGET_WAIT } from "./partition-do/helpers.js";
+import { data, splitOverRange } from "./graph-helpers.js";
 import { makeDB } from "./transactions/tx-helpers.js";
 
 const SORT_KEYS = Array.from({ length: 40 }, (_, i) => `s${String(i).padStart(2, "0")}`);
 const PER_PARTITION = 10;
-const data = (path: string) => ({ ref: "data", path }) as const;
+/** The first sort key of each range partition. */
+const BOUNDARIES = SORT_KEYS.filter((_, i) => i % PER_PARTITION === 0);
 const sortKeysOf = (items: unknown) => (items as Array<{ sortKey: string }>).map(({ sortKey }) => sortKey);
 const evenOnly: ConditionExpression = { op: "eq", args: [data("$.even"), { val: true }] };
 
 describe("graphGetItems — a query with a limit over range partitions", () => {
 	let db: FokosDB;
 
-	/** Moves `hashKey` to a range tree, and splits it into range partitions of `PER_PARTITION` items. */
-	async function splitOverRange(hashKey: string): Promise<void> {
-		await db.admin.repartition({ kind: "key_promotion", hashKey });
-		await vi.waitFor(async () => {
-			const status = await db.admin.repartitionStatus({ hashKey });
-			expect(status.exists && status.promotion?.state).toBe("cleaned");
-		}, TARGET_WAIT);
-		await db.admin.repartition({ kind: "range_split", target: { hashKey } });
-		for (const sortKey of SORT_KEYS.filter((_, i) => i % PER_PARTITION === 0)) {
-			await vi.waitFor(async () => {
-				const status = await db.admin.repartitionStatus({ hashKey, sortKey });
-				expect(status.exists && status.import === null && status.depth).toBe(1);
-			}, TARGET_WAIT);
-		}
-	}
-
 	beforeAll(async () => {
 		db = makeDB({
 			controlled: true,
 			rootTreesN: 1,
-			rangeSplitN: SORT_KEYS.length / PER_PARTITION,
+			rangeSplitN: BOUNDARIES.length,
 			retry: { baseDelayMs: 1, maxDelayMs: 2, maxAttempts: 1 },
 		});
 		await db.batchWriteItems({
 			items: SORT_KEYS.map((sortKey, n) => ({ operation: "put", hashKey: "q", sortKey, data: { n, even: n % 2 === 0 } })),
 		});
-		await splitOverRange("q");
+		await splitOverRange(db, "q", BOUNDARIES);
 	}, 60_000);
 
 	/** Each step that reaches the range partition of a sort key fails, until `stop`. */
@@ -146,7 +131,7 @@ describe("graphGetItems — a query with a limit over range partitions", () => {
 
 	it("keeps its first items when the rest of it does not fit after the other reads of a step", async () => {
 		await db.batchWriteItems({ items: SORT_KEYS.map((sortKey) => ({ operation: "put", hashKey: "large", sortKey, data: "x" })) });
-		await splitOverRange("large");
+		await splitOverRange(db, "large", BOUNDARIES);
 		// The second range partition has 14 MiB on the wire, so one answer holds the rest of only one query.
 		for (const sortKey of SORT_KEYS.slice(PER_PARTITION, 2 * PER_PARTITION)) {
 			await db.putItem({ hashKey: "large", sortKey, data: "x".repeat(700 * 1024) });

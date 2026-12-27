@@ -18,35 +18,23 @@ import type {
 	ReadItem,
 	SortKeyCondition,
 } from "../src/client/index.js";
-import type { FokosError } from "../src/shared/errors.js";
 import { fokosErrorWith } from "./errors-matchers.js";
+import { data, element, errorOf, putItemWithBadNumber, splitOverRange, withoutPartitions } from "./graph-helpers.js";
 import { testNamespaces } from "./namespaces.js";
-import { kb, TARGET_WAIT } from "./partition-do/helpers.js";
+import { TARGET_WAIT } from "./partition-do/helpers.js";
 import {
 	controlledPartition,
 	holdPendingLock,
 	keysAcrossPartitions,
 	keysInOnePartition,
 	makeDB,
-	owningPartition,
 	partitionNameOf,
 	txCalls,
 } from "./transactions/tx-helpers.js";
 
-const data = (path?: string) => ({ ref: "data", ...(path === undefined ? {} : { path }) }) as const;
-const element = (path?: string) => ({ ref: "element", ...(path === undefined ? {} : { path }) }) as const;
 const lit = (val: string) => ({ val }) as const;
 const concat = (...args: ExpressionValue[]) => ({ fn: "sqlite.concat", args }) as const;
 const project = (path: string, as: string) => [{ expr: data(path), as }];
-
-async function errorOf(call: Promise<unknown>): Promise<FokosError & { meta?: { partitions: unknown[] } }> {
-	try {
-		await call;
-	} catch (e) {
-		return e as FokosError;
-	}
-	throw new Error("the call did not throw");
-}
 
 /** A blog: a slug that names a post, the post and its comments, its author, its related posts, and the posts of its tags. */
 async function makeBlog() {
@@ -590,10 +578,7 @@ describe.concurrent("graphGetItems — errors", () => {
 		const db = makeDB();
 		await db.putItem({ hashKey: "good", sortKey: "s", data: { n: 1 } });
 		await db.putItem({ hashKey: "src", data: { list: ["good", "bad"] } });
-		// SQLite has no absolute value of the smallest 64-bit integer. A JavaScript number cannot hold it, so
-		// the partition gets the encoded data.
-		const { stub, pCtx } = owningPartition(db, { hashKey: "bad", sortKey: "s" });
-		await stub.apiPutItem(pCtx, { hashKey: kb("bad"), sortKey: kb("s"), data: '{"n":-9223372036854775808}', kind: "json" });
+		await putItemWithBadNumber(db, { hashKey: "bad", sortKey: "s" });
 		const projection = [{ expr: { fn: "sqlite.abs", args: [data("$.n")] }, as: "n" }];
 		const error = await errorOf(
 			db.graphGetItems({
@@ -806,8 +791,7 @@ describe("graphGetItems — repartitions", () => {
 					),
 				},
 			});
-			// The partition of an item changes with the topology.
-			return JSON.parse(JSON.stringify(results, (key, value: unknown) => (key === "partitionIndex" ? undefined : value))) as unknown;
+			return withoutPartitions(results);
 		};
 		const expected = await read();
 		for (const [i, sortKeyCondition] of conditions.entries()) {
@@ -854,16 +838,7 @@ describe("graphGetItems — repartitions", () => {
 		const before = await read();
 		expect(before).toMatchObject({ first: { outcome: "ok", count: 20 }, all: { outcome: "rejected", code: "response_too_large" } });
 
-		await db.admin.repartition({ kind: "key_promotion", hashKey: "q" });
-		await vi.waitFor(async () => {
-			const status = await db.admin.repartitionStatus({ hashKey: "q" });
-			expect(status.exists && status.promotion?.state).toBe("cleaned");
-		}, TARGET_WAIT);
-		await db.admin.repartition({ kind: "range_split", target: { hashKey: "q" } });
-		await vi.waitFor(async () => {
-			const last = await db.admin.repartitionStatus({ hashKey: "q", sortKey: "b27" });
-			expect(last.exists && last.import === null && last.depth > 0).toBe(true);
-		}, TARGET_WAIT);
+		await splitOverRange(db, "q", ["b27"]);
 		expect(await read()).toEqual({ ...before, all: { ...before.all, error_id: expect.any(String) } });
 	});
 });
