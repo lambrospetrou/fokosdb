@@ -9,6 +9,9 @@
 // The table has a hash key in a range tree and hash keys in a split hash tree. The first property reads the
 // settled tree. The second one reads it while more partitions split, so a step also reads through an import.
 // Nothing writes during a property, so the two reads have the same items.
+//
+// A query over range partitions reads its parts in one step or in more than one, so the graph must also give
+// the results of a table with the same items in one partition.
 import fc from "fast-check";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { FokosDB } from "../../src/client/db.js";
@@ -31,14 +34,16 @@ async function waitForSplit(db: FokosDB, target: { hashKey: string; sortKey?: st
 describe("graphGetItems — local continuation (property)", () => {
 	let db: FokosDB;
 	let without: FokosDB;
+	let onePartition: FokosDB;
 	let localReads = 0;
 	let frontierReads = 0;
 
 	/** Reads one graph with the continuation and without it. */
 	async function compare(choices: readonly OpChoice[]): Promise<void> {
 		const ops = graphOf(choices);
-		const [on, off] = await Promise.all([db.graphGetItems({ ops }), without.graphGetItems({ ops })]);
+		const [on, off, one] = await Promise.all([db, without, onePartition].map((client) => client.graphGetItems({ ops })));
 		expect(withoutPartitions(on.results)).toEqual(withoutPartitions(off.results));
+		expect(withoutPartitions(on.results)).toEqual(withoutPartitions(one.results));
 		expect(on.stats.itemsRead).toBe(off.stats.itemsRead);
 		expect(on.stats.waves).toBeLessThanOrEqual(off.stats.waves);
 		expect(off.stats.localReads).toBe(0);
@@ -49,9 +54,10 @@ describe("graphGetItems — local continuation (property)", () => {
 	beforeAll(async () => {
 		db = makeDB({ rootTreesN: 1 });
 		without = new FokosDB({ ...db.options(), graphLocalContinuation: false });
+		onePartition = makeDB({ rootTreesN: 1 });
 		const items = graphItems();
 		for (let i = 0; i < items.length; i += 60) {
-			await db.batchWriteItems({ items: items.slice(i, i + 60) });
+			await Promise.all([db, onePartition].map((client) => client.batchWriteItems({ items: items.slice(i, i + 60) })));
 		}
 		await db.admin.repartition({ kind: "key_promotion", hashKey: HOT });
 		await vi.waitFor(async () => {

@@ -124,6 +124,8 @@ export type MakeDBOptions = {
 	maxSizeMb?: number;
 	rootTreesN?: number;
 	coordinatorRootsN?: number;
+	/** The children of a range split. The default is 2. */
+	rangeSplitN?: number;
 	/** Fixes the table name. Routing is a pure function of it, so two clients built with the same
 	 *  name share one topology. Omit it for a table no other test touches. */
 	tableName?: string;

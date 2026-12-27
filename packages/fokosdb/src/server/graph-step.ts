@@ -45,9 +45,16 @@ import { ownsInterval } from "./owned-interval.js";
 /** The LIMIT of a scan that stops only at the end of its interval, or when its consumer stops it. */
 const NO_SCAN_LIMIT = Number.MAX_SAFE_INTEGER;
 
-/** One span for each read, in the order of the reads: the item of a get, and the interval of a query. */
+/**
+ * One span for each read, in the order of the reads: the item of a get, and the interval of a query. A query
+ * with a limit goes only to the first range partition in its order.
+ */
 export function graphStepSpans(req: GraphStepRequest, routingHashOf: (hashKey: KeyBytes) => RoutingHash): FokosSpan[] {
-	return req.reads.map((read) => graphReadSpan(read, routingHashOf));
+	return req.reads.map((read) => {
+		const span = graphReadSpan(read, routingHashOf);
+		const query = req.ops[read.op].query;
+		return span.kind === "interval" && query?.limit !== undefined ? { ...span, first: query.direction } : span;
+	});
 }
 
 /** The step of one owner. The interval of a query is clipped to its span. */
@@ -72,7 +79,7 @@ export function splitGraphStep(req: GraphStepRequest, spans: readonly FokosSpan[
 	return { ...req, reads };
 }
 
-/** Joins the parts of a step. A query across range partitions is one part of its answer on each of them. */
+/** Joins the parts of a step. A query with no limit has one part of its answer on each range partition of its interval. */
 export function mergeGraphStep(parts: ReadonlyArray<FokosPart<GraphStepRequest, GraphStepResponse>>): GraphStepResponse {
 	if (parts.length === 1) {
 		return parts[0].result;
@@ -125,9 +132,8 @@ function limitAbove({ answerBytes, scannedItems, scannedBytes }: StepBudget): Gr
  * very many small answers, and without these fields they can make the response too large for an RPC.
  */
 function answerBytes(answer: GraphReadData): number {
-	const pieces = answer.kind === "query" ? answer.pieces : answer.kind === "get" ? [] : (answer.before ?? []);
-	const starts = pieces.reduce((sum, { start }) => sum + start.byteLength, 0);
-	return answer.bytes + starts + 160;
+	const keys = answer.kind === "query" ? answer.pieces.reduce((sum, { start }) => sum + start.byteLength, answer.next?.byteLength ?? 0) : 0;
+	return answer.bytes + keys + 160;
 }
 
 const localBytes = (node: string, answer: GraphReadData) => answerBytes(answer) + node.length;
@@ -177,7 +183,7 @@ export function runGraphStep(req: GraphStepRequest, host: GraphStepHost): SqlMet
 		}
 		// The first read had the whole budget. A query can have more than one part here, each one a read.
 		if (readIndex === ordered[0].readIndex) {
-			answers.push({ kind: "too_large", readIndex, bytes: 0, limit, ...("interval" in read ? { start: startOf(read) } : {}) });
+			answers.push({ kind: "too_large", readIndex, bytes: 0, limit });
 		} else {
 			notRun.push(readIndex);
 		}
@@ -199,8 +205,7 @@ function runStepRead(
 		return runRead(req.ops[read.op], read, budget, host, metrics);
 	} catch (e) {
 		if (req.collect === true) {
-			const start = "interval" in read ? { start: startOf(read) } : {};
-			return { kind: "failed", bytes: 0, ...classifyBatchFailure(e, { write: false, local: true }), ...start };
+			return { kind: "failed", bytes: 0, ...classifyBatchFailure(e, { write: false, local: true }) };
 		}
 		// The caller knows the operation of the read.
 		const err = FokosError.wrap(e);
@@ -245,12 +250,11 @@ function continueGraph(
 			state.reads.push(read);
 		}
 	};
-	// A part of a query does not have all its items, so the graph does not continue from it.
-	const names = new Map(reads.filter((read) => !("part" in read)).map(({ readIndex, op }) => [readIndex, ops[op].name]));
+	const readOf = new Map(reads.map((read) => [read.readIndex, read]));
 	for (const answer of answers) {
-		const name = names.get(answer.readIndex);
-		if (name !== undefined) {
-			addRead(name, ranRead(answer, { read: answer.readIndex }));
+		const read = readOf.get(answer.readIndex)!;
+		if (hasAllItems(read, ops[read.op], answer)) {
+			addRead(ops[read.op].name, ranRead(answer, { read: answer.readIndex }));
 		}
 	}
 
@@ -297,6 +301,16 @@ function continueGraph(
 		// The answers before the error stay valid.
 	}
 	return local;
+}
+
+/** False for an answer that has only a part of the items of a query. The graph does not continue from it. */
+function hasAllItems(read: GraphStepRead, { query }: GraphStepOp, answer: GraphReadAnswer): boolean {
+	if (!("interval" in read)) {
+		return true;
+	}
+	return query?.limit === undefined
+		? read.part !== true
+		: read.limit === undefined && !(answer.kind === "query" && answer.next !== undefined);
 }
 
 const rethrow = (e: unknown): never => {
@@ -352,9 +366,6 @@ function runGet(
 	return { kind: "get", bytes, partitionIndex: 0, row: row.projected, arrays };
 }
 
-/** The lower bound of a query. It gives the place of its answer among the parts of the query. */
-const startOf = ({ interval: { lower } }: Extract<GraphReadKeys, { interval: unknown }>): KeyBytes => lower?.value ?? NO_KEY;
-
 /** The items of one interval, up to the limit of the query. */
 function runQuery(
 	store: PartitionStore,
@@ -367,8 +378,8 @@ function runQuery(
 	const { query } = op;
 	invariant(query, "fokos/partition.apiGraphGetStep: the operation of an interval read is a query");
 	const { lower, upper } = read.interval;
-	const start = startOf(read);
-	const limit = query.limit ?? NO_SCAN_LIMIT;
+	const start = lower?.value ?? NO_KEY;
+	const limit = read.limit ?? query.limit ?? NO_SCAN_LIMIT;
 	const piece: GraphQueryPiece = { start, items: [], scannedCount: 0 };
 	let bytes = 0;
 	const counts = store.scanQueryColumns(
@@ -392,9 +403,6 @@ function runQuery(
 			if (matched) {
 				const row = decodePayload() as ProjectedWireRow;
 				const item: GraphQueryItem = query.withSortKey === true ? { sk, row } : { row };
-				if (query.filter !== undefined && query.limit !== undefined) {
-					item.scanned = piece.scannedCount;
-				}
 				bytes += itemBytes(item);
 				piece.items.push(item);
 			}
@@ -402,12 +410,17 @@ function runQuery(
 		},
 	);
 	addMetrics(metrics, counts);
-	return { kind: "query", bytes, pieces: [piece] };
+	if (query.limit === undefined || read.part !== true || piece.items.length >= limit) {
+		return { kind: "query", bytes, pieces: [piece] };
+	}
+	const next = query.direction === "asc" ? upper?.value : start;
+	invariant(next, "fokos/partition.apiGraphGetStep: the interval of a part ends where the router cut it");
+	return { kind: "query", bytes, pieces: [piece], next };
 }
 
 /**
- * One answer for each `readIndex`, in its order, inside the byte limit. A query can have more than one
- * answer: one for each part of its interval. `notRun` has the reads with a part that did not run. `requests`
+ * One answer for each `readIndex`, in its order, inside the byte limit. A query with no limit can have more
+ * than one answer: one for each part of its interval. `notRun` has the reads with a part that did not run. `requests`
  * are the requests of the answers.
  */
 function joinReads(
@@ -451,47 +464,25 @@ function joinReads(
 }
 
 /**
- * Joins the answers of one query, in the order of the query, and cuts the items at its limit. Each part
- * read up to the full limit, so the cut also removes the items that one scan of the interval does not
- * read from `scannedCount`. The first part that failed, or that makes the join too large, ends the join. It
- * has no effect after the cut. A query never gives a part of its items, so before the cut its answer is the
- * failure of that part.
+ * Joins the answers of one query with no limit, in the order of the query. A query never gives a part of its
+ * items, so a part that failed is the answer of the whole query, and a join that does not fit is too large.
  */
 function joinQuery(parts: readonly GraphReadAnswer[], query: GraphStepOp["query"]): GraphReadAnswer {
-	invariant(query, "fokos/partition.apiGraphGetStep: only a query has more than one answer");
-	const order = query.direction === "asc" ? 1 : -1;
-	const sorted = parts
-		.flatMap((answer): Array<GraphQueryPiece | (GraphReadAnswer & { kind: "failed" | "too_large"; start: KeyBytes })> => {
-			if (answer.kind === "query") {
-				return answer.pieces;
-			}
-			invariant(answer.kind !== "get" && answer.start, "fokos/partition.apiGraphGetStep: a part of a query has a start");
-			return [...(answer.before ?? []), { ...answer, start: answer.start }];
-		})
-		.sort((x, y) => order * KeyCodec.compare(x.start, y.start));
+	invariant(query && query.limit === undefined, "fokos/partition.apiGraphGetStep: only a query with no limit has more than one answer");
 	const { readIndex } = parts[0];
-	let remaining = query.limit ?? Infinity;
 	const joined = { kind: "query" as const, readIndex, bytes: 0, pieces: [] as GraphQueryPiece[] };
-	// Without a limit, no router can drop the failure.
-	const before = () => (query.limit === undefined ? { bytes: 0 } : { bytes: joined.bytes, before: joined.pieces });
-	for (const part of sorted) {
-		if (remaining === 0) {
-			break;
+	for (const part of parts) {
+		if (part.kind !== "query") {
+			return part;
 		}
-		if ("kind" in part) {
-			return { ...part, ...before() };
-		}
-		const { start } = part;
-		const items = part.items.length <= remaining ? part.items : part.items.slice(0, remaining);
-		const scannedCount = items.length < remaining ? part.scannedCount : (items.at(-1)?.scanned ?? items.length);
-		const bytes = items.reduce((sum, item) => sum + itemBytes(item), 0);
-		if (answerBytes(joined) + start.byteLength + bytes > MAX_PAYLOAD_BYTES_PER_BATCH) {
-			return { kind: "too_large", readIndex, limit: { limitBytes: MAX_PAYLOAD_BYTES_PER_BATCH }, start, ...before() };
-		}
-		remaining -= items.length;
-		joined.bytes += bytes;
-		joined.pieces.push({ start, items, scannedCount });
+		joined.bytes += part.bytes;
+		joined.pieces.push(...part.pieces);
 	}
+	if (answerBytes(joined) > MAX_PAYLOAD_BYTES_PER_BATCH) {
+		return { kind: "too_large", readIndex, bytes: 0, limit: { limitBytes: MAX_PAYLOAD_BYTES_PER_BATCH } };
+	}
+	const order = query.direction === "asc" ? 1 : -1;
+	joined.pieces.sort((x, y) => order * KeyCodec.compare(x.start, y.start));
 	return joined;
 }
 

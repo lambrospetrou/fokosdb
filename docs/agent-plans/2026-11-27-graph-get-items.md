@@ -3,7 +3,7 @@
 **State:** Draft
 **Date:** 2026-11-27
 **Author:** Lambros Petrou
-**Status:** Milestones 1 to 4 are built. Milestone 5 is not built.
+**Status:** Milestones 1 to 5 are built.
 **Change:** The public error codes and the public error unions are open. Refer to [the open error codes RFC](2026-11-27-open-error-codes.md).
 
 References:
@@ -615,8 +615,8 @@ request runs on the partition during that call. Milestone 4 sets a limit on the 
 - A query is one `interval` span: `sortKeyStorageInterval(routingHash, hashKey, interval)`, with the sort-key
   interval of the query (section 4.2.11). The runtime plans it as it plans every span of the step. When the hash key
   is not promoted, the hash owner of the key reads the query. When the hash key is promoted, the runtime plans the
-  range tree of the key, and sends one sub-request to each range partition that the interval touches. No partition
-  sends a second request of its own, and no partition reads keys that it does not own.
+  range tree of the key, and sends one sub-request to each range partition that the query needs in the step. No
+  partition sends a second request of its own, and no partition reads keys that it does not own.
 - A query with no `limit` needs each range partition of its interval. The range partitions read in parallel, and the
   `merge` of the step puts the parts of the query in the order of the query.
 - A query with a `limit` reads its range partitions one at a time, in the order of the query. It stops when it has
@@ -662,8 +662,8 @@ first visit.
   `next` only for such a read.
 - A read gets the optional field `limit`: the number of items that a query still needs. It replaces the `limit` of the
   operation for this read.
-- The `merge` never joins two parts of a query with a `limit`. The cut at `limit`, the field `before` of an answer that
-  failed, and the field `scanned` of an item are removed.
+- The `merge` never joins two parts of a query with a `limit`. The cut at `limit`, the fields `start` and `before` of an
+  answer that failed, and the field `scanned` of an item are removed.
 
 **The dependents.** A partition continues from a query with a `limit` when the first range partition completes it: the
 read has no `limit` of its own, and the answer has no `next`. After a second step, the Worker sends the dependents,
@@ -865,7 +865,7 @@ step have priority: a local read never takes the space of one of them.
   the check of `#assertOwnsInterval` in `server/custom-operations.ts`. The two features share one function,
   `ownsInterval` in `server/owned-interval.ts`.
 - **A query that the scope holds only in part** goes whole to the frontier. The partition does not read its part of
-  the query. The next step plans the query over each range partition of the interval (section 4.2.7).
+  the query. The next step plans the query over the range partitions of the interval (section 4.2.7).
 
 The handler is synchronous, so no answer of the scope check is kept across an `await`.
 
@@ -1162,8 +1162,8 @@ examples. TODO: measure both.
     steps.
   - A fault in a later step gives one outcome to the query, with no items.
   - The dependents of a query that the first range partition completes run in the same call.
-- A property test of milestone 5 compares random queries with a `limit` over random range boundaries with the same
-  queries over one partition.
+- The property test of the continuation also compares each random graph with the same graph over a table with one
+  partition, before and during the splits. The graphs have queries with a random `limit`.
 
 #### 4.2.19 The wire format
 

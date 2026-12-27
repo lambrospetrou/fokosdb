@@ -48,7 +48,10 @@ export type GraphQueryOp<V> = {
 	 * The most items of the result: the items that match `filter`. It does not count the items that the
 	 * query scans, so a `filter` that few items match can scan the whole range. A query has no cursor. A query is
 	 * `rejected` with `response_too_large` when one partition scans more than 100,000 items or 100 MiB of it,
-	 * or when its answer is above 24 MiB.
+	 * or when the answer of one partition is above 24 MiB. The parts of a query with no `limit` count together.
+	 *
+	 * When the hash key has more than one range partition, a query with a `limit` reads them one after the other,
+	 * in its order, and stops when it has its items. A query with no `limit` reads them in parallel.
 	 */
 	limit?: number;
 };

@@ -136,8 +136,11 @@ export type FokosSpan<D = unknown> =
 		 * A half-open storage interval. `hashKeyInterval` builds the interval of one hash key. A `walk` plans
 		 * an interval across routingHashes in ascending order only. A `fan_out` plans an interval inside one
 		 * routingHash only.
+		 *
+		 * `first` is for a `fan_out`: only the first owner of the interval in this order gets its part, and
+		 * no owner gets the rest. The part keeps `first`, so `footprint` must give it for a sub-request too.
 		 */
-		| { kind: "interval"; interval: FokosStorageInterval }
+		| { kind: "interval"; interval: FokosStorageInterval; first?: "asc" | "desc" }
 	) & {
 		/**
 		 * Data of the host, for example the part of the request that the span stands for. The runtime never

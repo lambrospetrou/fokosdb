@@ -254,9 +254,10 @@ type IntervalSpan = {
 	interval: CompositeInterval | null;
 	end: NormalizedPosition | null;
 	position: NormalizedPosition;
-	span: FokosSpan;
+	span: PublicIntervalSpan;
 	footprintIndex: number;
 };
+type PublicIntervalSpan = Extract<FokosSpan, { kind: "interval" }>;
 
 /** The spans of a request that resolved to one remote target. They share one resolution. */
 type RemoteVisit = { resolution: RemoteResolution; spans: NormalizedSpan[] };
@@ -879,9 +880,14 @@ export class FokosShardingRuntime<TPolicy, Ops extends FokosOperationSpec> imple
 		return plan;
 	}
 
-	/** The parts of an interval span over a range tree, each with the resolution of its target. */
+	/**
+	 * The parts of an interval span over a range tree, each with the resolution of its target. A span with
+	 * `first` has one part.
+	 */
 	#planIntervalParts(op: string, span: IntervalSpan, bloom: boolean): Array<{ part: IntervalSpan; resolution: OwnedResolution }> {
-		return this.#planInterval(op, span, "asc", bloom).map(({ part, visit, hint }) => ({
+		const { first } = span.span;
+		const plans = this.#planInterval(op, span, first ?? "asc", bloom);
+		return (first === undefined ? plans : plans.slice(0, 1)).map(({ part, visit, hint }) => ({
 			part,
 			resolution: visit.target === "local" ? LOCAL : { ...hint, kind: "remote", target: visit.target, speculative: visit.speculative },
 		}));
@@ -3792,7 +3798,7 @@ function compositeIntervalOf(start: NormalizedPosition, end: NormalizedPosition 
 		: null;
 }
 
-/** The part of an interval span inside `[start, end)` of its routingHash, which the interval intersects. */
+/** The part of an interval span inside `[start, end)` of its routingHash, which the interval intersects. It keeps `hostData` and `first`. */
 function clipIntervalSpan(span: IntervalSpan, start: FokosCompositeKey | null, end: FokosCompositeKey | null): IntervalSpan {
 	const { interval } = span;
 	invariant(interval !== null, "fokos/runtime.clipIntervalSpan: the interval is inside one routingHash");
@@ -3806,7 +3812,7 @@ function clipIntervalSpan(span: IntervalSpan, start: FokosCompositeKey | null, e
 		interval: { start: position, end: to },
 		end: toPosition,
 		position,
-		span: withHostDataOf(span.span, { kind: "interval", interval: rangeStorageInterval(span.routingHash, from, to) }),
+		span: { ...span.span, interval: rangeStorageInterval(span.routingHash, from, to) },
 		footprintIndex: span.footprintIndex,
 	};
 }
@@ -3819,7 +3825,7 @@ function intervalPart(span: IntervalSpan, start: NormalizedPosition, end: Normal
 		interval: compositeIntervalOf(start, end),
 		end,
 		position: start,
-		span: withHostDataOf(span.span, { kind: "interval", interval: { start: publicPosition(start), end: end && publicPosition(end) } }),
+		span: { ...span.span, interval: { start: publicPosition(start), end: end && publicPosition(end) } },
 		footprintIndex: span.footprintIndex,
 	};
 }
@@ -3827,18 +3833,6 @@ function intervalPart(span: IntervalSpan, start: NormalizedPosition, end: Normal
 /** True when the part `a` holds the whole part `b`. */
 function coversPart(a: IntervalSpan, b: IntervalSpan): boolean {
 	return comparePositions(a.position, b.position) <= 0 && compareEnds(b.end, a.end) <= 0;
-}
-
-/**
- * Gives `span`, a new span that is a part of `from`, the `hostData` reference of `from`. The callers make
- * `span` for this call, so setting the field changes no other value. A span with no host data stays as it
- * is, so a host that uses none sees the same spans as before.
- */
-function withHostDataOf(from: FokosSpan, span: FokosSpan): FokosSpan {
-	if (from.hostData !== undefined) {
-		span.hostData = from.hostData;
-	}
-	return span;
 }
 
 /** The public form of a position: the first position of a routingHash names only the routingHash. */

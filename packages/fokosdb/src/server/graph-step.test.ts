@@ -1,4 +1,3 @@
-import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { kb } from "../../test/partition-do/helpers.js";
 import type { GraphLocalAnswer, GraphReadAnswer, GraphStepRequest, GraphStepResponse } from "../protocol/fokosdb/graph.js";
@@ -6,23 +5,17 @@ import type { FokosPart } from "../sharding/runtime-types.js";
 import { mergeGraphStep } from "./graph-step.js";
 
 describe("mergeGraphStep", () => {
-	const piece = (start: string, rows: string[], scanned?: number[]) => ({
-		start: kb(start),
-		items: rows.map((row, i) => ({ row: [row], ...(scanned === undefined ? {} : { scanned: scanned[i] }) })),
-		scannedCount: scanned === undefined ? rows.length : 100,
-	});
-	const query = (...pieces: ReturnType<typeof piece>[]): GraphReadAnswer => ({ kind: "query", readIndex: 0, bytes: 1, pieces });
-	const tooLarge = (start: string): GraphReadAnswer => ({
-		kind: "too_large",
+	const query = (start: string, rows: string[]): GraphReadAnswer => ({
+		kind: "query",
 		readIndex: 0,
-		bytes: 0,
-		limit: { limitItems: 100_000 },
-		start: kb(start),
+		bytes: 1,
+		pieces: [{ start: kb(start), items: rows.map((row) => ({ row: [row] })), scannedCount: rows.length }],
 	});
+	const tooLarge: GraphReadAnswer = { kind: "too_large", readIndex: 0, bytes: 0, limit: { limitItems: 100_000 } };
 
-	function join(direction: "asc" | "desc", limit: number | undefined, ...answers: GraphReadAnswer[]): GraphReadAnswer {
+	function join(direction: "asc" | "desc", ...answers: GraphReadAnswer[]): GraphReadAnswer {
 		const request: GraphStepRequest = {
-			ops: [{ name: "q", columns: [], query: { direction, ...(limit === undefined ? {} : { limit }) } }],
+			ops: [{ name: "q", columns: [], query: { direction } }],
 			reads: [{ readIndex: 0, op: 0, hashKey: kb("h"), interval: {} }],
 		};
 		const parts = answers.map((answer) => ({ request, result: { reads: [answer], left: [], local: [], partitions: [] } }));
@@ -31,94 +24,23 @@ describe("mergeGraphStep", () => {
 		return reads[0];
 	}
 
-	function merge(...args: Parameters<typeof join>) {
-		const answer = join(...args);
-		return answer.kind === "query"
-			? {
-					rows: answer.pieces.flatMap(({ items }) => items.map(({ row }) => row[0])),
-					scanned: answer.pieces.reduce((sum, { scannedCount }) => sum + scannedCount, 0),
-				}
-			: answer.kind;
-	}
-
-	it("puts the parts in the order of the query, and cuts them at its limit", () => {
-		const [a, b, c] = [query(piece("a", ["a1", "a2"])), query(piece("b", ["b1", "b2"])), query(piece("c", ["c1"]))];
-		expect(merge("asc", undefined, c, a, b)).toEqual({ rows: ["a1", "a2", "b1", "b2", "c1"], scanned: 5 });
-		expect(merge("asc", 3, c, a, b)).toEqual({ rows: ["a1", "a2", "b1"], scanned: 3 });
-		expect(merge("desc", 2, a, c, b)).toEqual({ rows: ["c1", "b1"], scanned: 2 });
+	it("puts the parts of a query in its order, also when another router has a part between them", () => {
+		const [a, b, c] = [query("a", ["a1", "a2"]), query("b", ["b1"]), query("c", ["c1"])];
+		const rows = (answer: GraphReadAnswer) =>
+			answer.kind === "query" && answer.pieces.flatMap(({ items }) => items.map(({ row }) => row[0]));
+		for (const parts of [
+			[c, a, b],
+			[join("asc", c, a), b],
+		]) {
+			expect(rows(join("asc", ...parts))).toEqual(["a1", "a2", "b1", "c1"]);
+		}
+		expect(rows(join("desc", join("desc", a, c), b))).toEqual(["c1", "b1", "a1", "a2"]);
 	});
 
-	it("counts the items that a filtered query read up to its last item", () => {
-		const [a, b] = [query(piece("a", ["a1"], [40])), query(piece("b", ["b1", "b2"], [7, 90]))];
-		expect(merge("asc", 1, a, b)).toEqual({ rows: ["a1"], scanned: 40 });
-		expect(merge("asc", 2, a, b)).toEqual({ rows: ["a1", "b1"], scanned: 107 });
-		expect(merge("asc", 4, a, b)).toEqual({ rows: ["a1", "b1", "b2"], scanned: 200 });
-	});
-
-	it("is too large only when a part that does not fit is before the limit", () => {
-		const a = query(piece("a", ["a1", "a2"]));
-		expect(merge("asc", 2, tooLarge("b"), a)).toEqual({ rows: ["a1", "a2"], scanned: 2 });
-		expect(merge("desc", 2, a, tooLarge("b"))).toBe("too_large");
-		expect(merge("asc", 3, a, tooLarge("b"))).toBe("too_large");
-		expect(merge("asc", undefined, a, tooLarge("b"))).toBe("too_large");
-		expect(merge("asc", 2, tooLarge("a"), query(piece("b", ["b1", "b2"])))).toBe("too_large");
-	});
-
-	it("keeps the items before a part that does not fit, for a router that has the part between them", () => {
-		// One router has the first and the last part, and the router above it has the part between them.
-		const [a, b, c] = [query(piece("a", ["a1"])), query(piece("b", ["b1", "b2"])), query(piece("c", ["c1"]))];
-		expect(merge("asc", 3, join("asc", 3, a, tooLarge("c")), b)).toEqual({ rows: ["a1", "b1", "b2"], scanned: 3 });
-		expect(merge("asc", 2, join("asc", 2, tooLarge("c"), a), b)).toEqual({ rows: ["a1", "b1"], scanned: 2 });
-		expect(merge("desc", 2, join("desc", 2, c, tooLarge("a")), b)).toEqual({ rows: ["c1", "b1"], scanned: 2 });
-		expect(merge("asc", 1, join("asc", 1, b, tooLarge("c")), a)).toEqual({ rows: ["a1"], scanned: 1 });
-		// The parts before the one that does not fit do not hold the limit.
-		expect(merge("asc", 4, join("asc", 4, a, tooLarge("c")), b)).toBe("too_large");
-		expect(merge("asc", 2, join("asc", 2, tooLarge("a"), c), b)).toBe("too_large");
-		// The same rule applies after more than one router.
-		const inner = join("asc", 3, join("asc", 3, a, tooLarge("d")), c);
-		expect(merge("asc", 3, inner, b)).toEqual({ rows: ["a1", "b1", "b2"], scanned: 3 });
-	});
-
-	it("gives the same answer for each way to divide the parts over routers", () => {
-		// Each part has a number of items, or it does not fit. `router` is the inner router that joins it.
-		const arbPart = fc.record({ items: fc.option(fc.integer({ min: 0, max: 3 }), { freq: 3 }), router: fc.integer({ min: 0, max: 2 }) });
-		fc.assert(
-			fc.property(
-				fc.array(arbPart, { minLength: 2, maxLength: 8 }),
-				fc.constantFrom("asc" as const, "desc" as const),
-				fc.option(fc.integer({ min: 1, max: 8 }), { nil: undefined }),
-				(parts, direction, limit) => {
-					const answers = parts.map(({ items }, i) =>
-						items === null
-							? tooLarge(`p${i}`)
-							: query(
-									piece(
-										`p${i}`,
-										Array.from({ length: items }, (_, n) => `${i}.${n}`),
-									),
-								),
-					);
-					const routers = Map.groupBy(answers, (_, i) => parts[i].router);
-					const joined = [...routers.values()].map((group) => (group.length === 1 ? group[0] : join(direction, limit, ...group)));
-					expect(merge(direction, limit, ...joined)).toEqual(merge(direction, limit, ...answers));
-				},
-			),
-			{ numRuns: 2_000 },
-		);
-	});
-
-	it("keeps the items before a part that makes the join too large", () => {
-		const large = (start: string, name: string): GraphReadAnswer => ({
-			kind: "query",
-			readIndex: 0,
-			bytes: 14 * 1024 * 1024,
-			pieces: [{ start: kb(start), items: [{ row: [name.padEnd(7 * 1024 * 1024)] }], scannedCount: 1 }],
-		});
-		const names = (answer: GraphReadAnswer) =>
-			answer.kind === "query" && answer.pieces.flatMap(({ items }) => items.map(({ row }) => (row[0] as string).trim()));
-		const inner = join("asc", 2, large("a", "a1"), large("c", "c1"));
-		expect(inner.kind).toBe("too_large");
-		expect(names(join("asc", 2, inner, query(piece("b", ["b1"]))))).toEqual(["a1", "b1"]);
+	it("gives no items of a query when a part of it does not fit", () => {
+		const [a, c] = [query("a", ["a1"]), query("c", ["c1"])];
+		expect(join("asc", a, tooLarge, c)).toEqual(tooLarge);
+		expect(join("asc", join("asc", a, tooLarge), c)).toEqual(tooLarge);
 	});
 });
 

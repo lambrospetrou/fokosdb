@@ -27,9 +27,11 @@ export type GraphStepOp = {
 
 /**
  * The encoded keys of one read. A get has a `sortKey`, and a query has an `interval`. `part` is true when a
- * router cut the interval, so the read gives a part of the query.
+ * router cut the interval, so the read gives a part of the query. The part of a query with a limit is always
+ * the first one in the order of the query, so more of its interval comes after it. `limit` is present for the
+ * rest of a query: the number of items that it still needs, in place of the limit of the operation.
  */
-export type GraphReadKeys = { hashKey: KeyBytes } & ({ sortKey: KeyBytes } | { interval: SkInterval; part?: boolean });
+export type GraphReadKeys = { hashKey: KeyBytes } & ({ sortKey: KeyBytes } | { interval: SkInterval; part?: boolean; limit?: number });
 
 /** One read of a step. `op` is the index of its operation in `ops`. */
 export type GraphStepRead = { readIndex: number; op: number } & GraphReadKeys;
@@ -77,8 +79,8 @@ export type GraphStepRequest = {
 	graph?: readonly GraphStepNode[];
 };
 
-/** One item of a query. `scanned` is the number of items that its piece read up to it. A query with a filter and a limit has it. */
-export type GraphQueryItem = { sk?: KeyBytes; row: ProjectedWireRow; scanned?: number };
+/** One item of a query. */
+export type GraphQueryItem = { sk?: KeyBytes; row: ProjectedWireRow };
 
 /** The items of a query inside one part of its interval, in the order of the query. `start` is the lower bound of the part. */
 export type GraphQueryPiece = { start: KeyBytes; items: GraphQueryItem[]; scannedCount: number };
@@ -93,19 +95,16 @@ export type GraphReadData = { bytes: number } & (
 			/** `arrays[i]` has one row for each element of `arrays[i]` of the operation. */
 			arrays?: ProjectedWireRow[][];
 	  }
-	/** The pieces are disjoint and in the order of the query. */
-	| { kind: "query"; pieces: GraphQueryPiece[] }
-	| ({ kind: "failed"; outcome: "unprocessed" | "rejected"; code: string; error_id?: string } & GraphFailedPart)
+	/**
+	 * The pieces are disjoint and in the order of the query. `next` is present when a query with a limit needs
+	 * more items after this part: the end of the part for an ascending query, and its start for a descending
+	 * query. The caller sends the rest of the query.
+	 */
+	| { kind: "query"; pieces: GraphQueryPiece[]; next?: KeyBytes }
+	| { kind: "failed"; outcome: "unprocessed" | "rejected"; code: string; error_id?: string }
 	/** The read alone is above a limit of one call. */
-	| ({ kind: "too_large"; limit: GraphReadLimit } & GraphFailedPart)
+	| { kind: "too_large"; limit: GraphReadLimit }
 );
-
-/**
- * The part of a query that gave no items. `start` is its lower bound, and it is present for each query.
- * `before` has the pieces before that part, for a query with a limit. A router that has more parts of the
- * query can find that the parts before `start` hold the limit. Then the failure has no effect.
- */
-export type GraphFailedPart = { start?: KeyBytes; before?: GraphQueryPiece[] };
 
 /** The limit that stopped a read: the bytes of the answer or of the stored items, or the number of the items. */
 export type GraphReadLimit = { limitBytes: number } | { limitItems: number };

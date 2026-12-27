@@ -7,6 +7,7 @@ import type { GraphReadAnswer, GraphStepOp, GraphStepRead, GraphStepResponse } f
 import type { SkInterval } from "../../src/protocol/fokosdb/items.js";
 import type { KeyBytes } from "../../src/protocol/sharding/keys.js";
 import type { FokosEnvelope } from "../../src/protocol/sharding/envelope.js";
+import { clipToChildRange } from "../../src/shared/query/sk-interval.js";
 import { normalizeSkInterval } from "../../src/shared/query/sort-key-interval.js";
 import type { SortKeyCondition } from "../../src/shared/types.js";
 import { KeyCodec } from "../../src/sharding/key-codec.js";
@@ -33,13 +34,52 @@ const query = (query: Partial<NonNullable<GraphStepOp["query"]>> = {}): GraphSte
 
 type Read = { op: number; hashKey: string } & ({ sortKey: string } | { where?: SortKeyCondition });
 
-async function step(partition: TestPartition, ops: GraphStepOp[], reads: Read[]): Promise<FokosEnvelope<GraphStepResponse>> {
-	const wire = reads.map((read, readIndex): GraphStepRead => {
+async function send(partition: TestPartition, ops: GraphStepOp[], reads: GraphStepRead[]): Promise<FokosEnvelope<GraphStepResponse>> {
+	const named = ops.map((op, i) => ({ ...op, name: `op${i}` }));
+	return (await partition.stub.apiGraphGetStep(partition.ctx, { ops: named, reads })) as unknown as FokosEnvelope<GraphStepResponse>;
+}
+
+const wireOf = (reads: Read[]): GraphStepRead[] =>
+	reads.map((read, readIndex) => {
 		const base = { readIndex, op: read.op, hashKey: kb(read.hashKey) };
 		return "sortKey" in read ? { ...base, sortKey: kb(read.sortKey) } : { ...base, interval: intervalOf(read.where) };
 	});
-	const named = ops.map((op, i) => ({ ...op, name: `op${i}` }));
-	return (await partition.stub.apiGraphGetStep(partition.ctx, { ops: named, reads: wire })) as unknown as FokosEnvelope<GraphStepResponse>;
+
+const step = (partition: TestPartition, ops: GraphStepOp[], reads: Read[]) => send(partition, ops, wireOf(reads));
+
+/** What each read found, with the rest of each query with a limit. `beforeRest` runs before each step after the first one. */
+async function readWhole(
+	partition: TestPartition,
+	ops: GraphStepOp[],
+	reads: Read[],
+	beforeRest?: () => Promise<unknown>,
+): Promise<unknown[]> {
+	const all: unknown[] = [];
+	let pending = wireOf(reads);
+	while (pending.length > 0) {
+		const { value } = await send(partition, ops, pending);
+		const rest: GraphStepRead[] = [];
+		for (const answer of value.reads) {
+			const read = pending.find(({ readIndex }) => readIndex === answer.readIndex)!;
+			const now = found(answer);
+			const before = all[answer.readIndex];
+			all[answer.readIndex] = Array.isArray(before) && Array.isArray(now) ? [...before, ...now] : now;
+			if (answer.kind === "query" && answer.next !== undefined && "interval" in read) {
+				const { direction, limit } = ops[read.op].query!;
+				const { next } = answer;
+				rest.push({
+					...read,
+					interval: direction === "asc" ? clipToChildRange(read.interval, next, null) : clipToChildRange(read.interval, null, next),
+					limit: limit! - (all[answer.readIndex] as unknown[]).length,
+				});
+			}
+		}
+		pending = rest;
+		if (rest.length > 0) {
+			await beforeRest?.();
+		}
+	}
+	return all;
 }
 
 const intervalOf = (where?: SortKeyCondition): SkInterval => normalizeSkInterval(where, (k) => KeyCodec.encode(k) as KeyBytes)!;
@@ -162,12 +202,10 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 				{ op: 4, hashKey: "alice", sortKey: sorted.at(-1)! },
 			];
 			const limit = sorted.length - 1;
-			const { value, routing } = await step(
-				entry,
-				[query(), query({ direction: "desc" }), query({ limit }), query({ direction: "desc", limit: 2, withSortKey: true }), GET],
-				entry === root ? reads : [...reads, { op: 4, hashKey: other, sortKey: "s" }],
-			);
-			expect(value.reads.slice(0, 6).map(found)).toEqual([
+			const ops = [query(), query({ direction: "desc" }), query({ limit }), query({ direction: "desc", limit: 2, withSortKey: true }), GET];
+			const all = entry === root ? reads : [...reads, { op: 4, hashKey: other, sortKey: "s" }];
+			const { value, routing } = await step(entry, ops, all);
+			expect((await readWhole(entry, ops, all)).slice(0, 6)).toEqual([
 				sorted,
 				[...sorted].reverse(),
 				sorted.slice(1, -1),
@@ -200,33 +238,61 @@ describe("FokosDBPartitionDO — apiGraphGetStep", () => {
 		for (const limit of [1, 2, all.length - 1, all.length, all.length + 1]) {
 			for (const direction of ["asc", "desc"] as const) {
 				const ordered = direction === "asc" ? all : [...all].reverse();
-				const { value } = await step(hashPartition, [query({ limit, direction })], [{ op: 0, hashKey: "alice" }]);
-				expect(found(value.reads[0]), `${direction} ${limit}`).toEqual(ordered.slice(0, limit));
+				expect(
+					await readWhole(hashPartition, [query({ limit, direction })], [{ op: 0, hashKey: "alice" }]),
+					`${direction} ${limit}`,
+				).toEqual([ordered.slice(0, limit)]);
 			}
 		}
 	});
 });
 
-describe("FokosDBPartitionDO — apiGraphGetStep through a learned slice", () => {
-	it("gives a query its limit when a router joins a part before it and a part after it that does not fit", async () => {
-		const partition = makePartition({ rangeSplitN: 3 });
-		await partition.promote("bob");
-		const rangeRoot = await partition.awaitPromoted("bob");
-		// The range partitions start at the lowest key, at "a0001", and at "a0002".
-		await rangeRoot.splitRange("a");
-		const put = (sortKey: string, data: string) => rangeRoot.put({ hashKey: kb("bob"), sortKey: kb(sortKey), data, kind: "text" });
-		const between = Array.from({ length: 20 }, (_, i) => `a0001-${i + 10}`);
-		await Promise.all(between.map((sortKey) => put(sortKey, "x")));
-		// 14 items of 2 MiB on the wire are more than 24 MiB.
-		for (let i = 0; i < 14; i++) {
-			await put(`z${i + 10}`, "x".repeat(1000 * 1024));
+describe("FokosDBPartitionDO — apiGraphGetStep of a query with a limit", () => {
+	it("goes only to the first range partition in its order, with and without a learned slice", async () => {
+		const { root, sks, hashPartition } = await makeSplitRangeRoot(3);
+		const children = await root.children();
+		const sorted = [...sks].sort();
+		const check = async () => {
+			for (const direction of ["asc", "desc"] as const) {
+				const [first, start] = direction === "asc" ? [children[0], sorted[0]] : [children.at(-1)!, sorted.at(-1)!];
+				for (const where of [undefined, { op: "between", lower: sorted[0], upper: sorted.at(-1)! } as const]) {
+					const { value } = await step(hashPartition, [query({ direction, limit: 1 })], [{ op: 0, hashKey: "alice", where }]);
+					expect(value.reads.map(found)).toEqual([[start]]);
+					expect(value.reads[0]).not.toHaveProperty("next");
+					expect(value.partitions.map(({ actorId }) => actorId)).toEqual([actorOf(first)]);
+				}
+			}
+		};
+		// This answer teaches the hash partition only the slice of the middle range partition.
+		await hashPartition.get({ hashKey: kb("alice"), sortKey: kb(sorted[Math.floor(sorted.length / 2)]) });
+		await check();
+		for (const sortKey of sorted) {
+			await hashPartition.get({ hashKey: kb("alice"), sortKey: kb(sortKey) });
 		}
-		// This answer teaches the hash partition only the slice of the middle partition. The hash partition then reads
-		// that part itself, and the range root joins the parts before it and after it.
-		await partition.get({ hashKey: kb("bob"), sortKey: kb("a0001") });
-		const op: GraphStepOp = { columns: [...SK, { storedData: true }], query: { direction: "asc", limit: 18 } };
-		const { value } = await step(partition, [op], [{ op: 0, hashKey: "bob" }]);
-		expect(value.reads.map(found)).toEqual([["a0000", "a0001", ...between.slice(0, 16)]]);
+		await check();
+	});
+
+	it("gives each item one time when the range partitions split between two steps", async () => {
+		for (const direction of ["asc", "desc"] as const) {
+			const { root, sks, hashPartition } = await makeSplitRangeRoot(2);
+			const children = await root.children();
+			let splits = 0;
+			const read = async () =>
+				(
+					await readWhole(hashPartition, [query({ direction, limit: 100 })], [{ op: 0, hashKey: "alice" }], async () => {
+						// The items that the split adds are in the part that the query read before.
+						if (splits++ === 0) {
+							await (direction === "asc" ? children[0] : children[1]).splitRange(direction === "asc" ? "sk000" : "sk999");
+							await (direction === "asc" ? children[1] : children[0]).requestSplit();
+							await (direction === "asc" ? children[1] : children[0]).awaitSplitCompleted();
+						}
+					})
+				)[0];
+			const sorted = [...sks].sort();
+			expect(await read()).toEqual(direction === "asc" ? sorted : sorted.reverse());
+			// The second range partition is two range partitions after the split.
+			expect(splits).toBe(2);
+		}
 	});
 });
 
@@ -243,7 +309,7 @@ describe("FokosDBPartitionDO — apiGraphGetStep through a Bloom hit", () => {
 			await partition.put({ hashKey: kb("bob"), sortKey: kb(`sk${String(i).padStart(3, "0")}`), ...text });
 		}
 		const [left] = await rangeRoot.splitRange("sk1");
-		const read = async (ops: GraphStepOp[], reads: Read[]) => (await step(partition, ops, reads)).value.reads.map(found);
+		const read = (ops: GraphStepOp[], reads: Read[]) => readWhole(partition, ops, reads);
 		const all = (await read([query()], [{ op: 0, hashKey: "bob" }]))[0] as string[];
 		// The answers teach the entry partition the slices of the range tree.
 		for (const sortKey of [all[0], all.at(-1)!]) {
@@ -300,16 +366,17 @@ describe("FokosDBPartitionDO — apiGraphGetStep during an import", () => {
 			await root.requestSplit();
 			await root.awaitSplitStarted();
 			await waitForAllChildRequests();
-			const { value } = await step(
+			const answers = await readWhole(
 				root,
-				[query(), query({ limit: 1, direction: "desc" }), GET],
+				[query(), query({ limit: 1, direction: "desc" }), GET, query({ limit: sorted.length - 1 })],
 				[
 					{ op: 0, hashKey: "alice" },
 					{ op: 1, hashKey: "alice" },
 					{ op: 2, hashKey: "alice", sortKey: sorted[0] },
+					{ op: 3, hashKey: "alice" },
 				],
 			);
-			expect(value.reads.map(found)).toEqual([sorted, [sorted.at(-1)], sorted[0]]);
+			expect(answers).toEqual([sorted, [sorted.at(-1)], sorted[0], sorted.slice(0, -1)]);
 		});
 	});
 
@@ -340,14 +407,15 @@ describe("FokosDBPartitionDO — apiGraphGetStep during an import", () => {
 
 			const { value, routing } = await step(
 				child,
-				[query({ direction: "desc" }), query(), GET],
+				[query({ direction: "desc" }), query(), GET, query({ limit: 1 })],
 				[
 					{ op: 0, hashKey: "alice" },
 					{ op: 1, hashKey: near },
 					{ op: 2, hashKey: "alice", sortKey: expected[0] },
+					{ op: 3, hashKey: "alice" },
 				],
 			);
-			expect(value.reads.map(found)).toEqual([[...expected].reverse(), ["s"], expected[0]]);
+			expect(value.reads.map(found)).toEqual([[...expected].reverse(), ["s"], expected[0], [expected[0]]]);
 			expect(value.partitions.map((p) => p.actorId).sort()).toEqual([actorOf(partition), actorOf(rangeRoot)].sort());
 			expect(routing.servedBy.find((node) => node.ref.doName === child.doName)?.role).toBe("read_through");
 		});

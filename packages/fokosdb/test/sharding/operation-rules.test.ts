@@ -83,6 +83,7 @@ const validOps: FokosOperations<Ops> = {
 				kind: "interval",
 				interval: { start: { routingHash: req.routingHash }, end: { routingHash: req.end } },
 				hostData: { tag: req.tag },
+				first: "asc",
 			},
 		],
 		execution: {
@@ -227,7 +228,7 @@ describe("operation rules", () => {
 		});
 	});
 
-	it("keeps the host data of an interval on the parts that the planner clips", async () => {
+	it("keeps the host data and the `first` of an interval on the parts that the planner clips", async () => {
 		await withRuntime(validOps, async (runtime, root, admitted) => {
 			const routingHash = new Uint8Array(8).fill(0x11);
 			const inside = new Uint8Array(8).fill(0x11);
@@ -238,7 +239,7 @@ describe("operation rules", () => {
 			// plan of the hash owner does. The admission gets the clipped part.
 			for (const end of [inside, across]) {
 				await runtime.dispatch("taggedScan", root, { routingHash, end, tag: "tenant-7" });
-				expect(admitted.at(-1)!.map((span) => span.hostData)).toEqual([{ tag: "tenant-7" }]);
+				expect(admitted.at(-1)).toEqual([expect.objectContaining({ hostData: { tag: "tenant-7" }, first: "asc" })]);
 			}
 		});
 	});

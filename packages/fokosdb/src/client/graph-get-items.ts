@@ -4,7 +4,14 @@
  * step for each partition. A step also carries the operations that depend on its
  * reads, and the partition answers the reads of them that it owns. The executor sends the other ones.
  */
-import type { GraphReadData, GraphStepNode, GraphStepRead, GraphStepRequest, GraphStepResponse } from "../protocol/fokosdb/graph.js";
+import type {
+	GraphQueryPiece,
+	GraphReadData,
+	GraphStepNode,
+	GraphStepRead,
+	GraphStepRequest,
+	GraphStepResponse,
+} from "../protocol/fokosdb/graph.js";
 import type { FokosMeta } from "../protocol/fokosdb/meta.js";
 import type { FokosDBLimits, FokosDBPolicy } from "../protocol/fokosdb/policy.js";
 import type { PartitionOps } from "../server/do-partition.js";
@@ -35,6 +42,7 @@ import { graphFailures, retryGraphOf } from "../shared/graph/retry.js";
 import type { GraphGetItemsOptions, GraphGetItemsResult, GraphNotRun } from "../shared/graph/types.js";
 import invariant from "../shared/invariant.js";
 import { answerMeta, PartitionMetaJoin } from "../shared/partition-meta.js";
+import { clipToChildRange } from "../shared/query/sk-interval.js";
 import type { TransactGetItemKey, TransactGetItemsResult } from "../shared/transaction-api-types.js";
 
 type PartitionsClient = FokosShardingClient<FokosDBPolicy, PartitionOps>;
@@ -58,8 +66,11 @@ export type GraphExecutorDeps = {
  */
 type OpenOp = { node: GraphReadNode; reads: GraphReadState[]; answers: AnsweredRead[]; left: number; depth: number };
 
-/** One read to send, in the call at `depth` of a chain. Its answer goes to `op.reads[index]`. */
-type PendingRead = { op: OpenOp; request: GraphReadRequest; index: number; depth: number };
+/**
+ * One read to send, in the call at `depth` of a chain. Its answer goes to `op.reads[index]`. `found` is present
+ * for the rest of a query with a limit: the pieces of its earlier calls.
+ */
+type PendingRead = { op: OpenOp; request: GraphReadRequest; index: number; depth: number; found?: readonly GraphQueryPiece[] };
 
 /** What a partition gave for one read, with the index in `meta` of each partition of its call. */
 type AnsweredRead = { answer: GraphReadData; indexes: readonly number[]; continued: ContinuedReads };
@@ -85,7 +96,7 @@ class GraphRun {
 	readonly #states = new Map<string, GraphOpState>();
 	/** The longest chain of calls that each completed operation waited for. */
 	readonly #depths = new Map<string, number>();
-	/** The reads that did not fit in the answer of their partition. The next calls send them again. */
+	/** The reads that did not fit in the answer of their partition, and the rest of each query with a limit. The next calls send them. */
 	#resend: PendingRead[] = [];
 	readonly #opened = new Map<string, OpenOp>();
 	readonly #continued: ContinuedReads = new Map();
@@ -314,7 +325,14 @@ class GraphRun {
 				for (const read of value.reads) {
 					this.#bytesRead += read.bytes;
 					const pending = reads[read.readIndex];
-					this.#finish(pending, this.#stateOf(pending.op, pending.index, pending.request, { answer: read, indexes, continued: new Map() }));
+					const { op, index, request, found = [] } = pending;
+					const answer = read.kind === "query" ? { ...read, pieces: [...found, ...read.pieces] } : read;
+					const rest = restOf(op.node, request, answer);
+					if (rest !== undefined) {
+						this.#resend.push({ ...pending, ...rest, depth: pending.depth + 1 });
+						continue;
+					}
+					this.#finish(pending, this.#stateOf(op, index, request, { answer, indexes, continued: new Map() }));
 				}
 				for (const readIndex of value.left) {
 					const read = reads[readIndex];
@@ -396,6 +414,24 @@ class GraphRun {
 		}
 		return nodes;
 	}
+}
+
+/** The rest of a query with a limit, after an answer that ends before the limit and before the end of the interval. */
+function restOf(
+	{ read }: GraphReadNode,
+	request: GraphReadRequest,
+	answer: GraphReadData,
+): Pick<PendingRead, "request" | "found"> | undefined {
+	const { keys } = request;
+	if (answer.kind !== "query" || answer.next === undefined) {
+		return undefined;
+	}
+	const { query } = read.step;
+	invariant(query?.limit !== undefined && "interval" in keys, "fokos/graphGetItems: only a query with a limit has a rest");
+	const { pieces, next } = answer;
+	const interval = query.direction === "asc" ? clipToChildRange(keys.interval, next, null) : clipToChildRange(keys.interval, null, next);
+	const limit = query.limit - pieces.reduce((sum, { items }) => sum + items.length, 0);
+	return { request: { ...request, keys: { ...keys, interval, limit } }, found: pieces };
 }
 
 const indexOf = ({ read }: GraphReadNode): string | undefined => (read.op === "query" ? read.index : undefined);
