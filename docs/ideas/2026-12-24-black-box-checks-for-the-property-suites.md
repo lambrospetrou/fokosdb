@@ -3,7 +3,7 @@
 **State:** Under-review
 **Date:** 2026-12-24
 **Author:** Lambros Petrou
-**Status:** M1 to M5 are built. M6 is not built.
+**Status:** M1 to M6 are built.
 
 ## Table of contents
 
@@ -19,8 +19,8 @@
 
 ## 1. Overview and context
 
-The property-based suites are in `packages/fokosdb/test/property-based/`. Each one sends random commands to a table, and
-compares the answers with a model in memory.
+The property-based suites are in `packages/fokosdb/test/property-based/`. Each one sends random commands to a table.
+Most of them compare the answers with a model in memory.
 
 ### 1.1 What the suites check today
 
@@ -35,6 +35,7 @@ compares the answers with a model in memory.
 | `ownership`, `partition-names` | Pure functions: one owner for each key, and the codec of the partition names. |
 | `history` (M1 to M3) | Concurrent clients, with and without lost calls. Some order of the calls explains every answer. |
 | `differential` (M5) | A table that gets repartitions gives the same answers as a table that does not. |
+| `gsi-convergence` (M6) | At most 5 s after random writes, each GSI has exactly the entries that the items give. |
 | The end-state check (M4) | When all work is done, no lock is left and each transaction is terminal. |
 
 `selfCheck` of `fokosInspect` runs on each root partition after each command. At the end of a run it also runs on the
@@ -45,7 +46,7 @@ root coordinators and on the split targets. It checks the derived state of one D
 
 ### 1.2 What the suites miss
 
-- No suite has a GSI.
+- No suite has a GSI on a table that splits, a push target, a `retry` row, or a fault on the way to a GSI.
 
 ## 2. Goals and requirements
 
@@ -81,7 +82,7 @@ Each milestone merges alone.
 | M3 (DONE) | Faults in `history.test.ts`: lost requests and lost answers. | M2 |
 | M4 (DONE) | The end-state check in the suites that write transactions. | — |
 | M5 (DONE) | `differential.test.ts`. | — |
-| M6 | `gsi-convergence.test.ts`. | — |
+| M6 (DONE) | `gsi-convergence.test.ts`. | — |
 
 In this document, M3, M5, and M6 with the prefix "DST" are milestones of the DST spec.
 
@@ -93,7 +94,8 @@ In this document, M3, M5, and M6 with the prefix "DST" are milestones of the DST
 | --- | --- | --- |
 | History | Is there an order of the calls that explains every answer? | It records the start, the end, and the answer of each concurrent call. A search then looks for the order. |
 | Differential | Does a split change an answer? | It sends each command to two tables. Only one of them splits and promotes keys. |
-| End state | Is work left over? | It waits for the background work. It then reads each partition and each coordinator, and it compares each GSI with the base table. |
+| End state | Is work left over? | It waits for the background work. It then reads each partition and each coordinator. |
+| GSI convergence | Does each GSI agree with the base table? | It reads both until they agree. |
 
 ```text
 fast-check draw ──► clients ──► FokosDB ──► answers ──► pure checker ──► pass or fail
@@ -102,7 +104,7 @@ fast-check draw ──► clients ──► FokosDB ──► answers ──► 
 ```
 
 The history check finds a wrong order. The differential check finds a wrong answer that no model must predict. The
-end-state check finds a state that no answer shows.
+end-state check and the GSI check find a state that no answer of a write shows.
 
 ### 4.2 Technical details
 
@@ -186,22 +188,26 @@ on purpose while the partition splits.
 
 #### 4.2.4 The end state of the GSIs
 
-**Algorithm.** The check uses only the public API:
+`gsi-convergence.test.ts` sends random writes to a table with the two GSIs of `GsiMaterializationDO`. The writes come
+in rounds, and the check runs after each round. In a round, the writes do not wait for the GSIs. A write of a later
+round changes or deletes an entry that a GSI already has. The check uses only the public API:
 
 1. Drain `db.scanItems`. Calculate the expected entries of each GSI with a function in the test. An item has no entry
    when a key attribute of the GSI is missing, `null`, empty, or not a string.
 2. Drain `db.gsi(name).scanItems`. Compare the key, the base key, the data, and `ttlAt`. Ignore `version`, which belongs
    to the entry.
-3. Repeat step 2 until the two sets are equal. After 3 s, fail with the missing entries and the extra entries.
+3. Repeat steps 1 and 2 until the two sets are equal. After 5 s, fail with the missing entries and the extra entries.
 
-The function must not import `gsi-target.ts`, because a defect there then changes both sides.
+The function does not import `gsi-target.ts`, because a defect there then changes both sides.
 
-**Cost.** 8 runs of 25 commands need about 4 s.
+**Cost.** 8 runs need about 4 s. A failure of these 8 runs needs about 1 minute, because fast-check shrinks the program
+until the time limit.
 
-**Suite.** `gsi-convergence.test.ts`, with the two GSIs of `GsiMaterializationDO`. It is the first part of Milestone 2
-of the GSI coverage plan.
+**Defects that this check finds.** A GSI entry that is missing, old, or extra after random writes.
 
-**Defects that we miss today.** A GSI entry that is missing, old, or extra after random writes.
+**Limits.** The suite has the first part of the oracle of Milestone 2 of the GSI coverage plan. It does not drive the
+work until none is due, but reads again for at most 5 s. The writes are serial, so a unit test must check a race of some
+writes with one export.
 
 #### 4.2.5 The defect tests
 
@@ -210,7 +216,7 @@ Each check has tests that make a defect and expect the check to fail. They need 
 - The history check gets a write that the recorder does not see.
 - The end-state check gets a lost cancel and a wrong row in a table.
 - The differential check gets a wrong row in table B.
-- For M6, `ControlledPartitionDO` can answer a `gsiWriteEntries` call without the write.
+- The GSI check gets an item that changes or goes away with no export.
 
 #### 4.2.6 Seed replay
 
@@ -220,12 +226,12 @@ failure of the history check.
 
 #### 4.2.7 The budget
 
-M5 adds about 8 s of file time to `vitest run`. M6 adds about 8 s (an estimate).
+M5 adds about 8 s of file time to `vitest run`, and M6 adds about 4 s.
 
 #### 4.2.8 Use in the DST
 
-The search and the function of section 4.2.4 are pure modules. They import nothing from `cloudflare:`, `vitest`, or
-`fast-check`.
+The search is a pure module. It imports nothing from `cloudflare:`, `vitest`, or `fast-check`. The functions of sections
+4.2.2 and 4.2.4 are in their suites, and a milestone that uses one moves it to a module.
 
 | DST milestone | What it uses |
 | --- | --- |
