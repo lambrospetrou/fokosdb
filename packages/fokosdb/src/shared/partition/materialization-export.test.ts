@@ -364,8 +364,8 @@ describe("MaterializationExporter — failures and ownership", () => {
 				await h.drain();
 				expect(h.outbox()).toMatchObject([{ hk: "b", next_attempt_at: 1_000 + CONFIG.unprocessedRetryMs }]);
 				expect(h.exporter.deadline()).toBe(1_000 + CONFIG.unprocessedRetryMs);
-				// Some items applied, so the call did not fail as a whole, and no backoff starts.
-				expect(h.retries).toEqual([]);
+				// Some items applied, so the call did not fail as a whole, and no backoff starts. The alarm is for the item.
+				expect(h.retries).toEqual([1_000 + CONFIG.unprocessedRetryMs]);
 			},
 		);
 		await withExporter(
@@ -381,6 +381,21 @@ describe("MaterializationExporter — failures and ownership", () => {
 				expect(h.retries).toEqual([1_000 + CONFIG.failureBackoffMinMs]);
 			},
 		);
+	});
+
+	it("sets the alarm for the end of the backoff again when a worker starts during the backoff", async () => {
+		await withExporter({ answer: () => Promise.reject(new Error("no answer")) }, async (h) => {
+			h.put("a");
+			await h.drain();
+			h.retries.length = 0;
+
+			// While this worker runs, `deadline()` is the fallback, and the scheduler can set the alarm to it.
+			h.exporter.wake();
+			expect(h.exporter.deadline()).toBe(61_000);
+			await h.drain();
+			expect(h.calls).toHaveLength(1);
+			expect(h.retries).toEqual([2_000]);
+		});
 	});
 
 	it("defers an unowned row, and drops a row that does not match its item", async () => {

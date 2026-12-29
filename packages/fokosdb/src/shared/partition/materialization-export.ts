@@ -62,8 +62,8 @@ export type MaterializationExporterDeps = {
 	send: (call: ExportCall) => Promise<ExportItemOutcome[]>;
 	config: () => MaterializationExportConfig;
 	/**
-	 * Sets the alarm for the end of a backoff. The workers stop for the backoff, and the alarm starts
-	 * a worker again at `runAt`. It does not throw.
+	 * Sets the alarm for the end of a backoff, or of the wait of a row. The workers stop until then, and the
+	 * alarm starts a worker again at `runAt`. It does not throw.
 	 */
 	scheduleRetry: (runAt: number) => void;
 	now: () => number;
@@ -122,9 +122,27 @@ export class MaterializationExporter {
 			return;
 		}
 		const worker: Promise<void> = this.#worker()
+			.then(() => {
+				this.#workers.delete(worker);
+				this.#armAlarm();
+			})
 			.catch((error: unknown) => this.#logError("fokos/partition: the materialization export loop failed", { error: String(error) }))
 			.finally(() => this.#workers.delete(worker));
 		this.#workers.add(worker);
+	}
+
+	/**
+	 * A worker that stops sets the alarm for the end of the backoff, and the last one also for the earliest row
+	 * that waits. While a worker ran, the scheduler could set the alarm to the later fallback.
+	 */
+	#armAlarm(): void {
+		if (!this.#deps.canRun()) {
+			return;
+		}
+		const at = this.#workers.size === 0 ? this.deadline() : this.#backoffUntil;
+		if (at !== null && at > this.#deps.now()) {
+			this.#deps.scheduleRetry(at);
+		}
 	}
 
 	/** Waits until each worker stops. A worker stops when `canRun` becomes false. */
@@ -381,7 +399,7 @@ export class MaterializationExporter {
 		}
 	}
 
-	/** A call that failed as a whole doubles the backoff and sets the alarm for its end. Any other answer ends it. */
+	/** A call that failed as a whole doubles the backoff. Any other answer ends it. */
 	#updateBackoff(failedAsWhole: boolean): void {
 		if (!failedAsWhole) {
 			this.#backoffMs = 0;
@@ -391,8 +409,6 @@ export class MaterializationExporter {
 		const config = this.#deps.config();
 		this.#backoffMs = Math.min(config.failureBackoffMaxMs, Math.max(config.failureBackoffMinMs, this.#backoffMs * 2));
 		this.#backoffUntil = this.#deps.now() + this.#backoffMs;
-		// The alarm that the scheduler planned while the workers ran can be later than the backoff.
-		this.#deps.scheduleRetry(this.#backoffUntil);
 	}
 
 	#inFlightHas(hk: KeyBytes, sk: KeyBytes): boolean {
