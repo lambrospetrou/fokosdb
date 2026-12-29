@@ -51,7 +51,14 @@ export class AppAutoAdminDO extends FokosDBAutoAdminDO {}
 
 `CustomPartitionDO` is a `FokosDBPartitionDO` subclass, declared here to exercise the subclassing path. It
 carries its own binding and its own entry in the `new_sqlite_classes` migration, exactly as any
-subclass must.
+subclass must. It sets `repartitionCopy: "auto"`. A repartition thus copies by Durable Object snapshot when each
+new partition gets at least 60 MiB and at least a quarter of the data. This needs the experimental compatibility
+flag `durable_object_snapshots`, which Cloudflare accepts from some accounts only. `wrangler.jsonc` does not set it,
+and each repartition then copies by pages. To deploy with the flag:
+
+```sh
+pnpm run deploy --compatibility-flags nodejs_compat durable_object_snapshots
+```
 
 `AppMaterializationDO` keeps the `byGsiKey` GSI of a table that sets `captureChanges`. The routes create
 no such table: make a `FokosDB` client with `namespaces.materializations: env.MATERIALIZATION_DO` for it.

@@ -124,6 +124,14 @@ export default {
 
 // The partition class of the tables of `makeFokosDB`. It adds the custom operations of the `/counters` routes.
 export class CustomPartitionDO extends FokosDBPartitionDO {
+	/**
+	 * A repartition copies by Durable Object snapshot when each new partition gets at least 60 MiB and at least a
+	 * quarter of the data. It copies by pages when it gets less, or when the Worker has no snapshots.
+	 */
+	protected override fokosRuntimeConfig() {
+		return { ...super.fokosRuntimeConfig(), repartitionCopy: "auto" } as const;
+	}
+
 	protected fokosCustomOperations() {
 		return counterOperations();
 	}
