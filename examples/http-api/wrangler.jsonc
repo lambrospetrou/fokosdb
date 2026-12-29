@@ -25,6 +25,10 @@
 			"new_sqlite_classes": ["AppAutoAdminDO"],
 			"tag": "v3",
 		},
+		{
+			"new_sqlite_classes": ["AppMaterializationDO"],
+			"tag": "v4",
+		},
 	],
 	"durable_objects": {
 		"bindings": [
@@ -51,6 +55,10 @@
 			{
 				"class_name": "AppAutoAdminDO",
 				"name": "FOKOS_ADMIN_DO",
+			},
+			{
+				"class_name": "AppMaterializationDO",
+				"name": "MATERIALIZATION_DO",
 			},
 		],
 	},

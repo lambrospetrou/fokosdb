@@ -12,11 +12,12 @@ interface __BaseEnv_Env {
 	COUNTER_PARTITION_DO: DurableObjectNamespace<import("./src/index").CounterPartitionDO>;
 	SEARCH_PARTITION_DO: DurableObjectNamespace<import("./src/index").SearchPartitionDO>;
 	FOKOS_ADMIN_DO: DurableObjectNamespace<import("./src/index").AppAutoAdminDO>;
+	MATERIALIZATION_DO: DurableObjectNamespace<import("./src/index").AppMaterializationDO>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
 		mainModule: typeof import("./src/index");
-		durableNamespaces: "AppPartitionDO" | "AppTransactionCoordinatorDO" | "CustomPartitionDO" | "CounterPartitionDO" | "SearchPartitionDO" | "AppAutoAdminDO";
+		durableNamespaces: "AppPartitionDO" | "AppTransactionCoordinatorDO" | "CustomPartitionDO" | "CounterPartitionDO" | "SearchPartitionDO" | "AppAutoAdminDO" | "AppMaterializationDO";
 	}
 	interface Env extends __BaseEnv_Env {}
 }

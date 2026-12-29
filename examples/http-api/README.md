@@ -53,6 +53,9 @@ export class AppAutoAdminDO extends FokosDBAutoAdminDO {}
 carries its own binding and its own entry in the `new_sqlite_classes` migration, exactly as any
 subclass must.
 
+`AppMaterializationDO` keeps the `byGsiKey` GSI of a table that sets `captureChanges`. The routes create
+no such table: make a `FokosDB` client with `namespaces.materializations: env.MATERIALIZATION_DO` for it.
+
 `CounterPartitionDO` and `SearchPartitionDO` are the two custom hosts of `FokosShardingRuntime` that
 the sharding demo uses. `src/demo2/` holds them.
 

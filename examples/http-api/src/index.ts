@@ -2,7 +2,13 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { FokosConditionCheckError, FokosError, FokosTransactionCancelledError } from "fokosdb/client";
-import { FokosDBAutoAdminDO, FokosDBPartitionDO, FokosDBTransactionCoordinatorDO } from "fokosdb/server";
+import {
+	FokosDBAutoAdminDO,
+	FokosDBMaterializationDO,
+	FokosDBPartitionDO,
+	FokosDBTransactionCoordinatorDO,
+	type FokosTargetDefinition,
+} from "fokosdb/server";
 import { counterOperations } from "./counters/operations.js";
 import { counterRoutes } from "./counters/routes.js";
 import { databasesRoutes } from "./databases/routes.js";
@@ -19,6 +25,19 @@ import type { AppEnv } from "./shared.js";
 export class AppPartitionDO extends FokosDBPartitionDO {}
 export class AppTransactionCoordinatorDO extends FokosDBTransactionCoordinatorDO {}
 export class AppAutoAdminDO extends FokosDBAutoAdminDO {}
+/** The GSI of the tables that set `captureChanges`. An item with no `gsiHashKey` in its data has no entry. */
+export class AppMaterializationDO extends FokosDBMaterializationDO {
+	protected override fokosTargets(): readonly FokosTargetDefinition[] {
+		return [
+			{
+				kind: "gsi",
+				targetId: "byGsiKey",
+				hashKey: { ref: "data", path: "$.gsiHashKey" },
+				sortKey: { ref: "data", path: "$.gsiSortKey" },
+			},
+		];
+	}
+}
 export { FokosDBTopologyCache } from "fokosdb/server";
 export { CounterPartitionDO, SearchPartitionDO } from "./demo2/index.js";
 

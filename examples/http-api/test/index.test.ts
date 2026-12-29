@@ -1,5 +1,6 @@
-import { exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { env, exports } from "cloudflare:workers";
+import { FokosDB } from "fokosdb/client";
+import { describe, expect, it, vi } from "vitest";
 
 // These requests go through the worker's default export, so they exercise the built `dist/` output
 // of `fokosdb/client` and `fokosdb/server` under the same workerd resolution wrangler uses in
@@ -45,6 +46,24 @@ describe("http-api example worker", () => {
 		// The counter is an ordinary item, so the item API reads it too.
 		const get = await rpc(table, "getItem", { hashKey: "counter#visits" });
 		expect(await get.json()).toMatchObject({ item: { kind: "json", data: JSON.stringify({ value: 5 }) } });
+	});
+
+	it("sends the items of a table with captureChanges to its GSI", async () => {
+		const db = new FokosDB({
+			table: { name: `t-${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
+			namespaces: {
+				partitions: env.CUSTOM_PARTITION_DO,
+				transactionCoordinators: env.TRANSACTION_COORDINATOR_DO,
+				materializations: env.MATERIALIZATION_DO,
+			},
+			captureChanges: true,
+		});
+		await db.putItem({ hashKey: "a", data: { gsiHashKey: "g", gsiSortKey: "1" } });
+		await db.putItem({ hashKey: "b", data: { gsiHashKey: "g" } });
+		await vi.waitFor(async () => {
+			const { items } = await db.gsi("byGsiKey").queryItems({ queries: [{ hashKey: "g" }] });
+			expect(items).toMatchObject([{ hashKey: "g", sortKey: "1", baseHashKey: "a" }]);
+		}, 10_000);
 	});
 
 	it("round-trips an item through the partition Durable Objects", async () => {
