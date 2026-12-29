@@ -1,0 +1,57 @@
+/**
+ * A Pub/Sub service on Durable Objects and FokosDB. This configuration is for local runs:
+ * `wrangler dev` and the vitest suite. The README describes what a deploy needs in addition.
+ */
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	"name": "fokos-pubsub",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-05-23",
+	"compatibility_flags": ["nodejs_compat"],
+	"migrations": [
+		{
+			"new_sqlite_classes": [
+				"PubSubPartitionDO",
+				"PubSubTransactionCoordinatorDO",
+				"PubSubAutoAdminDO",
+				"LogSegmentDO",
+				"SubscriptionShardDO",
+				"SlotAllocatorDO",
+				"DelayBucketDO",
+				"PullServerDO",
+				"StatsDO",
+			],
+			"tag": "v1",
+		},
+	],
+	"durable_objects": {
+		"bindings": [
+			{ "class_name": "PubSubPartitionDO", "name": "FOKOS_PARTITION_DO" },
+			{ "class_name": "PubSubTransactionCoordinatorDO", "name": "FOKOS_COORDINATOR_DO" },
+			{ "class_name": "PubSubAutoAdminDO", "name": "FOKOS_ADMIN_DO" },
+			{ "class_name": "LogSegmentDO", "name": "LOG_SEGMENT_DO" },
+			{ "class_name": "SubscriptionShardDO", "name": "SUB_SHARD_DO" },
+			{ "class_name": "SlotAllocatorDO", "name": "SLOT_ALLOCATOR_DO" },
+			{ "class_name": "DelayBucketDO", "name": "DELAY_BUCKET_DO" },
+			{ "class_name": "PullServerDO", "name": "PULL_SERVER_DO" },
+			{ "class_name": "StatsDO", "name": "STATS_DO" },
+		],
+	},
+	// Cached entrypoints. Only `exports` reaches them: no route names them.
+	"exports": {
+		"FokosDBTopologyCache": { "type": "worker", "cache": { "enabled": true } },
+		"CatalogCache": { "type": "worker", "cache": { "enabled": true } },
+	},
+	// The rate limiting binding of the elastic tiers (durable-utils `ElasticShardedDO`). It tells a caller which
+	// shards are hot in its Cloudflare location. The rejection of the shard is the authority. Keep the limit at 50000:
+	// `RATE_LIMIT` in `src/elastic.ts` has the same value.
+	"ratelimits": [{ "name": "SHARD_CALLS", "namespace_id": "4101", "simple": { "limit": 50000, "period": 10 } }],
+	"vars": {
+		// The key that signs ack IDs. A deploy sets a secret in its place.
+		"ACK_ID_KEY": "local-ack-id-key",
+		// The region of a request with no `region` parameter.
+		"DEFAULT_REGION": "local",
+	},
+	"observability": { "enabled": true },
+	"upload_source_maps": false,
+}

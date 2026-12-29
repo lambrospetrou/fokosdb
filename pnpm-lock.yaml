@@ -71,6 +71,31 @@ importers:
         specifier: ^4.168.0
         version: 4.168.0(@types/node@25.9.5)(vitest@4.1.11(@types/node@25.9.5)(vite@8.2.2(@types/node@25.9.5)(esbuild@0.28.2)(jiti@2.7.0)))
 
+  examples/pubsub:
+    dependencies:
+      durable-utils:
+        specifier: ^0.4.0
+        version: 0.4.0
+      fokosdb:
+        specifier: workspace:*
+        version: link:../../packages/fokosdb
+    devDependencies:
+      '@cloudflare/vitest-plugin':
+        specifier: ^1.9.2
+        version: 1.9.2(@types/node@25.9.5)(vitest@4.1.11(@types/node@25.9.5)(vite@8.2.2(@types/node@25.9.5)(esbuild@0.28.2)(jiti@2.7.0)))
+      '@types/node':
+        specifier: ^25.6.0
+        version: 25.9.5
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.7
+        version: 4.1.11(@types/node@25.9.5)(vite@8.2.2(@types/node@25.9.5)(esbuild@0.28.2)(jiti@2.7.0))
+      wrangler:
+        specifier: ^4.168.0
+        version: 4.168.0(@types/node@25.9.5)(vitest@4.1.11(@types/node@25.9.5)(vite@8.2.2(@types/node@25.9.5)(esbuild@0.28.2)(jiti@2.7.0)))
+
   examples/typed-keys:
     dependencies:
       fokosdb:
@@ -1280,6 +1305,7 @@ packages:
   dts-resolver@2.1.3:
     resolution: {integrity: sha512-bihc7jPC90VrosXNzK0LTE2cuLP6jr0Ro8jk+kMugHReJVLIpHz/xadeq3MhuwyO4TD4OA3L1Q8pBBFRc08Tsw==}
     engines: {node: '>=20.19.0'}
+    deprecated: 'Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration'
     peerDependencies:
       oxc-resolver: '>=11.0.0'
     peerDependenciesMeta:
@@ -1292,6 +1318,9 @@ packages:
 
   durable-utils@0.3.8:
     resolution: {integrity: sha512-s9y3Y6IxLpNq9IW8zGDzXOGkP7qGo07okA1rJM/ChHt6NW+2yd7Gkan2iczf/jp4l+n2bG3dJ04JsJX2ZmjBRw==}
+
+  durable-utils@0.4.0:
+    resolution: {integrity: sha512-clIggQqUEG0AYm/dF7g43wAXOtcgOPUHRrXESkycfTCIgkVMCARUok6YChGLNCg0CjJwwHRDpTY3riznwOkG8g==}
 
   empathic@2.0.1:
     resolution: {integrity: sha512-YGRs8knHhKHVShLkFET/rWAU8kmHbOV5LwN938RHI0pljAJ1Gf6SzXsSmRaEzcXTtOOmVqJ5+WtQPL5uigY50Q==}
@@ -2774,6 +2803,8 @@ snapshots:
       gopd: 1.2.0
 
   durable-utils@0.3.8: {}
+
+  durable-utils@0.4.0: {}
 
   empathic@2.0.1: {}
 

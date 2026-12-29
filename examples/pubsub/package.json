@@ -1,0 +1,24 @@
+{
+	"name": "@fokosdb-example/pubsub",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"check": "tsc --noEmit",
+		"dev": "wrangler dev",
+		"test": "vitest run",
+		"bench": "node bench/bench.mjs",
+		"cf-typegen": "wrangler types"
+	},
+	"dependencies": {
+		"durable-utils": "^0.4.0",
+		"fokosdb": "workspace:*"
+	},
+	"devDependencies": {
+		"@cloudflare/vitest-plugin": "^1.9.2",
+		"@types/node": "^25.6.0",
+		"typescript": "^5.9.3",
+		"vitest": "^4.1.7",
+		"wrangler": "^4.168.0"
+	}
+}
