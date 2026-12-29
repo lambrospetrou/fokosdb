@@ -75,6 +75,7 @@ the sharding demo uses. `src/demo2/` holds them.
 | `DELETE` | `/api/databases/:tableName`      | Destroy every partition of a table                                                                                                           |
 | `GET`    | `/api/demo2/:demo/topology`      | The partition tree of one sharding demo (`demo1` or `demo2`)                                                                                 |
 | `POST`   | `/api/demo2/:demo/:action`       | One control-panel action of one sharding demo                                                                                                |
+| `POST`   | `/api/bench/repartition`         | Splits a partition by pages and by snapshot, and compares the times                                                                          |
 
 `public/demo/` and `public/demo2/` are the two demo UIs. Wrangler serves them as static assets at
 `/demo/` and `/demo2/`.
@@ -99,6 +100,26 @@ partition when it can:
 
 Send the same `partitionOptions` with each request of a table. The example gives no `policyVersion`, so a partition keeps
 the split options that it already stores. Thus give `boundaryRestriction` from the first request of a table.
+
+`/api/bench/repartition` fills a new table of one partition for each copy method, splits the partition while 16
+keys get reads and writes, and deletes the table. For example:
+
+```json
+{ "sizeMb": 100, "copies": ["pages", "snapshot"], "hashSplitN": 4 }
+```
+
+The response has one JSON object for each line, and a `result` line for each copy method:
+
+- `copiesUsed` is the method that each new partition used. It is `pages` when the partition has no snapshots.
+- `splitMs` has the times from the request of the split:
+  - `cutover`: the new partitions own the keys. With a page copy, they do not have the data yet.
+  - `completed`: each new partition has its data and accepts writes.
+  - `cleaned`: the split has no more work. After a snapshot copy, each new partition first deletes the data that it does
+    not own. A page copy has nothing to delete. The source keeps its data with both methods.
+- `during.writes.maxMs` is the longest time that a write waited for the split. `before` has the latencies with no split.
+
+Keep the connection open until the end. When it closes, the run stops, and you must delete the table of the last
+`started` line with `DELETE /api/databases/:tableName` and the same `partitionOptions`.
 
 Every request needs an `x-fokos-secret-token` header matching one of `FOKOS_API_TOKENS`.
 

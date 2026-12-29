@@ -9,6 +9,7 @@ import {
 	FokosDBTransactionCoordinatorDO,
 	type FokosTargetDefinition,
 } from "fokosdb/server";
+import { benchRoutes } from "./bench/routes.js";
 import { counterOperations } from "./counters/operations.js";
 import { counterRoutes } from "./counters/routes.js";
 import { databasesRoutes } from "./databases/routes.js";
@@ -113,6 +114,7 @@ api.route("/databases", databasesRoutes);
 api.route("/rpc", rpcRoutes);
 api.route("/demo2", demo2Routes);
 api.route("/counters", counterRoutes);
+api.route("/bench", benchRoutes);
 
 export default {
 	async fetch(request, env, ctx): Promise<Response> {

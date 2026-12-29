@@ -48,6 +48,23 @@ describe("http-api example worker", () => {
 		expect(await get.json()).toMatchObject({ item: { kind: "json", data: JSON.stringify({ value: 5 }) } });
 	});
 
+	it("compares the copy methods of a split", async () => {
+		const bench = async (body: object) =>
+			await exports.default.fetch("https://example.com/api/bench/repartition", { method: "POST", headers, body: JSON.stringify(body) });
+		expect((await bench({ sizeMb: 0 })).status).toBe(400);
+
+		const lines = (await (await bench({ sizeMb: 2, itemBytes: 100_000, hashSplitN: 2 })).text()).trim().split("\n");
+		const results = lines
+			.map((line: string) => JSON.parse(line))
+			.filter(({ event }: { event: string }) => event === "result" || event === "error");
+		// The test runtime has no snapshots, so the partition copies by pages for each request.
+		const traffic = { staleReads: 0, writes: { errors: {} }, reads: { errors: {} } };
+		expect(results).toMatchObject([
+			{ event: "result", copy: "pages", copiesUsed: ["pages", "pages"], before: traffic, during: traffic },
+			{ event: "result", copy: "snapshot", copiesUsed: ["pages", "pages"], before: traffic, during: traffic },
+		]);
+	}, 60_000);
+
 	it("sends the items of a table with captureChanges to its GSI", async () => {
 		const db = new FokosDB({
 			table: { name: `t-${crypto.randomUUID()}`, rootTreesN: 1, hashSplitN: 2 },
