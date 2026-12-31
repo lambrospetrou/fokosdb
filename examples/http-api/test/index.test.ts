@@ -192,6 +192,66 @@ describe("http-api example worker", () => {
 		expect(body.items[1]).toMatchObject({ item: { hashKey: "tx-p2", data: "v-tx-p2", dataEncoding: "utf8" } });
 	});
 
+	it("graphGetItems reads items that depend on each other, and reports a graph that is not valid as 400", async () => {
+		const table = `t-${crypto.randomUUID()}`;
+		// The user of each item: the author of the post, and the authors of its two comments.
+		const put = (hashKey: string, sortKey: string, by: string) =>
+			rpc(table, "updateItem", {
+				hashKey,
+				sortKey,
+				update: [{ action: "set", target: { ref: "data", path: "$.by" }, value: { val: by } }],
+			});
+		const puts = [
+			put("post", "meta", "ada"),
+			put("post", "c#1", "bob"),
+			put("post", "c#2", "nobody"),
+			put("ada", "u", "-"),
+			put("bob", "u", "-"),
+		];
+		for (const res of await Promise.all(puts)) {
+			expect(res.status).toBe(200);
+		}
+
+		const res = await rpc(table, "graphGetItems", {
+			ops: {
+				post: { op: "get", hashKey: "post", sortKey: "meta", includeInResult: false },
+				author: { op: "get", hashKey: { from: "post", path: "$.by" }, sortKey: "u" },
+				comments: {
+					op: "query",
+					hashKey: { from: "post", key: "hashKey" },
+					sortKeyCondition: { op: "begins_with", prefix: "c#" },
+					projection: [{ expr: { ref: "data", path: "$.by" }, as: "by" }],
+				},
+				users: { op: "forEach", from: "comments", do: { op: "get", hashKey: { expr: { ref: "data", path: "$.by" } }, sortKey: "u" } },
+				tx: {
+					op: "transactGet",
+					items: [
+						{ hashKey: "bob", sortKey: "u" },
+						{ hashKey: "nobody", sortKey: "u" },
+					],
+				},
+			},
+		});
+		expect(res.status).toBe(200);
+		const user = (hashKey: string) => ({ hashKey, sortKey: "u", kind: "json", data: '{"by":"-"}', dataEncoding: "json" });
+		const body = (await res.json()) as { results: Record<string, unknown> };
+		expect(body).toMatchObject({
+			complete: true,
+			results: {
+				post: { outcome: "ok", count: 1 },
+				author: { item: user("ada") },
+				comments: { items: [{ kind: "projected", data: { by: "bob" } }, { data: { by: "nobody" } }] },
+				users: { count: 1, elements: [{ count: 1, item: user("bob") }, { count: 0 }] },
+				tx: { count: 1, items: [{ item: user("bob") }, {}] },
+			},
+		});
+		expect(body.results.post).not.toHaveProperty("item");
+
+		const invalid = await rpc(table, "graphGetItems", { ops: { a: { op: "get", hashKey: { from: "b", path: "$.x" } } } });
+		expect(invalid.status).toBe(400);
+		expect(await invalid.json()).toMatchObject({ code: "read_graph_invalid" });
+	});
+
 	it("batchWriteItems and batchGetItems answer each item in request order", async () => {
 		const table = `t-${crypto.randomUUID()}`;
 		const write = await rpc(table, "batchWriteItems", {

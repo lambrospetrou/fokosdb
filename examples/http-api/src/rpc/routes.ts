@@ -7,6 +7,7 @@ import {
 	BatchWriteItemsBodySchema,
 	DeleteItemBodySchema,
 	GetItemBodySchema,
+	GraphGetItemsBodySchema,
 	PutItemBodySchema,
 	QueryItemsBodySchema,
 	TransactGetItemsBodySchema,
@@ -17,6 +18,7 @@ import {
 	serializeBatchGetItemsResult,
 	serializeBatchWriteItemsResult,
 	serializeGetItemResult,
+	serializeGraphGetItemsResult,
 	serializeQueryItemsResult,
 	serializeTransactGetItemsResult,
 	serializeWriteResult,
@@ -97,6 +99,12 @@ rpcRoutes.post("/:tableName/:rpcAction", async (c) => {
 			const result = await makeFokosDB(c.env, tableName, partitionOptions).queryItems(opts);
 			c.set("dbItemMeta", result.meta);
 			return c.json(serializeQueryItemsResult(result));
+		}
+		case "graphGetItems": {
+			const { partitionOptions, ...opts } = parseBody(GraphGetItemsBodySchema);
+			const result = await makeFokosDB(c.env, tableName, partitionOptions).graphGetItems(opts);
+			c.set("dbItemMeta", result.meta);
+			return c.json(serializeGraphGetItemsResult(result));
 		}
 		default:
 			throw new HTTPException(404, { message: `Unknown rpcAction: ${rpcAction}` });

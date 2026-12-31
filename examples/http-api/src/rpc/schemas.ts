@@ -3,6 +3,7 @@ import type {
 	ConditionExpression,
 	ExpressionReference,
 	ExpressionValue,
+	GraphOp,
 	JsonValue,
 	ProjectionExpression,
 	UpdateAction,
@@ -229,5 +230,15 @@ export const QueryItemsBodySchema = v.object({
 	select: v.optional(v.union([v.literal("projection"), v.literal("count")])),
 	filter: v.optional(ConditionExpressionSchema),
 	projection: v.optional(v.array(ProjectionEntrySchema)),
+	partitionOptions: PartitionOptionsSchema,
+});
+
+export const GraphGetItemsBodySchema = v.strictObject({
+	// The client examines each operation before any call, and answers `read_graph_invalid`.
+	ops: v.record(
+		v.string(),
+		v.custom<GraphOp>((op) => typeof op === "object" && op !== null),
+	),
+	onFailure: v.optional(v.picklist(["throw", "collect"])),
 	partitionOptions: PartitionOptionsSchema,
 });

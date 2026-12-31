@@ -6,12 +6,14 @@ import type {
 	FokosConditionCheckError,
 	GetItemProjectedResult,
 	GetItemResult,
+	GraphGetItemsResult,
 	JsonValue,
 	ProjectedItem,
 	PutItemResult,
 	QueryItemsProjectedResult,
 	QueryItemsResult,
 	ReadResultItem,
+	TransactGetItemResult,
 	TransactGetItemsResult,
 	TransactWriteOperationResult,
 	UpdateItemResult,
@@ -82,6 +84,30 @@ export function serializeBatchGetItemsResult(result: BatchGetItemsResult) {
 	return {
 		...result,
 		items: result.items.map((entry) => (entry.item === undefined ? entry : { ...entry, item: serializeReadResultItem(entry.item) })),
+	};
+}
+
+export function serializeGraphGetItemsResult(result: GraphGetItemsResult) {
+	return {
+		...result,
+		results: Object.fromEntries(Object.entries(result.results).map(([name, entry]) => [name, serializeGraphResult(entry)])),
+	};
+}
+
+// Each operation has its own shape: a `get` has `item`, a `query` and a `transactGet` have `items`, and a `forEach` has
+// the results of its elements.
+function serializeGraphResult(result: { item?: ReadResultItem; items?: unknown[]; elements?: object[] }): object {
+	return {
+		...result,
+		...(result.item === undefined ? {} : { item: serializeReadResultItem(result.item) }),
+		...(result.items === undefined
+			? {}
+			: {
+					items: (result.items as (ReadResultItem | TransactGetItemResult)[]).map((entry) =>
+						"kind" in entry ? serializeReadResultItem(entry) : serializeGraphResult(entry),
+					),
+				}),
+		...(result.elements === undefined ? {} : { elements: result.elements.map(serializeGraphResult) }),
 	};
 }
 
