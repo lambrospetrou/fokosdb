@@ -1147,6 +1147,9 @@ more range partitions, in the two directions:
 - A fault in a later step gives one outcome to the query, with no items.
 - The dependents of a query that the first range partition completes run in the same call.
 
+**How to use the operation** (`test/graph-usage.test.ts`): short examples of each kind of operation, of operations that
+depend on others, and of the failures and the retries.
+
 **`"collect"` and `retry`** (`test/graph-retry.test.ts`, `test/property-based/graph-retry.test.ts`):
 
 - After a failure of each kind of operation, the results joined with those of `retry` are equal to the results of a
