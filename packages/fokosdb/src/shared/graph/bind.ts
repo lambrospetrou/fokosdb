@@ -450,9 +450,12 @@ export function graphResultOf(node: GraphNode, state: GraphOpState): object {
 		return read.outcome !== "ok" ? read : node.included ? read.result : { outcome: "ok", count: read.result.count };
 	}
 	const count = countOf(reads);
-	return node.included
-		? { outcome: "ok", count, elements: reads.map((read) => (read.outcome === "ok" ? read.result : read)) }
-		: { outcome: "ok", count };
+	if (node.included) {
+		return { outcome: "ok", count, elements: reads.map((read) => (read.outcome === "ok" ? read.result : read)) };
+	}
+	// The result has no element to show a failure, and the count of the other elements is not the count of the operation.
+	const failed = reads.find(({ outcome }) => outcome === "rejected") ?? reads.find(({ outcome }) => outcome === "unprocessed");
+	return failed ?? { outcome: "ok", count };
 }
 
 /** The items that the reads found. */

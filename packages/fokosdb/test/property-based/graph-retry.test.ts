@@ -50,7 +50,12 @@ describe("graphGetItems — retries (property)", () => {
 					const reader = {
 						graphGetItems: async (opts) => {
 							calls++;
-							return await db.graphGetItems(opts);
+							const answer = await db.graphGetItems(opts);
+							for (const { op } of answer.failures) {
+								// Without its items, an operation that is `ok` has no failure.
+								expect(opts.ops[op].includeInResult === false && answer.results[op].outcome === "ok", op).toBe(false);
+							}
+							return answer;
 						},
 					} as ItemGraphReader;
 					const actual = await FokosDBStd.graphGetItemsWithRetry(reader, { ops }, { maxAttempts: 20, baseDelayMs: 1, maxDelayMs: 2 });

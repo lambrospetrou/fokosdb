@@ -78,7 +78,10 @@ export type GraphForEachOp = {
 export type GraphOpCommon = {
 	/** Skips the operation when `condition` is true for the item of `from`, which must be a `get`. */
 	skipIf?: { from: string; condition: ConditionExpression };
-	/** False: the result has only the `count` of the operation. The default is true. */
+	/**
+	 * False: the result has only the `count` of the operation. A `forEach` with an element that failed then has
+	 * the outcome of that element, and `rejected` comes before `unprocessed`. The default is true.
+	 */
 	includeInResult?: boolean;
 	/** "fail" fails the operation with `read_graph_missing_path` when a `path` is absent. The default is "skip". */
 	onMissing?: "skip" | "fail";
@@ -107,9 +110,12 @@ export type GraphGetOk<T = never> = GraphOk & { partitionIndex: number; item?: R
 export type GraphQueryOk<T = never, Item = ReadResultItem<T>> = GraphOk & { items: Item[]; scannedCount: number };
 /** `items[i]` answers `items[i]` of the operation. */
 export type GraphTransactGetOk<T = never> = GraphOk & { items: TransactGetItemResult<T>[] };
-/** `elements[i]` is the result of element `i`, also when it was skipped. `count` is the sum of their counts. */
+/**
+ * `elements[i]` is the result of element `i`, also when it was skipped or failed. `count` is the sum of their
+ * counts.
+ */
 export type GraphForEachOk<R> = GraphOk & { elements: R[] };
-/** An operation with `includeInResult: false`. */
+/** An operation with `includeInResult: false`. All its reads ran, so `count` is complete. */
 export type GraphOmittedOk = GraphOk & { item?: never; items?: never; elements?: never };
 
 type GraphNotRunFields = { item?: never; items?: never; elements?: never };

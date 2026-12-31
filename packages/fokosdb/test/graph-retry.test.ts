@@ -116,7 +116,7 @@ describe.concurrent("graphGetItems — onFailure collect", () => {
 		const db = newDB();
 		const [slug, list, good, bad] = keysAcrossPartitions(db, 4, "lists");
 		await db.putItem({ ...slug, data: { list: list.hashKey } });
-		await db.putItem({ ...list, data: { hk: good.hashKey, hks: [good.hashKey, bad.hashKey] } });
+		await db.putItem({ ...list, data: { hk: good.hashKey } });
 		await db.putItem({ hashKey: list.hashKey, sortKey: "sk2", data: { hk: bad.hashKey } });
 		await db.putItem({ ...good, data: { v: 1 } });
 		await failSteps(db, bad);
@@ -143,27 +143,42 @@ describe.concurrent("graphGetItems — onFailure collect", () => {
 		]);
 		const { each, same, nested } = ops;
 		expect(first.retry?.ops).toEqual({ items: { op: "query", hashKey: list.hashKey }, each, same, nested });
+	});
 
+	it("gives a forEach with includeInResult: false the outcome of an element that failed", async () => {
+		const db = newDB();
+		const [post, good, bad] = keysAcrossPartitions(db, 3, "hidden");
+		await db.putItem({ ...post, data: { hks: [good.hashKey, bad.hashKey, null], mixed: [bad.hashKey, 5] } });
+		await db.putItem({ ...good, data: { v: 1 } });
+		await db.putItem({ ...bad, data: { v: 2 } });
 		await failSteps(db, bad);
-		const array = await db.graphGetItems({
-			ops: {
-				post: { op: "get", hashKey: list.hashKey, sortKey: SK },
-				each: {
-					op: "forEach",
-					from: "post",
-					path: "$.hks",
-					do: { op: "get", hashKey: { expr: element() }, sortKey: SK },
-					includeInResult: false,
-				},
-			},
-			onFailure: "collect",
-		});
-		// A forEach with no elements in the result also gives its failures.
-		expect(array.results.each).toEqual({ outcome: "ok", count: 1 });
-		// The call that failed counts also.
-		expect(array.stats.stepRpcs).toBe(3);
-		expect(array.failures).toEqual([{ op: "each", index: 1, outcome: "unprocessed", code: "foreign_error" }]);
-		expect(Object.keys(array.retry!.ops)).toEqual(["post", "each"]);
+		const get = { op: "get", hashKey: { expr: element() }, sortKey: SK } as const;
+		const ops = {
+			post: { op: "get", ...post },
+			each: { op: "forEach", from: "post", path: "$.hks", do: get, includeInResult: false },
+			mixed: { op: "forEach", from: "post", path: "$.mixed", do: get, includeInResult: false },
+		} satisfies Record<string, GraphOp>;
+
+		const first = await db.graphGetItems({ ops, onFailure: "collect" });
+		const keyInvalid = { outcome: "rejected", code: "read_graph_key_type_invalid" };
+		expect(first.results.each).toEqual(FAILED);
+		expect(first.results.mixed).toEqual({ ...keyInvalid, error_id: expect.any(String) });
+		// `failures` has each element, and the call that failed counts also.
+		expect(first.failures).toEqual([
+			{ op: "each", index: 1, outcome: "unprocessed", code: "foreign_error" },
+			{ op: "mixed", index: 0, outcome: "unprocessed", code: "foreign_error" },
+			{ op: "mixed", index: 1, ...keyInvalid },
+		]);
+		expect(first.stats.stepRpcs).toBe(3);
+		expect(first.retry?.ops).toEqual(ops);
+
+		// An element that is skipped is not a failure.
+		await failSteps(db, bad);
+		const joined = await FokosDBStd.graphGetItemsWithRetry(db, { ops }, { ...oneAttempt, maxAttempts: 3 });
+		expect(joined.results.each).toEqual({ outcome: "ok", count: 2 });
+		expect(joined.results.mixed).toMatchObject(keyInvalid);
+		expect(joined.failures).toEqual([{ op: "mixed", index: 1, ...keyInvalid }]);
+		expect(joined).not.toHaveProperty("retry");
 	});
 
 	it("rejects what fails the same way again, and gives no retry for it", async () => {

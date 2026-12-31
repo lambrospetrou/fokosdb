@@ -569,6 +569,10 @@ result does not hold the items. The result is `GraphOmittedOk`: `{ outcome: "ok"
 items that the operation found. The option applies to every kind of operation. It is for an operation that only finds
 keys. For example, the page needs the post, and not the slug item that gives the key of the post.
 
+`ok` always means that all the reads of the operation ran, so `count` is complete. A `forEach` with an element that
+failed has the outcome and the `code` of that element, because the result has no `elements` to show the failure.
+`rejected` comes before `unprocessed`. `failures` has each element that failed (section 4.2.14).
+
 The option also removes bytes from the network. The partition that reads the slug item computes the key of the post,
 and returns only that key. An item that only gives keys costs only those keys on the network.
 
@@ -919,8 +923,9 @@ operation, and each element of a `forEach`, has one outcome:
 | `rejected`, with a `code`, and an `error_id` except for `dependency_rejected` | The same request fails the same way again: a projection that is not valid, `read_graph_item_not_found`, `read_graph_key_type_invalid`, `response_too_large`, `dependency_rejected`. | No |
 
 `classifyBatchFailure` gives the outcome of an error, as for a read of `batchGetItems`. A `forEach` that ran is `ok`,
-also when some of its elements failed. `failures` has an entry for each operation and each element that is `unprocessed`
-or `rejected`. `complete` is true when `failures` is empty.
+also when some of its elements failed: `elements` shows each failure. With `includeInResult: false`, the `forEach` has
+the outcome of the failure (section 4.2.4). `failures` has an entry for each operation that failed as a whole, and for
+each element that is `unprocessed` or `rejected`. `complete` is true when `failures` is empty.
 
 **The outcome of a dependent.** The Worker binds the values of the parents that completed, also when another parent
 failed. It then applies the first rule that matches:
