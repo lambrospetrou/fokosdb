@@ -1308,7 +1308,8 @@ at the same time. A partition cannot continue the graph past a callback, and can
 
 ## Appendix B. Measured performance
 
-This appendix compares `graphGetItems` with the same reads in the code of the caller. The measurements are of 2026-12-31.
+This appendix compares `graphGetItems` with the same reads in the code of the caller. The measurements are from
+2026-12-31.
 
 **The result.** A chain that stays in one partition is about three times as fast as the best code of a caller. When each
 level is in another partition, the latency is the same as with `batchGetItems`, because the number of `L_w` is the same.
@@ -1344,8 +1345,8 @@ The reads:
 
 ### B.2 Latency
 
-The mean, in milliseconds. Compare the values of one row only. The partitions of two tables can be at different distances
-from the caller.
+The mean, in milliseconds. Compare the values of one row only. The partitions of two tables can be at different
+distances from the caller.
 
 | Reads | Caller | Partitions | `getItem` | `batchGetItems` | `graphGetItems` |
 | --- | --- | --- | --- | --- | --- |
@@ -1369,7 +1370,7 @@ from the caller.
 | Flat | Near | 1 | 129 | 46 | 44 |
 | Flat | Near | 4 | 76 | 37 | 33 |
 
-The values of one row changed between runs, but the order of the versions did not. For example, other runs of the
+The values changed between runs, but the order of the versions for the page did not. For example, other runs of the
 page with 1 partition gave 106 ms and 39 ms (near), and 472 ms and 120 ms (far), for `batchGetItems` and
 `graphGetItems`.
 
