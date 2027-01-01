@@ -67,6 +67,7 @@ References (each `src/` path is relative to `packages/fokosdb/`):
 - [5. Alternative Options](#5-alternative-options)
 - [6. Frequently Asked Questions](#6-frequently-asked-questions)
 - [Appendix A. Future designs](#appendix-a-future-designs)
+- [Appendix B. Measured performance](#appendix-b-measured-performance)
 
 ## 1. Overview and Context
 
@@ -103,8 +104,8 @@ it can before the graph makes another hop.
 5. **A partition serves only its own subtree.** A key outside it fails with `partition_misrouted`.
 6. **The Worker can be far from the partitions.** A round trip from the Worker to a Durable Object (`L_w`) can be
    tens of milliseconds or more. A round trip between two Durable Objects near the data (`L_d`) is smaller.
-   TODO: measure both. The number of `L_w` round trips is the main latency cost. The number of RPCs is the main
-   billing cost.
+   Appendix B has measured values of `L_w`. TODO: measure `L_d`. The number of `L_w` round trips is the main latency
+   cost. The number of RPCs is the main billing cost.
 7. **Only a partition evaluates expressions.** Expressions travel as trees, and a partition compiles them to SQL. The
    Worker has no expression evaluator.
 8. **A read-only `fan_out` operation can read through to its source during an import.** `apiBatchGetItems` uses
@@ -1070,7 +1071,7 @@ that stopped it:
 #### 4.2.16 Performance
 
 `D` is the number of levels that cross a partition boundary. The figures use `L_w = 80 ms` and `L_d = 5 ms` as
-examples. TODO: measure both.
+examples. Appendix B has measured latencies. TODO: measure `L_d`.
 
 | Case | Latency | `D = 1` | `D = 3` |
 | --- | --- | --- | --- |
@@ -1304,3 +1305,141 @@ An operation `{ op: "callback", after: [...], run: (results) => GraphGetItemsOpt
 its inputs are known. It gets the results so far, and returns more operations, which join the graph. It is for a
 decision that expressions cannot make. The callback costs one `L_w`. The operations that do not depend on it continue
 at the same time. A partition cannot continue the graph past a callback, and cannot act as a hub past it.
+
+## Appendix B. Measured performance
+
+This appendix compares `graphGetItems` with the same reads in the code of the caller. The measurements are of 2026-12-31.
+
+**The result.** A chain that stays in one partition is about three times as fast as the best code of a caller. When each
+level is in another partition, the latency is the same as with `batchGetItems`, because the number of `L_w` is the same.
+
+### B.1 The setup
+
+- The Worker was the `examples/http-api` Worker with a benchmark route. The route is not in the repository.
+- Each table had the same items, in one of three topologies:
+  - **1 partition:** one root.
+  - **4 partitions:** one root, which `db.admin.repartition` split by hash into four children.
+  - **16 partitions:** 16 roots.
+- **Near:** the caller was a Worker in Columbus, Ohio, the region of the first request to each table. One `getItem` took
+  23 ms to 35 ms.
+- **Far:** the caller was a Durable Object in Paris. One call took approximately 100 ms.
+- The caller kept one client, and made two calls of each version before the measurement. The versions then ran in turns.
+  Each row has 24 to 200 runs of each version. All the versions returned the same data.
+
+The three versions:
+
+- **`getItem`:** one call for each item. The calls of one level are in one `Promise.all`.
+- **`batchGetItems`:** as `getItem`, but one `batchGetItems` call reads all the items of a level that has many.
+- **`graphGetItems`:** one graph.
+
+The reads:
+
+| Name | Levels |
+| --- | --- |
+| Page | The slug. Then the post and its last 10 comments. Then the author, 5 related posts, and the users of the 10 comments. 19 reads return 28 items. |
+| Chain | The slug, then the post, then the author. |
+| Thread | The post, then its pinned comment, then the 10 replies to it. All have the hash key of the post. |
+| Fan-out | The post, then the 100 users that like it. |
+| Flat | 16 users with known keys, in one level. |
+
+### B.2 Latency
+
+The mean, in milliseconds. Compare the values of one row only. The partitions of two tables can be at different distances
+from the caller.
+
+| Reads | Caller | Partitions | `getItem` | `batchGetItems` | `graphGetItems` |
+| --- | --- | --- | --- | --- | --- |
+| Page | Near | 1 | 234 | 150 | 54 |
+| Page | Near | 4 | 63 | 45 | 43 |
+| Page | Near | 16 | 152 | 128 | 127 |
+| Page | Far | 1 | 477 | 296 | 107 |
+| Page | Far | 4 | 573 | 356 | 359 |
+| Page | Far | 16 | 516 | 409 | 413 |
+| Chain | Near | 4 | 32 | — | 33 |
+| Chain | Near | 16 | 84 | — | 84 |
+| Chain | Far | 1 | 317 | — | 103 |
+| Chain | Far | 4 | 332 | — | 335 |
+| Thread | Near | 1 | 89 | — | 32 |
+| Thread | Near | 4 | 75 | — | 27 |
+| Thread | Near | 16 | 94 | — | 34 |
+| Thread | Far | 16 | 276 | — | 96 |
+| Fan-out | Near | 1 | 572 | 78 | 50 |
+| Fan-out | Near | 4 | 426 | 66 | 69 |
+| Fan-out | Near | 16 | 446 | 116 | 112 |
+| Flat | Near | 1 | 129 | 46 | 44 |
+| Flat | Near | 4 | 76 | 37 | 33 |
+
+The values of one row changed between runs, but the order of the versions did not. For example, other runs of the
+page with 1 partition gave 106 ms and 39 ms (near), and 472 ms and 120 ms (far), for `batchGetItems` and
+`graphGetItems`.
+
+The calls from the caller to the partitions for one page:
+
+| Partitions | `getItem` | `batchGetItems` | `graphGetItems` |
+| --- | --- | --- | --- |
+| 1 | 19 | 4 | 1 |
+| 4 | 19 | 7 | 5 |
+| 16 | 19 | 12 | 11 |
+
+- **The local continuation gives the gain in latency.** With `graphLocalContinuation: false`, the page with 1 partition
+  took 141 ms, which is near the 150 ms of `batchGetItems`.
+- **A thread is one call in each topology,** because all its items have one hash key.
+- **`getItem` in a `Promise.all` is the slowest version** when a level has many items. A cause can be a limit on the
+  simultaneous connections of one Worker request. TODO: confirm the cause.
+
+### B.3 Latency over HTTP
+
+Here the caller was outside Cloudflare, and each call was one HTTP request to `/api/rpc`. One graph replaces all the
+requests of a page, so it is also faster when the items are in more than one partition.
+
+| Page, mean of 40 runs | `getItem` | `batchGetItems` | `graphGetItems` |
+| --- | --- | --- | --- |
+| HTTP requests | 19 | 4 | 1 |
+| 1 partition | 269 ms | 222 ms | 79 ms |
+| 4 partitions | 291 ms | 283 ms | 158 ms |
+
+### B.4 Throughput
+
+Eight Worker requests ran at the same time, and each one had 12 pages in progress. The table has the two runs of each
+version, in pages for each second.
+
+| Partitions | `getItem` | `batchGetItems` | `graphGetItems` |
+| --- | --- | --- | --- |
+| 1 | 37, 46 | 214, 183 | 285, 338 |
+| 4 | 70, 75 | 174, 188 | 204, 201 |
+
+Four partitions did not give more pages than one, so the partitions were possibly not the limit of this test. The values
+compare the versions. They are not the capacity of a partition.
+
+### B.5 CPU
+
+A local `workerd` has no network, so the time of a call is mostly the CPU time of the Worker and of the partitions
+together. The table has the median for one group of reads, in milliseconds.
+
+| Reads | Partitions | `getItem` | `batchGetItems` | `graphGetItems` |
+| --- | --- | --- | --- | --- |
+| One item | 1 | 0.77 | — | 0.96 |
+| One item | 16 | 1.09 | — | 1.20 |
+| Flat | 1 | 10.6 | 2.0 | 2.8 |
+| Flat | 16 | 9.8 | 6.8 | 7.6 |
+| Chain | 1 | 2.4 | — | 1.6 |
+| Chain | 16 | 3.3 | — | 3.9 |
+| Thread | 1 | 2.7 | — | 1.9 |
+| Thread | 16 | 3.5 | — | 2.2 |
+| Page | 1 | 13.7 | 4.7 | 3.7 |
+| Page | 16 | 16.2 | 12.3 | 13.6 |
+| Fan-out | 1 | 68.9 | 9.6 | 10.9 |
+| Fan-out | 16 | 61.6 | 17.6 | 17.6 |
+
+A graph uses more CPU time than the other methods when the partitions can continue no part of it. The cost is 0.1 ms to
+0.2 ms for one item, and approximately 11% for the page with 16 partitions. The latency in the network runs did not show
+this cost.
+
+### B.6 When to use the operation
+
+- **Use `graphGetItems`** for reads that depend on each other, mainly under one hash key, and for a caller that reads
+  over HTTP.
+- **Use `getItem` or `batchGetItems`** for one item, or for a list of keys that the caller knows.
+- **To get the largest gain,** give the items that the caller reads together the same hash key.
+- A chain over more than one partition still needs one `L_w` for each level. Appendix A.1 has a design that can remove
+  these round trips. It is not built.
